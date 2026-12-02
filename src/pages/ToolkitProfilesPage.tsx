@@ -1,0 +1,477 @@
+import { useRef, useState } from "react";
+import {
+  ArrowRightLeft,
+  ClipboardCopy,
+  ClipboardPaste,
+  Download,
+  FileUp,
+  FolderPlus,
+  Leaf,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+} from "lucide-react";
+import { minkeyApi } from "../api";
+import {
+  GlassCard,
+  GlassToggle,
+  SectionHeader,
+} from "../components/ui/GlassPrimitives";
+import { MinKeyLogo } from "../components/ui/MinKeyLogo";
+import type { AppSnapshot, Charset, TextCaseTransform } from "../types";
+
+interface ToolkitProfilesPageProps {
+  snapshot: AppSnapshot;
+  onSnapshotUpdated: (snap: AppSnapshot) => void;
+}
+
+const CHARSETS: Array<{ id: Charset; label: string }> = [
+  { id: "unicode", label: "Unicode (NFC)" },
+  { id: "unicode_composite", label: "Unicode Tổ hợp (NFD)" },
+  { id: "vni_windows", label: "VNI Windows" },
+  { id: "tcvn3", label: "TCVN3 (ABC)" },
+  { id: "cp1258", label: "Windows CP1258" },
+];
+
+const CASE_MODES: Array<{ id: TextCaseTransform; label: string }> = [
+  { id: "keep", label: "Giữ nguyên kiểu chữ" },
+  { id: "upper_case", label: "IN HOA TOÀN BỘ" },
+  { id: "lower_case", label: "chữ thường toàn bộ" },
+  { id: "title_case", label: "Viết Hoa Đầu Mỗi Từ" },
+  { id: "sentence_case", label: "Viết hoa đầu câu" },
+];
+
+export function ToolkitProfilesPage({
+  snapshot,
+  onSnapshotUpdated,
+}: ToolkitProfilesPageProps) {
+  const [srcCharset, setSrcCharset] = useState<Charset>("unicode");
+  const [dstCharset, setDstCharset] = useState<Charset>("unicode");
+  const [stripAccents, setStripAccents] = useState(false);
+  const [caseMode, setCaseMode] = useState<TextCaseTransform>("keep");
+  const [inputText, setInputText] = useState("");
+  const [outputText, setOutputText] = useState("");
+
+  const [newProfileName, setNewProfileName] = useState("");
+  const [toast, setToast] = useState<string | null>(null);
+  const jsonFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const notify = (msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast(null), 3200);
+  };
+
+  const runConversion = async (textOverride?: string) => {
+    const src = textOverride ?? inputText;
+    const res = await minkeyApi.convertCharsetText(
+      src,
+      srcCharset,
+      dstCharset,
+      stripAccents,
+      caseMode
+    );
+    setOutputText(res);
+  };
+
+  const handlePasteAndConvert = async () => {
+    const clip = await navigator.clipboard.readText();
+    setInputText(clip);
+    await runConversion(clip);
+  };
+
+  const handleCopyResult = async () => {
+    if (!outputText) return;
+    await navigator.clipboard.writeText(outputText);
+    notify("Đã sao chép văn bản kết quả vào Clipboard!");
+  };
+
+  const handleCreateProfile = async () => {
+    if (!newProfileName.trim()) return;
+    const snap = await minkeyApi.createProfile(newProfileName);
+    onSnapshotUpdated(snap);
+    setNewProfileName("");
+    notify("Đã tạo hồ sơ cấu hình mới!");
+  };
+
+  const handleExportProfileFile = async () => {
+    const json = await minkeyApi.exportBackupJson();
+    await navigator.clipboard.writeText(json);
+    const blob = new Blob([json], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "minkey-profiles.minkey.json";
+    a.click();
+    URL.revokeObjectURL(url);
+    notify(
+      "Đã tải xuống minkey-profiles.minkey.json & sao chép vào Clipboard!"
+    );
+  };
+
+  const handleImportJsonFile = async (file: File | undefined) => {
+    if (!file) return;
+    try {
+      const content = await file.text();
+      const snap = await minkeyApi.importBackupJson(content);
+      onSnapshotUpdated(snap);
+      notify("Đã khôi phục toàn bộ Hồ sơ & Gõ tắt từ file JSON!");
+    } catch (err) {
+      notify(`Lỗi khôi phục: ${String(err)}`);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <input
+        ref={jsonFileInputRef}
+        type="file"
+        accept=".json"
+        className="hidden"
+        onChange={(e) => void handleImportJsonFile(e.target.files?.[0])}
+      />
+
+      <SectionHeader
+        title="Công cụ Chuyển mã, Hệ thống & Quản lý Hồ sơ"
+        subtitle="Chuyển mã văn bản, cấu hình Khởi động cùng Windows, nâng quyền Administrator và sao lưu hồ sơ di động."
+      />
+
+      {toast && (
+        <div className="rounded-xl border border-cyan-400/30 bg-cyan-500/15 px-4 py-2.5 text-xs font-medium text-cyan-200">
+          {toast}
+        </div>
+      )}
+
+      {/* Windows System Startup, Admin Elevation & Eco RAM */}
+      <GlassCard className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Leaf className="h-4 w-4 text-emerald-400" />
+            <h3 className="text-sm font-semibold text-white">
+              Hệ thống Windows, Quyền Quản trị & Tiết kiệm Bộ nhớ
+            </h3>
+          </div>
+
+          {snapshot.is_admin ? (
+            <span className="flex items-center gap-1.5 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-3 py-1 text-[11px] font-semibold text-emerald-300">
+              <ShieldCheck className="h-3.5 w-3.5" />
+              <span>Quyền Administrator (Gõ được mọi ứng dụng)</span>
+            </span>
+          ) : (
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  await minkeyApi.relaunchAsAdmin();
+                } catch (err) {
+                  notify(String(err));
+                }
+              }}
+              className="flex items-center gap-1.5 rounded-xl border border-amber-400/35 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-200 hover:bg-amber-500/25 transition-colors cursor-pointer"
+            >
+              <ShieldAlert className="h-3.5 w-3.5" />
+              <span>Khởi động lại với quyền Administrator</span>
+            </button>
+          )}
+        </div>
+
+        <GlassToggle
+          checked={snapshot.auto_start_enabled}
+          onChange={async (next) => {
+            try {
+              const snap = await minkeyApi.setAutoStart(next);
+              onSnapshotUpdated(snap);
+              notify(
+                next
+                  ? "Đã bật tự động khởi động MinKey cùng Windows!"
+                  : "Đã tắt tự động khởi động cùng Windows."
+              );
+            } catch (err) {
+              notify(String(err));
+            }
+          }}
+          label="Khởi động MinKey tự động cùng Windows"
+          description="Tự chạy ngầm sẵn sàng trên System Tray ngay khi bạn đăng nhập máy tính."
+          badge="System"
+        />
+
+        <GlassToggle
+          checked={snapshot.eco_ram_mode}
+          onChange={async (next) => {
+            const snap = await minkeyApi.setAppPreferences(
+              next,
+              snapshot.ui_theme
+            );
+            onSnapshotUpdated(snap);
+          }}
+          label="Chế độ Eco RAM (Giải phóng WebView khi đóng bảng điều khiển)"
+          description="Khi bật, nhấn dấu X sẽ giải phóng hoàn toàn bộ nhớ giao diện, chỉ giữ lại nhân bắt phím & Floating HUD siêu nhẹ (~8–12MB) dưới System Tray."
+          badge="Eco"
+        />
+      </GlassCard>
+
+      {/* Fast Charset & Case Converter */}
+      <GlassCard className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <ArrowRightLeft className="h-4 w-4 text-cyan-400" />
+            <h3 className="text-sm font-semibold text-white">
+              Bộ Chuyển Mã & Xử Lý Chuỗi Đa Năng
+            </h3>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void handlePasteAndConvert()}
+              className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-xs text-slate-200 hover:bg-white/10 transition-colors cursor-pointer"
+            >
+              <ClipboardPaste className="h-3.5 w-3.5 text-cyan-400" />
+              <span>Dán & Chuyển ngay</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleCopyResult()}
+              className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-xs text-slate-200 hover:bg-white/10 transition-colors cursor-pointer"
+            >
+              <ClipboardCopy className="h-3.5 w-3.5 text-indigo-400" />
+              <span>Sao chép kết quả</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div>
+            <label className="block text-[11px] text-slate-400 mb-1">
+              Bảng mã nguồn
+            </label>
+            <select
+              value={srcCharset}
+              onChange={(e) => setSrcCharset(e.target.value as Charset)}
+              className="w-full rounded-xl border border-white/12 bg-slate-900 px-3 py-2 text-xs text-white focus:outline-none"
+            >
+              {CHARSETS.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-[11px] text-slate-400 mb-1">
+              Bảng mã đích
+            </label>
+            <select
+              value={dstCharset}
+              onChange={(e) => setDstCharset(e.target.value as Charset)}
+              className="w-full rounded-xl border border-white/12 bg-slate-900 px-3 py-2 text-xs text-white focus:outline-none"
+            >
+              {CHARSETS.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-[11px] text-slate-400 mb-1">
+              Biến đổi chữ HOA / thường
+            </label>
+            <select
+              value={caseMode}
+              onChange={(e) =>
+                setCaseMode(e.target.value as TextCaseTransform)
+              }
+              className="w-full rounded-xl border border-white/12 bg-slate-900 px-3 py-2 text-xs text-white focus:outline-none"
+            >
+              {CASE_MODES.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.label}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between">
+          <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={stripAccents}
+              onChange={(e) => setStripAccents(e.target.checked)}
+              className="rounded border-white/20 bg-slate-900 text-cyan-500"
+            />
+            <span>Loại bỏ toàn bộ dấu Tiếng Việt (Tiếng Việt → Tieng Viet)</span>
+          </label>
+
+          <button
+            type="button"
+            onClick={() => void runConversion()}
+            className="rounded-xl bg-gradient-to-r from-indigo-500 to-cyan-500 px-4 py-1.5 text-xs font-semibold text-white cursor-pointer"
+          >
+            Thực hiện Chuyển đổi
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <textarea
+            rows={4}
+            value={inputText}
+            onChange={(e) => setInputText(e.target.value)}
+            placeholder="Nhập hoặc dán văn bản nguồn vào đây..."
+            className="w-full rounded-xl border border-white/12 bg-black/35 p-3 text-xs text-white placeholder-slate-500 focus:border-cyan-400 focus:outline-none"
+          />
+          <textarea
+            rows={4}
+            readOnly
+            value={outputText}
+            placeholder="Kết quả sau khi chuyển đổi sẽ xuất hiện tại đây..."
+            className="w-full rounded-xl border border-cyan-400/20 bg-black/45 p-3 text-xs text-cyan-100 placeholder-slate-500 focus:outline-none"
+          />
+        </div>
+      </GlassCard>
+
+      {/* Profile Management & Backup */}
+      <GlassCard className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold text-white">
+            Hồ sơ Cấu hình & Sao lưu Di động (.minkey.json)
+          </h3>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void handleExportProfileFile()}
+              className="flex items-center gap-1.5 rounded-xl border border-white/12 bg-white/[0.04] px-3 py-1.5 text-xs text-slate-200 hover:bg-white/10 cursor-pointer"
+            >
+              <Download className="h-3.5 w-3.5 text-cyan-400" />
+              <span>Tải xuống .minkey.json</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => jsonFileInputRef.current?.click()}
+              className="flex items-center gap-1.5 rounded-xl border border-white/12 bg-white/[0.04] px-3 py-1.5 text-xs text-slate-200 hover:bg-white/10 cursor-pointer"
+            >
+              <FileUp className="h-3.5 w-3.5 text-indigo-400" />
+              <span>Nhập file .json</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <input
+            type="text"
+            value={newProfileName}
+            onChange={(e) => setNewProfileName(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && void handleCreateProfile()}
+            placeholder="Tên hồ sơ mới (vd: Gaming, Viết báo cáo...)"
+            className="flex-1 rounded-xl border border-white/12 bg-black/35 px-3 py-2 text-xs text-white placeholder-slate-500 focus:border-cyan-400 focus:outline-none"
+          />
+          <button
+            type="button"
+            onClick={() => void handleCreateProfile()}
+            className="flex items-center gap-1.5 rounded-xl border border-cyan-400/35 bg-cyan-500/15 px-3.5 py-2 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/25 cursor-pointer"
+          >
+            <FolderPlus className="h-3.5 w-3.5" />
+            <span>Nhân bản thành Hồ sơ mới</span>
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          {snapshot.profiles.map((prof) => {
+            const active = prof.id === snapshot.active_profile_id;
+            return (
+              <div
+                key={prof.id}
+                className={`flex items-center justify-between rounded-xl border px-4 py-3 ${
+                  active
+                    ? "border-cyan-400/45 bg-cyan-500/10"
+                    : "border-white/[0.07] bg-white/[0.02]"
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const snap = await minkeyApi.switchProfile(prof.id);
+                    onSnapshotUpdated(snap);
+                  }}
+                  className="text-left cursor-pointer"
+                >
+                  <div className="text-xs font-semibold text-white">
+                    {prof.name}
+                  </div>
+                  <div className="text-[10px] text-slate-400">
+                    {active ? "Đang sử dụng" : "Nhấn để kích hoạt"}
+                  </div>
+                </button>
+
+                {snapshot.profiles.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const snap = await minkeyApi.deleteProfile(prof.id);
+                      onSnapshotUpdated(snap);
+                    }}
+                    title="Xoá hồ sơ"
+                    className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-500/15 hover:text-rose-300 cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </GlassCard>
+
+      {/* Author & Software Attribution Card */}
+      <GlassCard className="relative overflow-hidden border-indigo-400/20 bg-gradient-to-br from-indigo-500/[0.08] via-slate-900/40 to-cyan-500/[0.06]">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3.5">
+            <MinKeyLogo
+              size={48}
+              className="drop-shadow-[0_4px_18px_rgba(99,102,241,0.42)]"
+            />
+            <div>
+              <div className="flex items-center gap-2">
+                <h3 className="text-sm font-semibold text-white">
+                  MinKey — Bộ gõ Tiếng Việt Thế hệ Mới
+                </h3>
+                <span className="rounded-md border border-cyan-400/30 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-200">
+                  v0.1.0
+                </span>
+              </div>
+              <p className="mt-1 flex items-center gap-1.5 text-xs text-slate-300">
+                <Sparkles className="h-3.5 w-3.5 text-cyan-300" />
+                <span>Thiết kế & Phát triển bởi</span>
+                <strong className="bg-gradient-to-r from-indigo-300 via-cyan-200 to-emerald-200 bg-clip-text font-semibold text-transparent">
+                  Quốc Minh
+                </strong>
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-col items-start sm:items-end gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {["Rust Core", "Tauri v2", "Spatial Glass HUD", "AI Inline"].map(
+                (badge) => (
+                  <span
+                    key={badge}
+                    className="rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-0.5 font-mono text-[10px] text-slate-300"
+                  >
+                    {badge}
+                  </span>
+                )
+              )}
+            </div>
+            <div className="text-[11px] text-slate-500">
+              Copyright © 2026 Quốc Minh · All rights reserved.
+            </div>
+          </div>
+        </div>
+      </GlassCard>
+    </div>
+  );
+}

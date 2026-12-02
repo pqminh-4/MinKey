@@ -1,0 +1,18 @@
+[package]
+name = "minkey-ai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Multi-provider AI Inline Assistant (Google Gemini, OpenAI-compatible, Local Ollama) with Windows Credential Manager secret storage for MinKey."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+keyring = { version = "3.6", features = ["windows-native"] }
+tokio = { version = "1", features = ["process", "time", "fs", "io-util"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

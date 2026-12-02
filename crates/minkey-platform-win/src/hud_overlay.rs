@@ -1,0 +1,828 @@
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+
+use minkey_core::InputMethod;
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
+    BLENDFUNCTION, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_LEFT, DT_NOCLIP, DT_NOPREFIX, DT_SINGLELINE,
+    DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FF_DONTCARE, FW_BOLD, FW_MEDIUM, FW_SEMIBOLD,
+    GetDC, GetDeviceCaps, LOGPIXELSX, OUT_TT_PRECIS, ReleaseDC, SelectObject, SetBkMode,
+    SetTextColor, TRANSPARENT,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer, MSG,
+    PostMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SetTimer, ShowWindow,
+    TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WINDOW_EX_STYLE, WM_APP, WM_TIMER,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
+};
+use windows::core::PCWSTR;
+
+use crate::state::{PlatformEvent, SharedState};
+
+const WM_HUD_SHOW: u32 = WM_APP + 201;
+const WM_HUD_SHUTDOWN: u32 = WM_APP + 202;
+const HUD_TIMER_ID: usize = 1;
+
+/// Logical dimensions at 96 DPI (100% scale): `150x42` balanced glass capsule + `16px` seamless shadow halo = `182x74`.
+const BASE_HUD_W: i32 = 182;
+const BASE_HUD_H: i32 = 74;
+
+#[derive(Clone)]
+pub struct RenderedHudFrame {
+    pub width: i32,
+    pub height: i32,
+    /// Premultiplied BGRA pixels (`width * height`).
+    pub pixels: Vec<u32>,
+}
+
+#[derive(Hash, PartialEq, Eq, Clone, Copy)]
+struct HudCacheKey {
+    vi: bool,
+    method_discriminant: u8,
+    dpi: i32,
+}
+
+static HUD_SURFACE_CACHE: OnceLock<Mutex<HashMap<HudCacheKey, RenderedHudFrame>>> = OnceLock::new();
+static GLOBAL_HUD_CTX: RwLock<Option<HudAnimContext>> = RwLock::new(None);
+
+struct HudAnimContext {
+    state: Arc<SharedState>,
+    target_x: AtomicI32,
+    target_y: AtomicI32,
+    shown_at: Mutex<Instant>,
+}
+
+/// Non-activating, click-through Spatial Glass Floating Caret HUD with 4x SSAA + TrueType typography.
+pub struct FloatingHudRunner {
+    hwnd_raw: Arc<AtomicIsize>,
+    stopped: Arc<AtomicBool>,
+    join_handle: Option<JoinHandle<()>>,
+}
+
+impl FloatingHudRunner {
+    pub fn start(state: Arc<SharedState>) -> Self {
+        let ctx = HudAnimContext {
+            state: Arc::clone(&state),
+            target_x: AtomicI32::new(240),
+            target_y: AtomicI32::new(240),
+            shown_at: Mutex::new(Instant::now()),
+        };
+        if let Ok(mut slot) = GLOBAL_HUD_CTX.write() {
+            *slot = Some(ctx);
+        }
+
+        let hwnd_raw = Arc::new(AtomicIsize::new(0));
+        let hwnd_for_events = Arc::clone(&hwnd_raw);
+        let hwnd_for_win = Arc::clone(&hwnd_raw);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopped_for_events = Arc::clone(&stopped);
+        let stopped_for_win = Arc::clone(&stopped);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.subscribe(tx);
+
+        let state_for_events = Arc::clone(&state);
+        thread::Builder::new()
+            .name("minkey-hud-events".to_string())
+            .spawn(move || {
+                while let Ok(ev) = rx.recv() {
+                    if stopped_for_events.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if let PlatformEvent::ModeChanged { hud_point, .. } = ev {
+                        let plat = state_for_events.platform_settings();
+                        if !plat.show_floating_hud || state_for_events.is_bypassed_for_current_app()
+                        {
+                            continue;
+                        }
+                        if let Ok(guard) = GLOBAL_HUD_CTX.read()
+                            && let Some(c) = guard.as_ref()
+                        {
+                            c.target_x.store(hud_point.0, Ordering::Relaxed);
+                            c.target_y.store(hud_point.1, Ordering::Relaxed);
+                            if let Ok(mut ts) = c.shown_at.lock() {
+                                *ts = Instant::now();
+                            }
+                        }
+                        let raw = hwnd_for_events.load(Ordering::SeqCst);
+                        if raw != 0 {
+                            unsafe {
+                                let _ = PostMessageW(
+                                    HWND(raw as *mut core::ffi::c_void),
+                                    WM_HUD_SHOW,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                    }
+                }
+            })
+            .expect("failed to spawn minkey-hud-events");
+
+        let join_handle = thread::Builder::new()
+            .name("minkey-hud-window".to_string())
+            .spawn(move || unsafe {
+                let hinstance = GetModuleHandleW(None).unwrap_or_default();
+                let class_name: Vec<u16> = "MinKeyFloatingHudWndClassV2\0".encode_utf16().collect();
+
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(hud_wnd_proc),
+                    hInstance: hinstance.into(),
+                    lpszClassName: PCWSTR(class_name.as_ptr()),
+                    ..Default::default()
+                };
+                let _ = RegisterClassW(&wc);
+
+                let ex_style: WINDOW_EX_STYLE = WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_TOPMOST;
+
+                let Ok(hwnd) = CreateWindowExW(
+                    ex_style,
+                    PCWSTR(class_name.as_ptr()),
+                    PCWSTR(class_name.as_ptr()),
+                    WS_POPUP,
+                    0,
+                    0,
+                    BASE_HUD_W,
+                    BASE_HUD_H,
+                    None,
+                    None,
+                    hinstance,
+                    None,
+                ) else {
+                    return;
+                };
+
+                hwnd_for_win.store(hwnd.0 as isize, Ordering::SeqCst);
+
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).into() {
+                    if msg.message == WM_HUD_SHUTDOWN {
+                        break;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+
+                let _ = KillTimer(hwnd, HUD_TIMER_ID);
+                let _ = DestroyWindow(hwnd);
+                stopped_for_win.store(true, Ordering::SeqCst);
+            })
+            .expect("failed to spawn minkey-hud-window");
+
+        Self {
+            hwnd_raw,
+            stopped,
+            join_handle: Some(join_handle),
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        let raw = self.hwnd_raw.swap(0, Ordering::SeqCst);
+        if raw != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(raw as *mut core::ffi::c_void),
+                    WM_HUD_SHUTDOWN,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+        if let Some(h) = self.join_handle.take() {
+            let _ = h.join();
+        }
+        if let Ok(mut slot) = GLOBAL_HUD_CTX.write() {
+            *slot = None;
+        }
+    }
+}
+
+impl Drop for FloatingHudRunner {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+unsafe extern "system" fn hud_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_HUD_SHOW => {
+            unsafe {
+                present_animated_frame(hwnd, 60, 5);
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                let _ = SetTimer(hwnd, HUD_TIMER_ID, 15, None);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == HUD_TIMER_ID => {
+            let elapsed_ms = GLOBAL_HUD_CTX
+                .read()
+                .ok()
+                .and_then(|g| {
+                    g.as_ref()
+                        .and_then(|c| c.shown_at.lock().ok().map(|t| t.elapsed().as_millis()))
+                })
+                .unwrap_or(2000) as f32;
+
+            if elapsed_ms < 120.0 {
+                // Smooth cubic-out slide up (+6px -> 0px) + fade in
+                let t = (elapsed_ms / 120.0).clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - t).powi(3);
+                let alpha = (ease * 255.0).round() as u8;
+                let y_offset = ((1.0 - ease) * 6.0).round() as i32;
+                unsafe { present_animated_frame(hwnd, alpha, y_offset) };
+            } else if elapsed_ms < 860.0 {
+                // Steady crystal-clear hold
+                unsafe { present_animated_frame(hwnd, 255, 0) };
+            } else if elapsed_ms < 1140.0 {
+                // Gentle upward drift (0px -> -4px) + smooth fade out
+                let t = ((elapsed_ms - 860.0) / 280.0).clamp(0.0, 1.0);
+                let ease = t * t * (3.0 - 2.0 * t);
+                let alpha = ((1.0 - ease) * 255.0).round() as u8;
+                let y_offset = -(ease * 4.0).round() as i32;
+                unsafe { present_animated_frame(hwnd, alpha, y_offset) };
+            } else {
+                unsafe {
+                    let _ = KillTimer(hwnd, HUD_TIMER_ID);
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+unsafe fn present_animated_frame(hwnd: HWND, master_alpha: u8, y_offset: i32) {
+    let Some((vi, method, base_x, base_y)) = GLOBAL_HUD_CTX.read().ok().and_then(|g| {
+        let c = g.as_ref()?;
+        let cfg = c.state.engine_config();
+        Some((
+            cfg.vietnamese_enabled,
+            cfg.input_method,
+            c.target_x.load(Ordering::Relaxed),
+            c.target_y.load(Ordering::Relaxed),
+        ))
+    }) else {
+        return;
+    };
+
+    let screen_dc = unsafe { GetDC(None) };
+    let dpi = unsafe { GetDeviceCaps(screen_dc, LOGPIXELSX) }.max(96);
+    let frame = render_or_get_cached_hud(vi, method, dpi);
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: frame.width,
+            biHeight: -frame.height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mem_dc = unsafe { CreateCompatibleDC(screen_dc) };
+    let mut bits_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+
+    if let Ok(dib) =
+        unsafe { CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) }
+        && !bits_ptr.is_null()
+    {
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                frame.pixels.as_ptr(),
+                bits_ptr as *mut u32,
+                frame.pixels.len(),
+            );
+        }
+
+        let old_obj = unsafe { SelectObject(mem_dc, dib) };
+        let pt_dst = POINT {
+            x: base_x,
+            y: base_y + y_offset,
+        };
+        let size = SIZE {
+            cx: frame.width,
+            cy: frame.height,
+        };
+        let pt_src = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: master_alpha,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+
+        unsafe {
+            let _ = UpdateLayeredWindow(
+                hwnd,
+                screen_dc,
+                Some(&pt_dst),
+                Some(&size),
+                mem_dc,
+                Some(&pt_src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+            let _ = SelectObject(mem_dc, old_obj);
+            let _ = DeleteObject(dib);
+        }
+    }
+
+    unsafe {
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(None, screen_dc);
+    }
+}
+
+fn method_id(m: InputMethod) -> u8 {
+    match m {
+        InputMethod::Telex => 0,
+        InputMethod::SimpleTelex => 1,
+        InputMethod::Vni => 2,
+        InputMethod::Viqr => 3,
+        InputMethod::Custom => 4,
+    }
+}
+
+/// Renders (or fetches from memory cache) a 4x supersampled Spatial Glass HUD frame for `dpi`.
+pub fn render_or_get_cached_hud(vi: bool, method: InputMethod, dpi: i32) -> RenderedHudFrame {
+    let key = HudCacheKey {
+        vi,
+        method_discriminant: method_id(method),
+        dpi,
+    };
+    let cache = HUD_SURFACE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.get(&key)
+    {
+        return hit.clone();
+    }
+
+    let rendered = render_spatial_glass_hud(vi, method, dpi);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, rendered.clone());
+    }
+    rendered
+}
+
+/// Full 4x Supersampled Spatial Glass HUD synthesizer (16 subpixel samples/pixel + TrueType typography).
+pub fn render_spatial_glass_hud(vi: bool, method: InputMethod, dpi: i32) -> RenderedHudFrame {
+    let scale = (dpi as f32 / 96.0).clamp(1.0, 2.5);
+    let w = ((BASE_HUD_W as f32) * scale).round() as usize;
+    let h = ((BASE_HUD_H as f32) * scale).round() as usize;
+
+    // 1. Render 4x supersampled TrueType luminance masks (separate masks for White title/monogram & Accent subtitle)
+    const SS: usize = 4;
+    let sw = w * SS;
+    let sh = h * SS;
+    let s = scale * (SS as f32);
+
+    let (primary_mask, sub_mask) = unsafe { rasterize_truetype_masks(sw, sh, s, vi, method) };
+
+    // 2. Evaluate 4x4 subpixel SDF Spatial Glass shader + shadow + glowing gem + specular rim + text masks
+    let mut pixels = vec![0u32; w * h];
+
+    // Logical geometry in 96-DPI units (multiplied by `scale` for target DPI):
+    // Card bounds: 150 x 42 centered horizontally, slightly above vertical center for drop shadow room
+    let card_cx = (BASE_HUD_W as f32) * 0.5 * scale;
+    let card_cy = ((BASE_HUD_H as f32) * 0.5 - 2.0) * scale;
+    let card_hw = 75.0 * scale;
+    let card_hh = 20.5 * scale;
+    let card_r = 13.5 * scale;
+
+    // Left Glowing Keycap Gem: 28x28 rounded squircle (`r = 8.5`) with 7px left inset from card edge
+    // Card left = `91 - 75 = 16`, so `16 + 7 + 14 = 37`!
+    let gem_cx = 37.0 * scale;
+    let gem_cy = card_cy;
+    let gem_hw = 14.0 * scale;
+    let gem_hh = 14.0 * scale;
+    let gem_r = 8.5 * scale;
+
+    // Status dot before subtitle: radius `2.5` at `(62.5, card_cy + 8.0)`
+    let dot_cx = 62.5 * scale;
+    let dot_cy = card_cy + 8.2 * scale;
+    let dot_r = 2.5 * scale;
+
+    for py in 0..h {
+        for px in 0..w {
+            let mut sum_pr = 0.0_f32;
+            let mut sum_pg = 0.0_f32;
+            let mut sum_pb = 0.0_f32;
+            let mut sum_a = 0.0_f32;
+
+            for sy in 0..SS {
+                for sx in 0..SS {
+                    let fx = px as f32 + (sx as f32 + 0.5) / (SS as f32);
+                    let fy = py as f32 + (sy as f32 + 0.5) / (SS as f32);
+
+                    let mut pr = 0.0_f32;
+                    let mut pg = 0.0_f32;
+                    let mut pb = 0.0_f32;
+                    let mut pa = 0.0_f32;
+
+                    let card_d = sdf_round_rect(fx - card_cx, fy - card_cy, card_hw, card_hh, card_r);
+
+                    // Layer A: Seamless Gaussian ambient drop shadow + Aurora outer glow (zero internal step!)
+                    let shadow_d = sdf_round_rect(
+                        fx - card_cx,
+                        fy - (card_cy + 3.0 * scale),
+                        card_hw - 1.5 * scale,
+                        card_hh - 1.5 * scale,
+                        card_r,
+                    );
+                    let norm = (shadow_d.max(0.0)) / (7.5 * scale);
+                    if norm < 2.2 {
+                        let sh_alpha = (-norm * norm * 2.1).exp() * (1.0 - (norm / 2.2).powi(2)).max(0.0) * 0.36;
+                        blend_over(&mut pr, &mut pg, &mut pb, &mut pa, 4.0, 7.0, 18.0, sh_alpha);
+                    }
+
+                    if vi && card_d > 0.0 {
+                        let glow_norm = ((fx - gem_cx).hypot(fy - gem_cy) / (26.0 * scale)).max(0.0);
+                        if glow_norm < 1.8 {
+                            let aura = (-glow_norm * glow_norm * 2.0).exp() * 0.14;
+                            blend_over(&mut pr, &mut pg, &mut pb, &mut pa, 14.0, 185.0, 242.0, aura);
+                        }
+                    }
+
+                    // Layer B: Spatial Frosted Obsidian-Sapphire Glass Card
+                    if card_d <= 0.0 {
+                        let u = ((fx - (card_cx - card_hw)) / (2.0 * card_hw)).clamp(0.0, 1.0);
+                        let v = ((fy - (card_cy - card_hh)) / (2.0 * card_hh)).clamp(0.0, 1.0);
+
+                        // Rich dark glass base
+                        let mut br = 13.0 * (1.0 - v) + 8.0 * v;
+                        let mut bg = 19.0 * (1.0 - v) + 12.0 * v;
+                        let mut bb = 34.0 * (1.0 - v) + 23.0 * v;
+
+                        // Internal Aurora radial ambient bloom behind the left gem in VI mode
+                        if vi {
+                            let gd = (fx - gem_cx).hypot(fy - gem_cy) / (46.0 * scale);
+                            let bloom = (1.0 - gd).clamp(0.0, 1.0).powi(2) * 0.32;
+                            br += 28.0 * bloom;
+                            bg += 110.0 * bloom;
+                            bb += 175.0 * bloom;
+                        }
+
+                        // Subtle diagonal top-left specular glass sheen
+                        let sheen = (1.0 - (v * 1.45 + u * 0.35)).clamp(0.0, 1.0) * 0.08;
+                        br = br + (255.0 - br) * sheen;
+                        bg = bg + (255.0 - bg) * sheen;
+                        bb = bb + (255.0 - bb) * sheen;
+
+                        blend_over(&mut pr, &mut pg, &mut pb, &mut pa, br, bg, bb, 0.94);
+
+                        // Layer C: Machined 1.15px Specular Rim Bezel (bright top light catch, soft bottom rim)
+                        let border_w = 1.15 * scale;
+                        if card_d > -border_w {
+                            let rim_t = ((card_d + border_w) / border_w).clamp(0.0, 1.0);
+                            let top_light = (1.0 - v * 0.85).clamp(0.18, 1.0);
+                            let (rr, rg, rb, ra) = if vi {
+                                // Ice-Cyan top-left -> Soft Lavender-Indigo right
+                                let r = 145.0 * (1.0 - u) + 129.0 * u;
+                                let g = 242.0 * (1.0 - u) + 140.0 * u;
+                                let b = 255.0 * (1.0 - u) + 248.0 * u;
+                                (r, g, b, 0.72 * top_light * rim_t)
+                            } else {
+                                (226.0, 232.0, 240.0, 0.36 * top_light * rim_t)
+                            };
+                            blend_over(&mut pr, &mut pg, &mut pb, &mut pa, rr, rg, rb, ra);
+                        }
+
+                        // Layer D: Left Glowing Keycap Gem (`28x28` squircle)
+                        let gem_d = sdf_round_rect(fx - gem_cx, fy - gem_cy, gem_hw, gem_hh, gem_r);
+                        if gem_d <= 0.0 {
+                            let gu = ((fx - (gem_cx - gem_hw)) / (2.0 * gem_hw)).clamp(0.0, 1.0);
+                            let gv = ((fy - (gem_cy - gem_hh)) / (2.0 * gem_hh)).clamp(0.0, 1.0);
+                            let gt = (gu * 0.55 + gv * 0.45).clamp(0.0, 1.0);
+
+                            let (mut gr, mut gg, mut gb) = if vi {
+                                // Vibrant Royal Indigo (#4F46E5) -> Electric Cyan (#06B6D4)
+                                (
+                                    79.0 * (1.0 - gt) + 6.0 * gt,
+                                    70.0 * (1.0 - gt) + 182.0 * gt,
+                                    229.0 * (1.0 - gt) + 212.0 * gt,
+                                )
+                            } else {
+                                // Brushed Graphite Slate (#475569 -> #1E293B)
+                                (
+                                    71.0 * (1.0 - gt) + 30.0 * gt,
+                                    85.0 * (1.0 - gt) + 41.0 * gt,
+                                    105.0 * (1.0 - gt) + 59.0 * gt,
+                                )
+                            };
+
+                            // 1px inner top highlight on the gem
+                            if gem_d > -scale {
+                                let hl = (1.0 - gv).clamp(0.1, 1.0) * 0.42;
+                                gr = gr + (255.0 - gr) * hl;
+                                gg = gg + (255.0 - gg) * hl;
+                                gb = gb + (255.0 - gb) * hl;
+                            }
+
+                            blend_over(&mut pr, &mut pg, &mut pb, &mut pa, gr, gg, gb, 0.98);
+                        }
+
+                        // Layer E: Glowing Status Indicator Dot
+                        let dd = (fx - dot_cx).hypot(fy - dot_cy) - dot_r;
+                        if dd <= 0.0 {
+                            let (dr, dg, db) = if vi {
+                                (52.0, 211.0, 153.0) // Vivid Emerald (#34D399)
+                            } else {
+                                (148.0, 163.0, 184.0) // Muted Slate
+                            };
+                            blend_over(&mut pr, &mut pg, &mut pb, &mut pa, dr, dg, db, 1.0);
+                        } else if vi && dd < 2.5 * scale {
+                            let glow = (1.0 - dd / (2.5 * scale)).powi(2) * 0.35;
+                            blend_over(&mut pr, &mut pg, &mut pb, &mut pa, 52.0, 211.0, 153.0, glow);
+                        }
+                    }
+
+                    // Layer F: Composite 4x TrueType Primary Text (Pure Crisp White) & Subtitle Text
+                    let s_idx = (py * SS + sy) * sw + (px * SS + sx);
+                    let m_pri = f32::from(primary_mask[s_idx]) / 255.0;
+                    if m_pri > 0.004 {
+                        blend_over(&mut pr, &mut pg, &mut pb, &mut pa, 248.0, 250.0, 252.0, m_pri);
+                    }
+
+                    let m_sub = f32::from(sub_mask[s_idx]) / 255.0;
+                    if m_sub > 0.004 {
+                        let (sr, sg, sb) = if vi {
+                            (125.0, 211.0, 252.0) // Sky-Cyan (#7DD3FC)
+                        } else {
+                            (148.0, 163.0, 184.0) // Cool Slate (#94A3B8)
+                        };
+                        blend_over(&mut pr, &mut pg, &mut pb, &mut pa, sr, sg, sb, m_sub * 0.95);
+                    }
+
+                    sum_pr += pr;
+                    sum_pg += pg;
+                    sum_pb += pb;
+                    sum_a += pa;
+                }
+            }
+
+            let inv = 1.0 / ((SS * SS) as f32);
+            let out_a = ((sum_a * inv) * 255.0).round().clamp(0.0, 255.0) as u32;
+            let out_r = ((sum_pr * inv) * 255.0).round().clamp(0.0, 255.0) as u32;
+            let out_g = ((sum_pg * inv) * 255.0).round().clamp(0.0, 255.0) as u32;
+            let out_b = ((sum_pb * inv) * 255.0).round().clamp(0.0, 255.0) as u32;
+            pixels[py * w + px] = (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b;
+        }
+    }
+
+    RenderedHudFrame {
+        width: w as i32,
+        height: h as i32,
+        pixels,
+    }
+}
+
+#[inline]
+fn sdf_round_rect(px: f32, py: f32, half_w: f32, half_h: f32, r: f32) -> f32 {
+    let qx = px.abs() - (half_w - r);
+    let qy = py.abs() - (half_h - r);
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+}
+
+/// Premultiplied Porter-Duff `source OVER dest` in `[0..255]` color * `[0..1]` alpha space.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn blend_over(
+    dst_pr: &mut f32,
+    dst_pg: &mut f32,
+    dst_pb: &mut f32,
+    dst_a: &mut f32,
+    src_r: f32,
+    src_g: f32,
+    src_b: f32,
+    src_a: f32,
+) {
+    let sa = src_a.clamp(0.0, 1.0);
+    let inv = 1.0 - sa;
+    *dst_pr = (*dst_pr * inv) + (src_r / 255.0) * sa;
+    *dst_pg = (*dst_pg * inv) + (src_g / 255.0) * sa;
+    *dst_pb = (*dst_pb * inv) + (src_b / 255.0) * sa;
+    *dst_a = (*dst_a * inv) + sa;
+}
+
+/// Rasterizes crisp 4x supersampled grayscale TrueType masks using Windows 11 `Segoe UI Variable Display`
+/// (with automatic GDI fallback to `Segoe UI`).
+unsafe fn rasterize_truetype_masks(
+    sw: usize,
+    sh: usize,
+    s: f32,
+    vi: bool,
+    method: InputMethod,
+) -> (Vec<u8>, Vec<u8>) {
+    let primary_mask = unsafe {
+        render_single_mask_pass(sw, sh, |hdc| {
+            let font_gem = create_ui_font(-(15.0 * s).round() as i32, FW_BOLD.0 as i32);
+            let font_title = create_ui_font(-(13.5 * s).round() as i32, FW_SEMIBOLD.0 as i32);
+
+            let card_cy = ((BASE_HUD_H as f32) * 0.5 - 2.0) * s;
+
+            // 1. Gem Monogram (`V` or `E`) centered inside the 28x28 gem at `(37*s, card_cy)`
+            let old = SelectObject(hdc, font_gem);
+            let mono = if vi { "V" } else { "E" };
+            let mut mono_w: Vec<u16> = mono.encode_utf16().collect();
+            let mut rc_gem = RECT {
+                left: (23.0 * s).round() as i32,
+                top: (card_cy - 14.0 * s).round() as i32,
+                right: (51.0 * s).round() as i32,
+                bottom: (card_cy + 14.0 * s).round() as i32,
+            };
+            // Center horizontally (`DT_CENTER = 1`) + vertically
+            let _ = DrawTextW(
+                hdc,
+                &mut mono_w,
+                &mut rc_gem,
+                windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT(1)
+                    | DT_VCENTER
+                    | DT_SINGLELINE
+                    | DT_NOCLIP
+                    | DT_NOPREFIX,
+            );
+
+            // 2. Title (`Tiếng Việt` or `English`)
+            let _ = SelectObject(hdc, font_title);
+            let title = if vi { "Tiếng Việt" } else { "English" };
+            let mut title_w: Vec<u16> = title.encode_utf16().collect();
+            let mut rc_title = RECT {
+                left: (58.5 * s).round() as i32,
+                top: (card_cy - 15.5 * s).round() as i32,
+                right: (164.0 * s).round() as i32,
+                bottom: (card_cy + 1.5 * s).round() as i32,
+            };
+            let _ = DrawTextW(
+                hdc,
+                &mut title_w,
+                &mut rc_title,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP | DT_NOPREFIX,
+            );
+
+            let _ = SelectObject(hdc, old);
+            let _ = DeleteObject(font_gem);
+            let _ = DeleteObject(font_title);
+        })
+    };
+
+    let sub_mask = unsafe {
+        render_single_mask_pass(sw, sh, |hdc| {
+            let font_sub = create_ui_font(-(10.5 * s).round() as i32, FW_MEDIUM.0 as i32);
+            let old = SelectObject(hdc, font_sub);
+            let card_cy = ((BASE_HUD_H as f32) * 0.5 - 2.0) * s;
+
+            let sub_label = if !vi {
+                "Tạm tắt dấu"
+            } else {
+                match method {
+                    InputMethod::Telex => "Kiểu gõ Telex",
+                    InputMethod::SimpleTelex => "Simple Telex",
+                    InputMethod::Vni => "Kiểu gõ VNI",
+                    InputMethod::Viqr => "Kiểu gõ VIQR",
+                    InputMethod::Custom => "Kiểu gõ Custom",
+                }
+            };
+            let mut sub_w: Vec<u16> = sub_label.encode_utf16().collect();
+            let mut rc_sub = RECT {
+                left: (69.0 * s).round() as i32,
+                top: (card_cy + 0.5 * s).round() as i32,
+                right: (164.0 * s).round() as i32,
+                bottom: (card_cy + 16.0 * s).round() as i32,
+            };
+            let _ = DrawTextW(
+                hdc,
+                &mut sub_w,
+                &mut rc_sub,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP | DT_NOPREFIX,
+            );
+
+            let _ = SelectObject(hdc, old);
+            let _ = DeleteObject(font_sub);
+        })
+    };
+
+    (primary_mask, sub_mask)
+}
+
+unsafe fn create_ui_font(height_px: i32, weight: i32) -> windows::Win32::Graphics::Gdi::HFONT {
+    let face: Vec<u16> = "Segoe UI Variable Display\0".encode_utf16().collect();
+    let f = unsafe {
+        CreateFontW(
+            height_px,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.0 as u32,
+            OUT_TT_PRECIS.0 as u32,
+            CLIP_DEFAULT_PRECIS.0 as u32,
+            ANTIALIASED_QUALITY.0 as u32,
+            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+            PCWSTR(face.as_ptr()),
+        )
+    };
+    if !f.is_invalid() {
+        return f;
+    }
+    let fallback: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+    unsafe {
+        CreateFontW(
+            height_px,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.0 as u32,
+            OUT_TT_PRECIS.0 as u32,
+            CLIP_DEFAULT_PRECIS.0 as u32,
+            ANTIALIASED_QUALITY.0 as u32,
+            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+            PCWSTR(fallback.as_ptr()),
+        )
+    }
+}
+
+unsafe fn render_single_mask_pass<F: FnOnce(windows::Win32::Graphics::Gdi::HDC)>(
+    sw: usize,
+    sh: usize,
+    draw_fn: F,
+) -> Vec<u8> {
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: sw as i32,
+            biHeight: -(sh as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let screen_dc = unsafe { GetDC(None) };
+    let mem_dc = unsafe { CreateCompatibleDC(screen_dc) };
+    let mut bits_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+    let mut out = vec![0u8; sw * sh];
+
+    if let Ok(dib) =
+        unsafe { CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) }
+        && !bits_ptr.is_null()
+    {
+        let old_bmp = unsafe { SelectObject(mem_dc, dib) };
+        unsafe {
+            let _ = SetBkMode(mem_dc, TRANSPARENT);
+            let _ = SetTextColor(mem_dc, COLORREF(0x00FF_FFFF));
+        }
+
+        draw_fn(mem_dc);
+
+        let raw_u32 = unsafe { std::slice::from_raw_parts(bits_ptr as *const u32, sw * sh) };
+        for (idx, &px) in raw_u32.iter().enumerate() {
+            let r = (px >> 16) & 0xFF;
+            let g = (px >> 8) & 0xFF;
+            let b = px & 0xFF;
+            out[idx] = ((r + g * 2 + b) / 4) as u8;
+        }
+
+        unsafe {
+            let _ = SelectObject(mem_dc, old_bmp);
+            let _ = DeleteObject(dib);
+        }
+    }
+
+    unsafe {
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(None, screen_dc);
+    }
+    out
+}

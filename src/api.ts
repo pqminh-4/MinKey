@@ -1,0 +1,415 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import type {
+  AiAssistantConfig,
+  AiExecutionResult,
+  AiQuickAction,
+  AppSnapshot,
+  CapturedSelection,
+  Charset,
+  CliLoginStatus,
+  EngineConfig,
+  PlatformEventPayload,
+  PlatformSettings,
+  SandboxInspection,
+  SnippetEntry,
+  TextCaseTransform,
+} from "./types";
+
+const isTauri = (): boolean =>
+  typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+const FALLBACK_SNAPSHOT: AppSnapshot = {
+  active_profile_id: "default",
+  profiles: [
+    { id: "default", name: "Mặc định (Đa năng)" },
+    { id: "coding", name: "Lập trình (Dev Mode)" },
+  ],
+  eco_ram_mode: false,
+  ui_theme: "dark",
+  is_admin: false,
+  auto_start_enabled: false,
+  engine: {
+    vietnamese_enabled: true,
+    input_method: "telex",
+    charset: "unicode",
+    tone_style: "modern",
+    free_tone_marking: true,
+    spellcheck_enabled: true,
+    smart_english_restore: true,
+    allow_foreign_consonants: false,
+    quick_start_consonants: false,
+    quick_end_consonants: false,
+    telex_bracket_vowels: true,
+    snippets_enabled: true,
+    snippets_in_english_mode: false,
+    custom_keymap: {
+      tone_sac: "s",
+      tone_huyen: "f",
+      tone_hoi: "r",
+      tone_nga: "x",
+      tone_nang: "j",
+      remove_tone: "z",
+      circumflex_a: "a",
+      circumflex_e: "e",
+      circumflex_o: "o",
+      breve_a: "w",
+      horn_ou: "w",
+      stroke_d: "d",
+    },
+  },
+  platform: {
+    injection_mode: "auto",
+    smart_per_app_enabled: true,
+    game_fullscreen_bypass: true,
+    ctrl_shift_toggle: true,
+    alt_z_toggle: true,
+    show_floating_hud: true,
+    per_app_rules: {},
+  },
+  snippets: [
+    {
+      trigger: "vn",
+      expansion: "Việt Nam",
+      category: "Địa danh",
+      enabled: true,
+      case_sensitive: true,
+    },
+    {
+      trigger: "ko",
+      expansion: "không",
+      category: "Thông dụng",
+      enabled: true,
+      case_sensitive: false,
+    },
+    {
+      trigger: "hnay",
+      expansion: "hôm nay ({{date:DD/MM/YYYY}})",
+      category: "Động (Dynamic)",
+      enabled: true,
+      case_sensitive: false,
+    },
+  ],
+  ai: {
+    enabled: true,
+    provider: "gemini",
+    model: "gemini-2.5-flash",
+    endpoint_url: "http://localhost:11434/v1",
+    hotkey_label: "Ctrl + Shift + Space",
+    has_api_key: false,
+  },
+  recent_apps: [],
+  app_icons: {},
+  last_latency_us: 18,
+};
+
+let mockState: AppSnapshot = structuredClone(FALLBACK_SNAPSHOT);
+
+export const minkeyApi = {
+  async getSnapshot(): Promise<AppSnapshot> {
+    if (!isTauri()) return structuredClone(mockState);
+    return invoke<AppSnapshot>("get_app_snapshot");
+  },
+
+  async setVietnameseEnabled(enabled: boolean): Promise<AppSnapshot> {
+    if (!isTauri()) {
+      mockState.engine.vietnamese_enabled = enabled;
+      return structuredClone(mockState);
+    }
+    return invoke<AppSnapshot>("set_vietnamese_enabled", { enabled });
+  },
+
+  async updateEngineConfig(config: EngineConfig): Promise<AppSnapshot> {
+    if (!isTauri()) {
+      mockState.engine = structuredClone(config);
+      return structuredClone(mockState);
+    }
+    return invoke<AppSnapshot>("update_engine_config", { config });
+  },
+
+  async updatePlatformSettings(settings: PlatformSettings): Promise<AppSnapshot> {
+    if (!isTauri()) {
+      mockState.platform = structuredClone(settings);
+      return structuredClone(mockState);
+    }
+    return invoke<AppSnapshot>("update_platform_settings", { settings });
+  },
+
+  async updateAiSettings(ai: AiAssistantConfig): Promise<AppSnapshot> {
+    if (!isTauri()) {
+      mockState.ai = structuredClone(ai);
+      return structuredClone(mockState);
+    }
+    return invoke<AppSnapshot>("update_ai_settings", { ai });
+  },
+
+  async setAppPreferences(
+    ecoRamMode: boolean,
+    uiTheme: string
+  ): Promise<AppSnapshot> {
+    if (!isTauri()) {
+      mockState.eco_ram_mode = ecoRamMode;
+      mockState.ui_theme = uiTheme;
+      return structuredClone(mockState);
+    }
+    return invoke<AppSnapshot>("set_app_preferences", {
+      ecoRamMode,
+      uiTheme,
+    });
+  },
+
+  async upsertSnippet(entry: SnippetEntry): Promise<AppSnapshot> {
+    if (!isTauri()) {
+      const idx = mockState.snippets.findIndex(
+        (s) => s.trigger.toLowerCase() === entry.trigger.toLowerCase()
+      );
+      if (idx >= 0) mockState.snippets[idx] = entry;
+      else mockState.snippets.push(entry);
+      return structuredClone(mockState);
+    }
+    return invoke<AppSnapshot>("upsert_snippet", { entry });
+  },
+
+  async deleteSnippet(trigger: string): Promise<AppSnapshot> {
+    if (!isTauri()) {
+      mockState.snippets = mockState.snippets.filter(
+        (s) => s.trigger.toLowerCase() !== trigger.toLowerCase()
+      );
+      return structuredClone(mockState);
+    }
+    return invoke<AppSnapshot>("delete_snippet", { trigger });
+  },
+
+  async importUnikeyMacros(content: string): Promise<[number, AppSnapshot]> {
+    if (!isTauri()) return [0, structuredClone(mockState)];
+    return invoke<[number, AppSnapshot]>("import_unikey_macros", { content });
+  },
+
+  async exportUnikeyMacros(): Promise<string> {
+    if (!isTauri()) return ";DO NOT DELETE THIS LINE*** version=1 ***\n";
+    return invoke<string>("export_unikey_macros");
+  },
+
+  async convertCharsetText(
+    text: string,
+    source: Charset,
+    target: Charset,
+    removeDiacritics: boolean,
+    caseTransform: TextCaseTransform
+  ): Promise<string> {
+    if (!isTauri()) return text;
+    return invoke<string>("convert_charset_text", {
+      text,
+      source,
+      target,
+      removeDiacritics,
+      caseTransform,
+    });
+  },
+
+  async inspectSandboxWord(word: string): Promise<SandboxInspection> {
+    if (!isTauri()) {
+      return { rendered: word, last_word_breakdown: null };
+    }
+    return invoke<SandboxInspection>("inspect_sandbox_word", { word });
+  },
+
+  async switchProfile(profileId: string): Promise<AppSnapshot> {
+    if (!isTauri()) {
+      mockState.active_profile_id = profileId;
+      return structuredClone(mockState);
+    }
+    return invoke<AppSnapshot>("switch_profile", { profileId });
+  },
+
+  async createProfile(name: string): Promise<AppSnapshot> {
+    if (!isTauri()) return structuredClone(mockState);
+    return invoke<AppSnapshot>("create_profile", { name });
+  },
+
+  async deleteProfile(profileId: string): Promise<AppSnapshot> {
+    if (!isTauri()) return structuredClone(mockState);
+    return invoke<AppSnapshot>("delete_profile", { profileId });
+  },
+
+  async exportBackupJson(): Promise<string> {
+    if (!isTauri()) return JSON.stringify(mockState, null, 2);
+    return invoke<string>("export_backup_json");
+  },
+
+  async importBackupJson(jsonContent: string): Promise<AppSnapshot> {
+    if (!isTauri()) return structuredClone(mockState);
+    return invoke<AppSnapshot>("import_backup_json", { jsonContent });
+  },
+
+  async setAutoStart(enabled: boolean): Promise<AppSnapshot> {
+    if (!isTauri()) {
+      mockState.auto_start_enabled = enabled;
+      return structuredClone(mockState);
+    }
+    return invoke<AppSnapshot>("set_auto_start", { enabled });
+  },
+
+  async relaunchAsAdmin(): Promise<void> {
+    if (isTauri()) {
+      await invoke<void>("relaunch_admin");
+    }
+  },
+
+  async previewFloatingHud(): Promise<void> {
+    if (isTauri()) {
+      await invoke<void>("preview_floating_hud");
+    }
+  },
+
+  async saveAiApiKey(provider: string, apiKey: string): Promise<AppSnapshot> {
+    if (!isTauri()) {
+      mockState.ai.has_api_key = Boolean(apiKey.trim());
+      return structuredClone(mockState);
+    }
+    return invoke<AppSnapshot>("save_ai_api_key", { provider, apiKey });
+  },
+
+  async deleteAiApiKey(provider: string): Promise<AppSnapshot> {
+    if (!isTauri()) {
+      mockState.ai.has_api_key = false;
+      return structuredClone(mockState);
+    }
+    return invoke<AppSnapshot>("delete_ai_api_key", { provider });
+  },
+
+  async testAiConnection(): Promise<AiExecutionResult> {
+    if (!isTauri()) {
+      return {
+        output_text: "OK",
+        elapsed_ms: 120,
+        provider: mockState.ai.provider,
+        model: mockState.ai.model,
+      };
+    }
+    return invoke<AiExecutionResult>("test_ai_connection");
+  },
+
+  async executeAiAction(
+    action: AiQuickAction,
+    inputText: string
+  ): Promise<AiExecutionResult> {
+    if (!isTauri()) {
+      return {
+        output_text: inputText,
+        elapsed_ms: 180,
+        provider: mockState.ai.provider,
+        model: mockState.ai.model,
+      };
+    }
+    return invoke<AiExecutionResult>("execute_ai_action", {
+      action,
+      inputText,
+    });
+  },
+
+  async getAiSession(): Promise<CapturedSelection> {
+    if (!isTauri()) {
+      return { target_hwnd: 0, selected_text: "", anchor_point: [200, 200] };
+    }
+    return invoke<CapturedSelection>("get_ai_session");
+  },
+
+  async openAiCommandBar(initialText?: string): Promise<void> {
+    if (isTauri()) {
+      await invoke<void>("open_ai_command_bar", {
+        initialText: initialText ?? null,
+      });
+    }
+  },
+
+  async applyAiReplacement(replacementText: string): Promise<void> {
+    if (isTauri()) {
+      await invoke<void>("apply_ai_replacement", { replacementText });
+    }
+  },
+
+  async dismissAiBar(): Promise<void> {
+    if (isTauri()) {
+      await invoke<void>("dismiss_ai_bar");
+    }
+  },
+
+  async getCliLoginStatus(): Promise<CliLoginStatus> {
+    if (!isTauri()) {
+      return {
+        gemini_cli_installed: false,
+        gemini_cli_path: null,
+        codex_cli_installed: false,
+        codex_cli_path: null,
+      };
+    }
+    return invoke<CliLoginStatus>("get_cli_login_status");
+  },
+
+  async launchCliLogin(cliProvider: string): Promise<void> {
+    if (isTauri()) {
+      await invoke<void>("launch_cli_login", { cliProvider });
+    }
+  },
+
+  async openWebAiLogin(provider: string): Promise<void> {
+    if (isTauri()) {
+      await invoke<void>("open_web_ai_login", { provider });
+    }
+  },
+
+  async dispatchWebAiAction(
+    provider: string,
+    action: AiQuickAction,
+    inputText: string
+  ): Promise<string> {
+    if (!isTauri()) return inputText;
+    return invoke<string>("dispatch_web_ai_action", {
+      provider,
+      action,
+      inputText,
+    });
+  },
+
+  async applyClipboardToTarget(): Promise<void> {
+    if (isTauri()) {
+      await invoke<void>("apply_clipboard_to_target");
+    }
+  },
+
+  async onAiSession(
+    handler: (session: CapturedSelection) => void
+  ): Promise<UnlistenFn> {
+    if (!isTauri()) return () => {};
+    return listen<CapturedSelection>("minkey://ai-session", (event) => {
+      handler(event.payload);
+    });
+  },
+
+  async onPlatformEvent(
+    handler: (ev: PlatformEventPayload) => void
+  ): Promise<UnlistenFn> {
+    if (!isTauri()) return () => {};
+    return listen<PlatformEventPayload>("minkey://platform-event", (event) => {
+      handler(event.payload);
+    });
+  },
+
+  minimizeWindow() {
+    if (isTauri()) void getCurrentWindow().minimize();
+  },
+
+  toggleMaximizeWindow() {
+    if (isTauri()) void getCurrentWindow().toggleMaximize();
+  },
+
+  closeToTray() {
+    if (isTauri()) void invoke("close_dashboard_window");
+  },
+
+  quitApp() {
+    if (isTauri()) void invoke("quit_application");
+  },
+};

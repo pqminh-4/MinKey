@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/minkey-core",
+    "crates/minkey-platform-win",
+    "crates/minkey-ai",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Quốc Minh"]
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+unicode-normalization = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

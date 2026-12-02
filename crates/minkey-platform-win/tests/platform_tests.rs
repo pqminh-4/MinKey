@@ -1,0 +1,143 @@
+use minkey_platform_win::injector::InjectionMode;
+use minkey_platform_win::vk_mapper::{MappedKey, ModifierSnapshot, map_virtual_key};
+
+#[test]
+fn test_vk_mapper_case_and_caps_xor() {
+    let base = ModifierSnapshot::default();
+    assert_eq!(map_virtual_key(0x41, base), MappedKey::Char('a'));
+
+    let shift_only = ModifierSnapshot {
+        shift: true,
+        ..Default::default()
+    };
+    assert_eq!(map_virtual_key(0x41, shift_only), MappedKey::Char('A'));
+
+    let caps_only = ModifierSnapshot {
+        caps_lock: true,
+        ..Default::default()
+    };
+    assert_eq!(map_virtual_key(0x41, caps_only), MappedKey::Char('A'));
+
+    // Shift + CapsLock cancels out to lowercase (standard Windows behavior)
+    let shift_and_caps = ModifierSnapshot {
+        shift: true,
+        caps_lock: true,
+        ..Default::default()
+    };
+    assert_eq!(map_virtual_key(0x41, shift_and_caps), MappedKey::Char('a'));
+}
+
+#[test]
+fn test_vk_mapper_digits_and_oem_symbols() {
+    let normal = ModifierSnapshot::default();
+    let shifted = ModifierSnapshot {
+        shift: true,
+        ..Default::default()
+    };
+
+    // VNI digits & VIQR shifted symbols (`6` -> `^`, `8` -> `*`, `9` -> `(`)
+    assert_eq!(map_virtual_key(0x36, normal), MappedKey::Char('6'));
+    assert_eq!(map_virtual_key(0x36, shifted), MappedKey::Char('^'));
+    assert_eq!(map_virtual_key(0x39, shifted), MappedKey::Char('('));
+
+    // Telex brackets `[` (`0xDB`) and `]` (`0xDD`)
+    assert_eq!(map_virtual_key(0xDB, normal), MappedKey::Char('['));
+    assert_eq!(map_virtual_key(0xDB, shifted), MappedKey::Char('{'));
+    assert_eq!(map_virtual_key(0xDD, normal), MappedKey::Char(']'));
+    assert_eq!(map_virtual_key(0xDD, shifted), MappedKey::Char('}'));
+}
+
+#[test]
+fn test_browser_autocomplete_mode_resolution() {
+    assert_eq!(
+        InjectionMode::Auto.resolve_for_process("chrome.exe"),
+        InjectionMode::AutocompleteSafe
+    );
+    assert_eq!(
+        InjectionMode::Auto.resolve_for_process("msedge.exe"),
+        InjectionMode::AutocompleteSafe
+    );
+    assert_eq!(
+        InjectionMode::Auto.resolve_for_process("excel.exe"),
+        InjectionMode::AutocompleteSafe
+    );
+    assert_eq!(
+        InjectionMode::Auto.resolve_for_process("notepad.exe"),
+        InjectionMode::FastAtomic
+    );
+    assert_eq!(
+        InjectionMode::Auto.resolve_for_process("code.exe"),
+        InjectionMode::FastAtomic
+    );
+}
+
+#[test]
+fn test_real_windows_exe_icon_extraction_and_hud_clamping() {
+    let (cx, cy) = minkey_platform_win::clamp_hud_to_monitor(100, -20);
+    assert!(cx >= -10000 && cy >= -10000);
+
+    // Extract icon of Windows Notepad (`C:\Windows\System32\notepad.exe`) and verify PNG base64 header
+    let notepad = r"C:\Windows\System32\notepad.exe";
+    if std::path::Path::new(notepad).exists() {
+        let data_url = minkey_platform_win::get_app_icon_data_url(notepad)
+            .expect("should extract notepad.exe icon");
+        assert!(
+            data_url.starts_with("data:image/png;base64,iVBORw0KGgo"),
+            "Invalid PNG base64 data URI: {}",
+            &data_url[..40.min(data_url.len())]
+        );
+    }
+
+    // Verify 4x supersampled Spatial Glass HUD rendering for both VI and EN
+    let vi_hud = minkey_platform_win::render_spatial_glass_hud(
+        true,
+        minkey_core::InputMethod::Telex,
+        144,
+    );
+    let en_hud = minkey_platform_win::render_spatial_glass_hud(
+        false,
+        minkey_core::InputMethod::Telex,
+        144,
+    );
+    assert_eq!(vi_hud.pixels.len(), (vi_hud.width * vi_hud.height) as usize);
+    assert_eq!(en_hud.pixels.len(), (en_hud.width * en_hud.height) as usize);
+    assert!(vi_hud.pixels.iter().any(|&px| (px >> 24) > 200));
+
+    // If scratch preview path env is provided, dump raw BGRA dims+bytes for visual inspection
+    if let Ok(dump_path) = std::env::var("MINKEY_HUD_DUMP") {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(vi_hud.width as u32).to_le_bytes());
+        bytes.extend_from_slice(&(vi_hud.height as u32).to_le_bytes());
+        for &px in &vi_hud.pixels {
+            bytes.extend_from_slice(&px.to_le_bytes());
+        }
+        for &px in &en_hud.pixels {
+            bytes.extend_from_slice(&px.to_le_bytes());
+        }
+        let _ = std::fs::write(dump_path, bytes);
+    }
+}
+
+#[test]
+fn test_supersampled_tray_badge_rendering() {
+    let vi_32 = minkey_platform_win::render_tray_badge_bgra(true, 32);
+    let en_32 = minkey_platform_win::render_tray_badge_bgra(false, 32);
+    assert_eq!(vi_32.len(), 32 * 32);
+    assert_eq!(en_32.len(), 32 * 32);
+    assert!(vi_32.iter().any(|&px| (px >> 24) > 220));
+    assert_ne!(vi_32, en_32, "VI and EN tray badges must be visually distinct");
+
+    if let Ok(dump_path) = std::env::var("MINKEY_TRAY_DUMP") {
+        let vi_64 = minkey_platform_win::render_tray_badge_bgra(true, 64);
+        let en_64 = minkey_platform_win::render_tray_badge_bgra(false, 64);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&64u32.to_le_bytes());
+        for &px in &vi_64 {
+            bytes.extend_from_slice(&px.to_le_bytes());
+        }
+        for &px in &en_64 {
+            bytes.extend_from_slice(&px.to_le_bytes());
+        }
+        let _ = std::fs::write(dump_path, bytes);
+    }
+}

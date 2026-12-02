@@ -1,0 +1,82 @@
+use std::sync::Arc;
+use std::sync::mpsc;
+
+use minkey_platform_win::{PlatformEvent, PlatformService, SharedState};
+
+fn main() {
+    println!("==================================================================");
+    println!("  MinKey Windows System-Wide IME Daemon (Phase 2 Test Runner)");
+    println!("==================================================================");
+    println!("🚀 Đã kích hoạt bộ gõ tiếng Việt toàn hệ thống trên Windows!");
+    println!("   • Huy hiệu [V] màu xanh Aurora đã xuất hiện dưới System Tray.");
+    println!("   • Phím tắt chuyển Việt / Anh : Ctrl + Shift  hoặc  Alt + Z");
+    println!("   • Click chuột trái vào Icon  : Đổi nhanh V <-> E");
+    println!("   • Click chuột phải vào Icon  : Mở Menu chọn Telex / VNI / Chuẩn dấu / Thoát");
+    println!("⚠️  Lưu ý: Hãy tắt tạm bộ gõ cũ (UniKey/EVKey) để không bị đụng 2 bộ gõ!");
+    println!("👉 Mở ngay Notepad, Chrome, Edge hoặc VS Code và gõ thử:");
+    println!("   xin chaof tieengs vieetj — window raw function ko vn hnay\n");
+
+    let state = Arc::new(SharedState::default());
+    let (tx, rx) = mpsc::channel();
+    state.subscribe(tx);
+
+    let mut service = PlatformService::start(Arc::clone(&state), true);
+
+    while let Ok(event) = rx.recv() {
+        match event {
+            PlatformEvent::ModeChanged {
+                vietnamese_enabled,
+                app_exe,
+                hud_point,
+            } => {
+                let badge = if vietnamese_enabled {
+                    "🟢 [VI - Tiếng Việt]"
+                } else {
+                    "⚪ [EN - Tiếng Anh]"
+                };
+                println!(
+                    "  🔄 Chuyển chế độ -> {badge} | App: {:<18} | Caret HUD: {:?} | Latency: {} µs",
+                    if app_exe.is_empty() { "(desktop)" } else { &app_exe },
+                    hud_point,
+                    state.last_latency_us()
+                );
+            }
+            PlatformEvent::ForegroundAppChanged(app) => {
+                if !app.exe_name.is_empty() {
+                    println!(
+                        "  🪟 Đổi cửa sổ   -> {:<20} | Fullscreen: {:<5} | \"{}\"",
+                        app.exe_name,
+                        app.is_fullscreen,
+                        truncate_str(&app.window_title, 42)
+                    );
+                }
+            }
+            PlatformEvent::AiAssistantHotkey => {
+                println!("  ✨ Đã nhận phím tắt AI Inline Assistant (Ctrl + Shift + Space)!");
+            }
+            PlatformEvent::RequestOpenDashboard => {
+                println!("  🎛️ Yêu cầu mở Bảng điều khiển MinKey (sẽ tích hợp UI kính mờ ở Giai đoạn 3)!");
+            }
+            PlatformEvent::HookError(err) => {
+                eprintln!("  ❌ Lỗi Hook: {err}");
+            }
+            PlatformEvent::RequestQuit => {
+                println!("\n👋 Đang gỡ Hook an toàn và thoát MinKey...");
+                break;
+            }
+            PlatformEvent::EngineStateUpdated { .. } => {}
+        }
+    }
+
+    service.shutdown();
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}...")
+    } else {
+        head
+    }
+}

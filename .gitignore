@@ -1,0 +1,12 @@
+/target
+/node_modules
+/dist
+/.tauri
+/src-tauri/gen/schemas
+.env
+.env.*
+*.log
+*.exe
+*.msi
+.DS_Store
+Thumbs.db

@@ -1,0 +1,177 @@
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetKeyState, VIRTUAL_KEY, VK_ADD, VK_BACK, VK_CAPITAL, VK_CONTROL,
+    VK_DECIMAL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LCONTROL,
+    VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_NUMLOCK, VK_NUMPAD0,
+    VK_NUMPAD9, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7,
+    VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR, VK_RCONTROL, VK_RETURN,
+    VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
+};
+
+/// Decoded action from a Win32 virtual key code and active keyboard modifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MappedKey {
+    Char(char),
+    Backspace,
+    NavigationOrReset,
+    Modifier,
+    Ignore,
+}
+
+/// Snapshot of physical modifier keys at the instant of a hook event.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ModifierSnapshot {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub win: bool,
+    pub caps_lock: bool,
+    pub num_lock: bool,
+}
+
+impl ModifierSnapshot {
+    pub fn query_current() -> Self {
+        unsafe {
+            let shift = is_down(VK_SHIFT) || is_down(VK_LSHIFT) || is_down(VK_RSHIFT);
+            let ctrl = is_down(VK_CONTROL) || is_down(VK_LCONTROL) || is_down(VK_RCONTROL);
+            let alt = is_down(VK_MENU) || is_down(VK_LMENU) || is_down(VK_RMENU);
+            let win = is_down(VK_LWIN) || is_down(VK_RWIN);
+            let caps_lock = (GetKeyState(i32::from(VK_CAPITAL.0)) & 1) != 0;
+            let num_lock = (GetKeyState(i32::from(VK_NUMLOCK.0)) & 1) != 0;
+            Self {
+                shift,
+                ctrl,
+                alt,
+                win,
+                caps_lock,
+                num_lock,
+            }
+        }
+    }
+
+    pub const fn has_command_modifier(self) -> bool {
+        self.ctrl || self.alt || self.win
+    }
+}
+
+#[inline]
+unsafe fn is_down(vk: VIRTUAL_KEY) -> bool {
+    (unsafe { GetAsyncKeyState(i32::from(vk.0)) } as u16 & 0x8000) != 0
+}
+
+pub fn is_ctrl_vk(vk: u32) -> bool {
+    vk == u32::from(VK_CONTROL.0) || vk == u32::from(VK_LCONTROL.0) || vk == u32::from(VK_RCONTROL.0)
+}
+
+pub fn is_shift_vk(vk: u32) -> bool {
+    vk == u32::from(VK_SHIFT.0) || vk == u32::from(VK_LSHIFT.0) || vk == u32::from(VK_RSHIFT.0)
+}
+
+/// Maps a Win32 `vkCode` into a `MappedKey` without mutating OS dead-key state.
+pub fn map_virtual_key(vk_code: u32, mods: ModifierSnapshot) -> MappedKey {
+    let vk = VIRTUAL_KEY(vk_code as u16);
+
+    // 1. Modifiers
+    if matches!(
+        vk,
+        VK_SHIFT
+            | VK_LSHIFT
+            | VK_RSHIFT
+            | VK_CONTROL
+            | VK_LCONTROL
+            | VK_RCONTROL
+            | VK_MENU
+            | VK_LMENU
+            | VK_RMENU
+            | VK_LWIN
+            | VK_RWIN
+            | VK_CAPITAL
+            | VK_NUMLOCK
+    ) {
+        return MappedKey::Modifier;
+    }
+
+    // 2. Backspace
+    if vk == VK_BACK {
+        return MappedKey::Backspace;
+    }
+
+    // 3. Navigation, editing & function keys that move the caret or break typing flow
+    if matches!(
+        vk,
+        VK_LEFT
+            | VK_RIGHT
+            | VK_UP
+            | VK_DOWN
+            | VK_HOME
+            | VK_END
+            | VK_PRIOR
+            | VK_NEXT
+            | VK_DELETE
+            | VK_INSERT
+            | VK_ESCAPE
+    ) || (0x70..=0x87).contains(&vk_code)
+    {
+        return MappedKey::NavigationOrReset;
+    }
+
+    // 4. Alphabetic keys `A`..`Z` (`0x41`..=`0x5A`)
+    if (0x41..=0x5A).contains(&vk_code) {
+        let upper = mods.shift ^ mods.caps_lock;
+        let base_ascii = (vk_code as u8) - b'A' + if upper { b'A' } else { b'a' };
+        return MappedKey::Char(base_ascii as char);
+    }
+
+    // 5. Top-row digits `0`..`9` (`0x30`..=`0x39`)
+    if (0x30..=0x39).contains(&vk_code) {
+        let ch = if mods.shift {
+            match vk_code - 0x30 {
+                0 => ')',
+                1 => '!',
+                2 => '@',
+                3 => '#',
+                4 => '$',
+                5 => '%',
+                6 => '^',
+                7 => '&',
+                8 => '*',
+                9 => '(',
+                _ => unreachable!(),
+            }
+        } else {
+            ((vk_code as u8) - 0x30 + b'0') as char
+        };
+        return MappedKey::Char(ch);
+    }
+
+    // 6. Numpad digits & operators
+    if vk_code >= u32::from(VK_NUMPAD0.0) && vk_code <= u32::from(VK_NUMPAD9.0) {
+        if mods.num_lock && !mods.shift {
+            let digit = ((vk_code - u32::from(VK_NUMPAD0.0)) as u8 + b'0') as char;
+            return MappedKey::Char(digit);
+        }
+        return MappedKey::NavigationOrReset;
+    }
+
+    match vk {
+        VK_SPACE => MappedKey::Char(' '),
+        VK_RETURN => MappedKey::Char('\n'),
+        VK_TAB => MappedKey::Char('\t'),
+        VK_MULTIPLY => MappedKey::Char('*'),
+        VK_ADD => MappedKey::Char('+'),
+        VK_SUBTRACT => MappedKey::Char('-'),
+        VK_DECIMAL => MappedKey::Char('.'),
+        VK_DIVIDE => MappedKey::Char('/'),
+        VK_OEM_1 => MappedKey::Char(if mods.shift { ':' } else { ';' }),
+        VK_OEM_PLUS => MappedKey::Char(if mods.shift { '+' } else { '=' }),
+        VK_OEM_COMMA => MappedKey::Char(if mods.shift { '<' } else { ',' }),
+        VK_OEM_MINUS => MappedKey::Char(if mods.shift { '_' } else { '-' }),
+        VK_OEM_PERIOD => MappedKey::Char(if mods.shift { '>' } else { '.' }),
+        VK_OEM_2 => MappedKey::Char(if mods.shift { '?' } else { '/' }),
+        VK_OEM_3 => MappedKey::Char(if mods.shift { '~' } else { '`' }),
+        VK_OEM_4 => MappedKey::Char(if mods.shift { '{' } else { '[' }),
+        VK_OEM_5 => MappedKey::Char(if mods.shift { '|' } else { '\\' }),
+        VK_OEM_6 => MappedKey::Char(if mods.shift { '}' } else { ']' }),
+        VK_OEM_7 => MappedKey::Char(if mods.shift { '"' } else { '\'' }),
+        _ => MappedKey::Ignore,
+    }
+}
