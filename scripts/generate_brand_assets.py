@@ -161,7 +161,7 @@ def generate_installer_bmps(master_icon: Image.Image) -> None:
     author = "by Quốc Minh"
     au_w = d.textlength(author, font=f_small_bold)
     d.text(((164 - au_w) / 2, 262), author, fill=(224, 231, 255, 255), font=f_small_bold)
-    ver = "v0.1.0 · Rust + Tauri v2"
+    ver = "v0.2.0 · Rust + Tauri v2"
     v_w = d.textlength(ver, font=f_tiny)
     d.text(((164 - v_w) / 2, 282), ver, fill=(148, 163, 184, 220), font=f_tiny)
     # Subtle right accent hairline

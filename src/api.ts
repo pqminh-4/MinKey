@@ -93,15 +93,15 @@ const FALLBACK_SNAPSHOT: AppSnapshot = {
   ],
   ai: {
     enabled: true,
-    provider: "gemini",
-    model: "gemini-2.5-flash",
-    endpoint_url: "http://localhost:11434/v1",
+    provider: "gemini_web",
+    model: "default",
+    endpoint_url: "",
     hotkey_label: "Ctrl + Shift + Space",
     has_api_key: false,
   },
   recent_apps: [],
   app_icons: {},
-  last_latency_us: 18,
+  last_latency_us: 0,
 };
 
 let mockState: AppSnapshot = structuredClone(FALLBACK_SNAPSHOT);
@@ -357,6 +357,23 @@ export const minkeyApi = {
   async openWebAiLogin(provider: string): Promise<void> {
     if (isTauri()) {
       await invoke<void>("open_web_ai_login", { provider });
+    }
+  },
+
+  async focusWebAiWindow(provider: string): Promise<void> {
+    if (isTauri()) {
+      await invoke<void>("focus_web_ai_window", { provider });
+    }
+  },
+
+  async readSystemClipboard(): Promise<string> {
+    if (isTauri()) {
+      return invoke<string>("read_system_clipboard");
+    }
+    try {
+      return await navigator.clipboard.readText();
+    } catch {
+      return "";
     }
   },
 

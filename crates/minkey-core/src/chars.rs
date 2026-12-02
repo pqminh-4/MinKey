@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization;
 
 /// Six phonological tones of Vietnamese.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -339,7 +340,7 @@ impl VnLetter {
 /// Strip all Vietnamese tones and vowel/consonant diacritics, preserving ASCII case.
 pub fn strip_diacritics(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
+    for ch in input.nfc() {
         if let Some(letter) = VnLetter::from_unicode(ch) {
             match letter {
                 VnLetter::Vowel {

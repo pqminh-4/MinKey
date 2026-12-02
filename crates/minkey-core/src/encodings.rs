@@ -165,8 +165,7 @@ fn push_vni_vowel(
         return;
     }
 
-    // `ỵ` / `Ỵ` is 1-byte in VNI Windows (`\u{00EE}` / `\u{00CE}`? Wait: `\u{00EE}` is breve-tilde suffix after `a`, standalone it is `ỵ`!)
-    // Actually using `y` + plain tone suffix (`\u{00FA}`) vs `\u{00EE}`: in VNI Windows `ỵ` = `\u{00EE}` (`î`) and `Ỵ` = `\u{00CE}` (`Î`)!
+    // `ỵ` / `Ỵ` is 1-byte in VNI Windows (`\u{00EE}` = `î`, `\u{00CE}` = `Î`).
     if base == BaseVowel::Y && tone == Tone::Nang {
         out.push(if upper { '\u{00CE}' } else { '\u{00EE}' });
         return;
@@ -183,35 +182,35 @@ fn push_vni_vowel(
     };
     out.push(first);
 
-    // Determine optional second char (diacritic + tone suffix)
+    // Determine optional second char (authentic VNI-Windows / VNI-Times diacritic + tone suffix)
     let suffix = match modifier {
         VowelMod::Circumflex => match (tone, upper) {
             (Tone::Ngang, false) => Some('\u{00E2}'),
             (Tone::Sac, false) => Some('\u{00E1}'),
             (Tone::Huyen, false) => Some('\u{00E0}'),
-            (Tone::Hoi, false) => Some('\u{00E4}'),
+            (Tone::Hoi, false) => Some('\u{00E5}'),
             (Tone::Nga, false) => Some('\u{00E3}'),
-            (Tone::Nang, false) => Some('\u{00E5}'),
+            (Tone::Nang, false) => Some('\u{00E4}'),
             (Tone::Ngang, true) => Some('\u{00C2}'),
             (Tone::Sac, true) => Some('\u{00C1}'),
             (Tone::Huyen, true) => Some('\u{00C0}'),
-            (Tone::Hoi, true) => Some('\u{00C4}'),
+            (Tone::Hoi, true) => Some('\u{00C5}'),
             (Tone::Nga, true) => Some('\u{00C3}'),
-            (Tone::Nang, true) => Some('\u{00C5}'),
+            (Tone::Nang, true) => Some('\u{00C4}'),
         },
         VowelMod::Breve => match (tone, upper) {
             (Tone::Ngang, false) => Some('\u{00EA}'),
             (Tone::Sac, false) => Some('\u{00E9}'),
             (Tone::Huyen, false) => Some('\u{00E8}'),
-            (Tone::Hoi, false) => Some('\u{00EB}'),
-            (Tone::Nga, false) => Some('\u{00FB}'), // note: `\u{00EE}` is `ỵ`, wait: after `a`, `\u{00EE}` is unambiguous! Let's use `\u{00EE}` after `a`!
-            (Tone::Nang, false) => Some('\u{00EF}'),
+            (Tone::Hoi, false) => Some('\u{00FA}'),
+            (Tone::Nga, false) => Some('\u{00FC}'),
+            (Tone::Nang, false) => Some('\u{00EB}'),
             (Tone::Ngang, true) => Some('\u{00CA}'),
             (Tone::Sac, true) => Some('\u{00C9}'),
             (Tone::Huyen, true) => Some('\u{00C8}'),
-            (Tone::Hoi, true) => Some('\u{00CB}'),
-            (Tone::Nga, true) => Some('\u{00CE}'),
-            (Tone::Nang, true) => Some('\u{00CF}'),
+            (Tone::Hoi, true) => Some('\u{00DA}'),
+            (Tone::Nga, true) => Some('\u{00DC}'),
+            (Tone::Nang, true) => Some('\u{00CB}'),
         },
         VowelMod::None | VowelMod::Horn => match (tone, upper) {
             (Tone::Ngang, _) => None,
@@ -219,20 +218,13 @@ fn push_vni_vowel(
             (Tone::Huyen, false) => Some('\u{00F8}'),
             (Tone::Hoi, false) => Some('\u{00FB}'),
             (Tone::Nga, false) => Some('\u{00F5}'),
-            (Tone::Nang, false) => Some('\u{00FA}'),
+            (Tone::Nang, false) => Some('\u{00EF}'),
             (Tone::Sac, true) => Some('\u{00D9}'),
             (Tone::Huyen, true) => Some('\u{00D8}'),
             (Tone::Hoi, true) => Some('\u{00DB}'),
             (Tone::Nga, true) => Some('\u{00D5}'),
-            (Tone::Nang, true) => Some('\u{00DA}'),
+            (Tone::Nang, true) => Some('\u{00CF}'),
         },
-    };
-
-    // Fix exact VNI breve-nga (`ẵ` = `a\u{00EE}`, `Ẵ` = `A\u{00CE}`)
-    let suffix = if modifier == VowelMod::Breve && tone == Tone::Nga {
-        Some(if upper { '\u{00CE}' } else { '\u{00EE}' })
-    } else {
-        suffix
     };
 
     if let Some(s) = suffix {
@@ -338,13 +330,13 @@ fn parse_vni_suffix(
     existing_mod: VowelMod,
     nx: char,
 ) -> Option<(VowelMod, Tone)> {
-    // Plain tone suffixes
+    // Plain tone suffixes (authentic VNI-Windows: Sắc=F9/D9, Huyền=F8/D8, Hỏi=FB/DB, Ngã=F5/D5, Nặng=EF/CF)
     match nx {
         '\u{00F9}' | '\u{00D9}' => return Some((VowelMod::None, Tone::Sac)),
         '\u{00F8}' | '\u{00D8}' => return Some((VowelMod::None, Tone::Huyen)),
         '\u{00FB}' | '\u{00DB}' => return Some((VowelMod::None, Tone::Hoi)),
         '\u{00F5}' | '\u{00D5}' => return Some((VowelMod::None, Tone::Nga)),
-        '\u{00FA}' | '\u{00DA}' => return Some((VowelMod::None, Tone::Nang)),
+        '\u{00EF}' | '\u{00CF}' => return Some((VowelMod::None, Tone::Nang)),
         _ => {}
     }
 
@@ -352,28 +344,28 @@ fn parse_vni_suffix(
         return None;
     }
 
-    // Circumflex suffixes (valid on A, E, O)
+    // Circumflex suffixes (valid on A, E, O: Ngang=E2/C2, Sắc=E1/C1, Huyền=E0/C0, Hỏi=E5/C5, Ngã=E3/C3, Nặng=E4/C4)
     if matches!(base, BaseVowel::A | BaseVowel::E | BaseVowel::O) {
         match nx {
             '\u{00E2}' | '\u{00C2}' => return Some((VowelMod::Circumflex, Tone::Ngang)),
             '\u{00E1}' | '\u{00C1}' => return Some((VowelMod::Circumflex, Tone::Sac)),
             '\u{00E0}' | '\u{00C0}' => return Some((VowelMod::Circumflex, Tone::Huyen)),
-            '\u{00E4}' | '\u{00C4}' => return Some((VowelMod::Circumflex, Tone::Hoi)),
+            '\u{00E5}' | '\u{00C5}' => return Some((VowelMod::Circumflex, Tone::Hoi)),
             '\u{00E3}' | '\u{00C3}' => return Some((VowelMod::Circumflex, Tone::Nga)),
-            '\u{00E5}' | '\u{00C5}' => return Some((VowelMod::Circumflex, Tone::Nang)),
+            '\u{00E4}' | '\u{00C4}' => return Some((VowelMod::Circumflex, Tone::Nang)),
             _ => {}
         }
     }
 
-    // Breve suffixes (valid on A)
+    // Breve suffixes (valid on A: Ngang=EA/CA, Sắc=E9/C9, Huyền=E8/C8, Hỏi=FA/DA, Ngã=FC/DC, Nặng=EB/CB)
     if base == BaseVowel::A {
         match nx {
             '\u{00EA}' | '\u{00CA}' => return Some((VowelMod::Breve, Tone::Ngang)),
             '\u{00E9}' | '\u{00C9}' => return Some((VowelMod::Breve, Tone::Sac)),
             '\u{00E8}' | '\u{00C8}' => return Some((VowelMod::Breve, Tone::Huyen)),
-            '\u{00EB}' | '\u{00CB}' => return Some((VowelMod::Breve, Tone::Hoi)),
-            '\u{00EE}' | '\u{00CE}' => return Some((VowelMod::Breve, Tone::Nga)),
-            '\u{00EF}' | '\u{00CF}' => return Some((VowelMod::Breve, Tone::Nang)),
+            '\u{00FA}' | '\u{00DA}' => return Some((VowelMod::Breve, Tone::Hoi)),
+            '\u{00FC}' | '\u{00DC}' => return Some((VowelMod::Breve, Tone::Nga)),
+            '\u{00EB}' | '\u{00CB}' => return Some((VowelMod::Breve, Tone::Nang)),
             _ => {}
         }
     }

@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ArrowRightLeft,
   ClipboardCopy,
@@ -54,12 +54,28 @@ export function ToolkitProfilesPage({
   const [outputText, setOutputText] = useState("");
 
   const [newProfileName, setNewProfileName] = useState("");
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const jsonFileInputRef = useRef<HTMLInputElement | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
 
   const notify = (msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast(null), 3200);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 3200);
   };
 
   const runConversion = async (textOverride?: string) => {
@@ -75,15 +91,27 @@ export function ToolkitProfilesPage({
   };
 
   const handlePasteAndConvert = async () => {
-    const clip = await navigator.clipboard.readText();
-    setInputText(clip);
-    await runConversion(clip);
+    try {
+      const clip = await minkeyApi.readSystemClipboard();
+      if (!clip) {
+        notify("Clipboard hiện đang trống hoặc không chứa văn bản.");
+        return;
+      }
+      setInputText(clip);
+      await runConversion(clip);
+    } catch (err) {
+      notify(`Không thể đọc Clipboard: ${String(err)}`);
+    }
   };
 
   const handleCopyResult = async () => {
     if (!outputText) return;
-    await navigator.clipboard.writeText(outputText);
-    notify("Đã sao chép văn bản kết quả vào Clipboard!");
+    try {
+      await navigator.clipboard.writeText(outputText);
+      notify("Đã sao chép văn bản kết quả vào Clipboard!");
+    } catch (err) {
+      notify(`Không thể sao chép vào Clipboard: ${String(err)}`);
+    }
   };
 
   const handleCreateProfile = async () => {
@@ -95,18 +123,31 @@ export function ToolkitProfilesPage({
   };
 
   const handleExportProfileFile = async () => {
-    const json = await minkeyApi.exportBackupJson();
-    await navigator.clipboard.writeText(json);
-    const blob = new Blob([json], { type: "application/json;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "minkey-profiles.minkey.json";
-    a.click();
-    URL.revokeObjectURL(url);
-    notify(
-      "Đã tải xuống minkey-profiles.minkey.json & sao chép vào Clipboard!"
-    );
+    try {
+      const json = await minkeyApi.exportBackupJson();
+      const blob = new Blob([json], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "minkey-profiles.minkey.json";
+      a.click();
+      URL.revokeObjectURL(url);
+
+      let copied = false;
+      try {
+        await navigator.clipboard.writeText(json);
+        copied = true;
+      } catch {
+        // Non-fatal: file download already succeeded
+      }
+      notify(
+        copied
+          ? "Đã tải xuống minkey-profiles.minkey.json & sao chép vào Clipboard!"
+          : "Đã tải xuống minkey-profiles.minkey.json!"
+      );
+    } catch (err) {
+      notify(`Lỗi xuất hồ sơ: ${String(err)}`);
+    }
   };
 
   const handleImportJsonFile = async (file: File | undefined) => {
@@ -128,7 +169,11 @@ export function ToolkitProfilesPage({
         type="file"
         accept=".json"
         className="hidden"
-        onChange={(e) => void handleImportJsonFile(e.target.files?.[0])}
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          e.target.value = "";
+          void handleImportJsonFile(file);
+        }}
       />
 
       <SectionHeader
@@ -207,6 +252,21 @@ export function ToolkitProfilesPage({
           label="Chế độ Eco RAM (Giải phóng WebView khi đóng bảng điều khiển)"
           description="Khi bật, nhấn dấu X sẽ giải phóng hoàn toàn bộ nhớ giao diện, chỉ giữ lại nhân bắt phím & Floating HUD siêu nhẹ (~8–12MB) dưới System Tray."
           badge="Eco"
+        />
+
+        <GlassToggle
+          checked={snapshot.ui_theme === "light"}
+          onChange={async (nextLight) => {
+            const nextTheme = nextLight ? "light" : "dark";
+            const snap = await minkeyApi.setAppPreferences(
+              snapshot.eco_ram_mode,
+              nextTheme
+            );
+            onSnapshotUpdated(snap);
+          }}
+          label="Giao diện Sáng (Frosted Pearl Light Glass)"
+          description="Chuyển đổi giữa nền kính mờ tối Obsidian Aurora và nền kính mờ sáng hài hoà cùng hiệu ứng Acrylic/Mica của Windows 11."
+          badge="Theme"
         />
       </GlassCard>
 
@@ -407,19 +467,39 @@ export function ToolkitProfilesPage({
                   </div>
                 </button>
 
-                {snapshot.profiles.length > 1 && (
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      const snap = await minkeyApi.deleteProfile(prof.id);
-                      onSnapshotUpdated(snap);
-                    }}
-                    title="Xoá hồ sơ"
-                    className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-500/15 hover:text-rose-300 cursor-pointer"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                )}
+                {snapshot.profiles.length > 1 &&
+                  (confirmDeleteId === prof.id ? (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          setConfirmDeleteId(null);
+                          const snap = await minkeyApi.deleteProfile(prof.id);
+                          onSnapshotUpdated(snap);
+                          notify(`Đã xoá hồ sơ "${prof.name}".`);
+                        }}
+                        className="rounded-lg border border-rose-400/45 bg-rose-500/20 px-2 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/35 cursor-pointer"
+                      >
+                        Xoá ngay
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(null)}
+                        className="rounded-lg px-2 py-1 text-[11px] text-slate-400 hover:bg-white/5 hover:text-white cursor-pointer"
+                      >
+                        Huỷ
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteId(prof.id)}
+                      title="Xoá hồ sơ"
+                      className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-500/15 hover:text-rose-300 cursor-pointer"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  ))}
               </div>
             );
           })}
@@ -440,7 +520,7 @@ export function ToolkitProfilesPage({
                   MinKey — Bộ gõ Tiếng Việt Thế hệ Mới
                 </h3>
                 <span className="rounded-md border border-cyan-400/30 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-200">
-                  v0.1.0
+                  v0.2.0
                 </span>
               </div>
               <p className="mt-1 flex items-center gap-1.5 text-xs text-slate-300">

@@ -44,6 +44,7 @@ pub struct ProcessResult {
 #[derive(Debug, Clone)]
 struct BoundaryBackup {
     raw_keys: Vec<char>,
+    raw_owners: Vec<Option<usize>>,
     letters: Vec<VnLetter>,
     active_tone: Tone,
     literal_locked: bool,
@@ -59,6 +60,8 @@ pub struct Engine {
     snippets: SnippetStore,
     /// Exact sequence of physical characters pressed during the current word.
     raw_keys: Vec<char>,
+    /// Optional index into `letters` owned by each keystroke in `raw_keys` (`None` = syllable tone / literal).
+    raw_owners: Vec<Option<usize>>,
     /// Structured Vietnamese letters for the current word.
     letters: Vec<VnLetter>,
     /// Active tone of the current syllable.
@@ -87,6 +90,7 @@ impl Engine {
             config,
             snippets: SnippetStore::with_defaults(),
             raw_keys: Vec::with_capacity(24),
+            raw_owners: Vec::with_capacity(24),
             letters: Vec::with_capacity(24),
             active_tone: Tone::Ngang,
             literal_locked: false,
@@ -135,12 +139,29 @@ impl Engine {
 
     fn clear_active_word(&mut self) {
         self.raw_keys.clear();
+        self.raw_owners.clear();
         self.letters.clear();
         self.active_tone = Tone::Ngang;
         self.literal_locked = false;
         self.double_undo_min_len = None;
         self.displayed_encoded.clear();
         self.last_bracket_char = None;
+    }
+
+    fn push_raw(&mut self, ch: char, owner: Option<usize>) {
+        self.raw_keys.push(ch);
+        self.raw_owners.push(owner);
+    }
+
+    fn set_last_raw_owner(&mut self, owner: Option<usize>) {
+        if let Some(last) = self.raw_owners.last_mut() {
+            *last = owner;
+        }
+    }
+
+    fn pop_raw(&mut self) {
+        self.raw_keys.pop();
+        self.raw_owners.pop();
     }
 
     pub fn current_word_utf8(&self) -> String {
@@ -163,6 +184,7 @@ impl Engine {
                 backup.trailing_boundary_chars = backup.trailing_boundary_chars.saturating_sub(1);
                 if backup.trailing_boundary_chars == 0 {
                     self.raw_keys = backup.raw_keys;
+                    self.raw_owners = backup.raw_owners;
                     self.letters = backup.letters;
                     self.active_tone = backup.active_tone;
                     self.literal_locked = backup.literal_locked;
@@ -200,7 +222,7 @@ impl Engine {
         self.last_bracket_char = None;
 
         if self.literal_locked {
-            self.raw_keys.pop();
+            self.pop_raw();
             if self.raw_keys.is_empty() {
                 self.clear_active_word();
                 return ProcessResult {
@@ -233,6 +255,7 @@ impl Engine {
                     let _ = replayed.process_char(c);
                 }
                 self.raw_keys = replayed.raw_keys;
+                self.raw_owners = replayed.raw_owners;
                 self.letters = replayed.letters;
                 self.active_tone = replayed.active_tone;
                 self.literal_locked = replayed.literal_locked;
@@ -258,20 +281,13 @@ impl Engine {
             };
         }
 
-        // Pop the last visual letter from `letters`
-        if let Some(removed) = self.letters.pop() {
-            // If we removed the vowel carrying the tone and no vowels remain, clear active_tone
-            if !self.letters.iter().any(|l| l.is_vowel()) {
+        // Pop the last visual letter from `letters` and drop only the raw keystrokes owned by it
+        // so original ASCII keystrokes for remaining letters stay intact for Smart English Restore!
+        let removed_idx = self.letters.len().saturating_sub(1);
+        if self.letters.pop().is_some() {
+            let clear_tone = !self.letters.iter().any(|l| l.is_vowel());
+            if clear_tone {
                 self.active_tone = Tone::Ngang;
-            } else if removed.is_vowel() && removed.tone() != Tone::Ngang {
-                // Deleting a toned vowel clears the syllable tone if it was the only vowel,
-                // or repositions onto remaining vowels (`hoàn` -> backspace `n` keeps `Huyen` on `hoà`/`hòa`,
-                // whereas `hòa` -> backspace `a` keeps `ò` or clears? Standard IME: deleting a letter keeps syllable tone on remaining vowel unless toned single vowel deleted)
-                let _ = apply_tone_to_letters(
-                    &mut self.letters,
-                    self.active_tone,
-                    self.config.tone_style,
-                );
             } else {
                 let _ = apply_tone_to_letters(
                     &mut self.letters,
@@ -279,9 +295,25 @@ impl Engine {
                     self.config.tone_style,
                 );
             }
+
+            if self.raw_owners.len() == self.raw_keys.len() {
+                let mut kept_keys = Vec::with_capacity(self.raw_keys.len());
+                let mut kept_owners = Vec::with_capacity(self.raw_owners.len());
+                for (&k, &owner) in self.raw_keys.iter().zip(self.raw_owners.iter()) {
+                    if owner == Some(removed_idx) {
+                        continue;
+                    }
+                    if clear_tone && owner.is_none() {
+                        continue;
+                    }
+                    kept_keys.push(k);
+                    kept_owners.push(owner);
+                }
+                self.raw_keys = kept_keys;
+                self.raw_owners = kept_owners;
+            }
         }
 
-        // Rebuild raw_keys to stay synchronized with remaining surface so future edits remain coherent
         let new_utf8: String = self.letters.iter().map(|l| l.to_unicode()).collect();
         if self.letters.is_empty() {
             self.clear_active_word();
@@ -295,7 +327,10 @@ impl Engine {
             };
         }
 
-        self.raw_keys = new_utf8.chars().collect();
+        if self.raw_keys.is_empty() {
+            self.raw_keys = new_utf8.chars().collect();
+            self.raw_owners = vec![None; self.raw_keys.len()];
+        }
         let new_encoded = encode_utf8_to_charset(&new_utf8, self.config.charset);
         self.displayed_encoded = new_encoded.clone();
         let action = diff_for_backspace(&prev_displayed, &new_encoded);
@@ -328,9 +363,12 @@ impl Engine {
         }
 
         // Check if `ch` is a word-continuing key or a boundary separator (Space, Enter, punctuation, etc.)
-        // Special VIQR nuance: `.` and `?` at the end of a sentence vs tone marks:
-        // In VIQR, `.` and `?` are tone marks ONLY if there is a vowel in the current buffer and tone isn't locked.
-        let is_word = is_word_key(ch, self.config.input_method, self.config.telex_bracket_vowels);
+        let is_word = is_word_key(
+            ch,
+            self.config.input_method,
+            self.config.telex_bracket_vowels,
+            &self.config.custom_keymap,
+        );
 
         if !is_word {
             return self.handle_word_boundary(ch, snippet_ctx);
@@ -340,7 +378,7 @@ impl Engine {
         self.boundary_backup = None;
 
         let prev_displayed = self.displayed_encoded.clone();
-        self.raw_keys.push(ch);
+        self.push_raw(ch, None);
 
         // If literal_locked is already active for this word, check if `ch` is a non-alphabetic boundary
         // or append `ch` literally
@@ -394,7 +432,7 @@ impl Engine {
             // or `"tháng9"`), treat it cleanly as a boundary char so `"tháng"` stays `"tháng9"` and
             // Backspace recalls `"la"` / `"tháng"`!
             if !self.try_append_shorthand_or_letter(ch) {
-                self.raw_keys.pop();
+                self.pop_raw();
                 return self.handle_word_boundary(ch, snippet_ctx);
             }
         }
@@ -507,7 +545,7 @@ impl Engine {
         }
 
         if ch.is_ascii_alphanumeric() || ch == '_' {
-            self.raw_keys.push(ch);
+            self.push_raw(ch, None);
             let s = self.current_raw_string();
             self.displayed_encoded = s.clone();
             ProcessResult {
@@ -580,7 +618,16 @@ impl Engine {
 
         if self.config.snippets_enabled
             && matches!(boundary_ch, ' ' | '\n' | '\r' | '\t' | ',' | '.' | ';' | ':' | '!' | '?')
-            && let Some(expansion) = self.snippets.expand(&final_word_utf8, snippet_ctx)
+            && let Some(expansion) = self
+                .snippets
+                .expand(&final_word_utf8, snippet_ctx)
+                .or_else(|| {
+                    if final_word_utf8 != raw_string {
+                        self.snippets.expand(&raw_string, snippet_ctx)
+                    } else {
+                        None
+                    }
+                })
         {
             expanded_snippet = Some(expansion.text.clone());
             final_word_utf8 = expansion.text;
@@ -596,6 +643,7 @@ impl Engine {
             let saved_locked = self.literal_locked || restored_to_english;
             self.boundary_backup = Some(BoundaryBackup {
                 raw_keys: self.raw_keys.clone(),
+                raw_owners: self.raw_owners.clone(),
                 letters: self.letters.clone(),
                 active_tone: if saved_locked {
                     Tone::Ngang
@@ -646,6 +694,7 @@ impl Engine {
         let mut surface: String = self.letters.iter().map(|l| l.to_unicode()).collect();
         surface.push(raw_ch);
         self.raw_keys = surface.chars().collect();
+        self.raw_owners = vec![None; self.raw_keys.len()];
         self.literal_locked = true;
         self.double_undo_min_len = Some(self.raw_keys.len());
     }
@@ -680,6 +729,7 @@ impl Engine {
                     uppercase,
                     from_standalone_w: false,
                 });
+                self.set_last_raw_owner(Some(self.letters.len() - 1));
                 self.harmonize_uo_horn_if_needed();
                 self.last_bracket_char = Some(raw_ch);
                 true
@@ -743,8 +793,9 @@ impl Engine {
                 } = self.letters[0]
                 {
                     if d_stroke {
-                        // Already `đ`: pressing `d` again (`ddd` or `đid`) undoes `đ` -> `d` + literal `d`
-                        if is_adjacent_dd {
+                        // Already `đ`: pressing `d` adjacently (`ddd`) or pressing a dedicated non-letter
+                        // stroke key like VNI `9` (`d99` / `da99`) undoes `đ` -> `d` + literal key
+                        if is_adjacent_dd || !raw_ch.eq_ignore_ascii_case(&'d') {
                             self.letters[0] = VnLetter::Consonant {
                                 base: 'd',
                                 d_stroke: false,
@@ -774,6 +825,7 @@ impl Engine {
                         d_stroke: true,
                         uppercase,
                     };
+                    self.set_last_raw_owner(Some(0));
                     return true;
                 }
                 false
@@ -842,6 +894,7 @@ impl Engine {
                                 uppercase: raw_ch.is_ascii_uppercase(),
                                 from_standalone_w: false,
                             });
+                            self.set_last_raw_owner(Some(self.letters.len() - 1));
                             return true;
                         }
                         self.lock_after_double_undo(raw_ch);
@@ -873,6 +926,7 @@ impl Engine {
                         };
                         return false;
                     }
+                    self.set_last_raw_owner(Some(idx));
                     return true;
                 }
                 false
@@ -880,6 +934,9 @@ impl Engine {
 
             KeyIntent::BreveA => {
                 let spans = analyze_spans(&self.letters);
+                if !self.config.free_tone_marking && spans.vowel_end < self.letters.len() {
+                    return false;
+                }
                 for idx in (spans.vowel_start..spans.vowel_end).rev() {
                     if let VnLetter::Vowel {
                         base: BaseVowel::A,
@@ -893,6 +950,7 @@ impl Engine {
                             return true;
                         }
                         *modifier = VowelMod::Breve;
+                        self.set_last_raw_owner(Some(idx));
                         return true;
                     }
                 }
@@ -911,6 +969,9 @@ impl Engine {
         let spans = analyze_spans(&self.letters);
         let v_len = spans.vowel_end.saturating_sub(spans.vowel_start);
         if v_len == 0 {
+            return false;
+        }
+        if !self.config.free_tone_marking && spans.vowel_end < self.letters.len() {
             return false;
         }
 
@@ -965,6 +1026,7 @@ impl Engine {
                         *modifier = VowelMod::Horn;
                     }
                 }
+                self.set_last_raw_owner(Some(i1));
                 return true;
             }
         }
@@ -980,6 +1042,7 @@ impl Engine {
                     return true;
                 }
                 *modifier = VowelMod::Horn;
+                self.set_last_raw_owner(Some(idx));
                 return true;
             }
         }
@@ -991,25 +1054,24 @@ impl Engine {
         let spans = analyze_spans(&self.letters);
         let v_len = spans.vowel_end.saturating_sub(spans.vowel_start);
 
-        // 1. No active vowels yet (note: `qu` alone without another vowel has `v_start = 1`, `letters = [q, u]`;
-        // in `q-u-w`, does `quw` mean `qư`? No, `qư` doesn't exist in Vietnamese! Wait: `g-i-w` -> `giư` as in `giữ`!)
+        // 1. No active vowels yet: produce standalone `ư` when enabled in Telex
         if v_len == 0 {
             if !allow_standalone_u_horn {
                 return false;
             }
-            let is_start = self.letters.is_empty();
             self.letters.push(VnLetter::Vowel {
                 base: BaseVowel::U,
                 modifier: VowelMod::Horn,
                 tone: Tone::Ngang,
                 uppercase: raw_ch.is_ascii_uppercase(),
-                from_standalone_w: is_start,
+                from_standalone_w: true,
             });
+            self.set_last_raw_owner(Some(self.letters.len() - 1));
             return true;
         }
 
         // Special case: `gi` + `w` -> `letters` is `[g, i]`, `v_start = 1` (`i`).
-        // In Telex, typing `g-i-w-x` = `giữ`, `g-i-w-a-x` = `giữa`!
+        // In Telex, typing `g-i-w-x` = `giữ`, `g-i-w-a-x` = `giữa`, `g-i-w-w` = `giw`!
         if self.letters.len() == 2
             && allow_standalone_u_horn
             && matches!(
@@ -1034,9 +1096,14 @@ impl Engine {
                 modifier: VowelMod::Horn,
                 tone: Tone::Ngang,
                 uppercase: raw_ch.is_ascii_uppercase(),
-                from_standalone_w: false,
+                from_standalone_w: true,
             });
+            self.set_last_raw_owner(Some(self.letters.len() - 1));
             return true;
+        }
+
+        if !self.config.free_tone_marking && spans.vowel_end < self.letters.len() {
+            return false;
         }
 
         // 2. Check `uo` / `ưo` / `uơ` / `ươ` first
@@ -1083,6 +1150,7 @@ impl Engine {
                 if let VnLetter::Vowel { modifier: m, .. } = &mut self.letters[i1] {
                     *m = VowelMod::Breve;
                 }
+                self.set_last_raw_owner(Some(i1));
                 return true;
             }
 
@@ -1111,6 +1179,7 @@ impl Engine {
                 if let VnLetter::Vowel { modifier: m, .. } = &mut self.letters[i0] {
                     *m = VowelMod::Horn;
                 }
+                self.set_last_raw_owner(Some(i0));
                 return true;
             }
         }
@@ -1145,12 +1214,13 @@ impl Engine {
                             uppercase,
                             from_standalone_w,
                         };
+                        self.set_last_raw_owner(Some(idx));
                         return true;
                     }
                     BaseVowel::O | BaseVowel::U => {
                         if modifier == VowelMod::Horn {
                             if from_standalone_w && idx + 1 == self.letters.len() {
-                                // `w` + `w` (`ww` or `tww`) -> replace standalone `ư` with single literal `w`!
+                                // `w` + `w` (`ww`, `tww`, `giww`) -> replace standalone `ư` with single literal `w`!
                                 self.letters.pop();
                                 self.lock_after_double_undo(raw_ch);
                                 return true;
@@ -1172,6 +1242,7 @@ impl Engine {
                             uppercase,
                             from_standalone_w,
                         };
+                        self.set_last_raw_owner(Some(idx));
                         return true;
                     }
                     _ => {}
@@ -1233,6 +1304,7 @@ impl Engine {
             };
             if let Some(sec) = second {
                 self.letters.push(sec);
+                self.set_last_raw_owner(Some(self.letters.len() - 1));
                 return true;
             }
         }
@@ -1259,11 +1331,13 @@ impl Engine {
                 d_stroke: false,
                 uppercase: upper,
             });
+            self.set_last_raw_owner(Some(self.letters.len() - 1));
             self.harmonize_uo_horn_if_needed();
             return true;
         }
 
         self.letters.push(letter);
+        self.set_last_raw_owner(Some(self.letters.len() - 1));
         self.harmonize_uo_horn_if_needed();
         true
     }

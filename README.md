@@ -61,9 +61,9 @@ Tải trực tiếp bản phát hành mới nhất tại trang **[GitHub Release
 
 | Phiên bản | Mô tả | Khuyên dùng |
 | :--- | :--- | :--- |
-| **`MinKey_0.1.0_x64-setup.exe`** | Bộ cài đặt nhanh NSIS (tự tạo shortcut Start Menu / Desktop & gỡ cài đặt chuẩn Windows) | **Khuyên dùng nhất** |
-| **`MinKey_0.1.0_x64_en-US.msi`** | Gói cài đặt Windows Installer (MSI) | Doanh nghiệp / triển khai hàng loạt |
-| **`MinKey_0.1.0_x64_portable.exe`** | Bản chạy độc lập 1 file duy nhất, không cần cài đặt | Mang theo USB / chạy thử nhanh |
+| **`MinKey_0.2.0_x64-setup.exe`** | Bộ cài đặt nhanh NSIS (tự tạo shortcut Start Menu / Desktop & gỡ cài đặt chuẩn Windows) | **Khuyên dùng nhất** |
+| **`MinKey_0.2.0_x64_en-US.msi`** | Gói cài đặt Windows Installer (MSI) | Doanh nghiệp / triển khai hàng loạt |
+| **`MinKey_0.2.0_x64_portable.exe`** | Bản chạy độc lập 1 file duy nhất, không cần cài đặt | Mang theo USB / chạy thử nhanh |
 
 ---
 
@@ -98,9 +98,9 @@ pnpm install
 # 2. Chạy môi trường phát triển (Hot Reload)
 pnpm tauri dev
 
-# 3. Kiểm tra tĩnh & chạy toàn bộ bộ kiểm thử tự động (19/19 tests)
-cargo clippy --workspace --lib --tests -- -D warnings
-cargo test --lib --tests
+# 3. Kiểm tra tĩnh & chạy toàn bộ bộ kiểm thử tự động (28/28 tests)
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 pnpm run typecheck
 
 # 4. Đóng gói bản chạy độc lập (Portable .exe)

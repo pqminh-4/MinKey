@@ -2,7 +2,7 @@ pub mod config_store;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
 use std::thread;
 
 use config_store::{AiAssistantConfig, PersistentStore, UserProfile};
@@ -18,24 +18,36 @@ use minkey_core::{
 };
 use minkey_platform_win::{
     CapturedSelection, ForegroundAppInfo, PlatformEvent, PlatformService, PlatformSettings,
-    SharedState, SingleInstanceGuard, capture_inline_selection, commit_inline_replacement,
-    get_app_icon_data_url, is_auto_start_enabled, is_running_as_admin,
-    query_caret_or_cursor_point, read_clipboard_text, refocus_window, request_relaunch_as_admin,
-    set_auto_start_enabled, write_clipboard_text,
+    SharedState, SingleInstanceGuard, capture_inline_selection, clamp_hud_to_monitor_sized,
+    commit_inline_replacement, get_app_icon_data_url, get_monitor_dpi_at_point,
+    is_auto_start_enabled, is_running_as_admin, query_caret_or_cursor_point, read_clipboard_text,
+    refocus_window, request_relaunch_as_admin, set_auto_start_enabled, write_clipboard_text,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{
-    AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
-    WindowEvent,
+    AppHandle, Emitter, Manager, PhysicalPosition, RunEvent, State, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder, WindowEvent,
 };
 
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static CACHED_IS_ADMIN: OnceLock<bool> = OnceLock::new();
+
+fn cached_is_admin() -> bool {
+    *CACHED_IS_ADMIN.get_or_init(is_running_as_admin)
+}
 
 pub struct AppManagedState {
     pub shared: Arc<SharedState>,
     pub store: Mutex<PersistentStore>,
     pub pending_ai_capture: Mutex<CapturedSelection>,
-    pub _service: Mutex<PlatformService>,
+    pub service: Mutex<PlatformService>,
+}
+
+fn lock_store(managed: &AppManagedState) -> MutexGuard<'_, PersistentStore> {
+    managed
+        .store
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,17 +80,30 @@ pub struct SandboxInspection {
 }
 
 fn build_snapshot(managed: &AppManagedState) -> AppSnapshot {
-    let store = managed.store.lock().expect("store lock");
-    let profiles = store
-        .profiles
-        .iter()
-        .map(|p| ProfileBrief {
-            id: p.id.clone(),
-            name: p.name.clone(),
-        })
-        .collect();
-    let mut ai = store.active_profile().ai.clone();
-    ai.has_api_key = has_api_key(&ai.provider);
+    let (active_profile_id, profiles, eco_ram_mode, ui_theme, mut ai) = {
+        let store = lock_store(managed);
+        let profiles = store
+            .profiles
+            .iter()
+            .map(|p| ProfileBrief {
+                id: p.id.clone(),
+                name: p.name.clone(),
+            })
+            .collect();
+        (
+            store.active_profile_id.clone(),
+            profiles,
+            store.eco_ram_mode,
+            store.ui_theme.clone(),
+            store.active_profile().ai.clone(),
+        )
+    };
+
+    ai.has_api_key = if matches!(ai.provider.as_str(), "gemini" | "openai" | "ollama") {
+        has_api_key(&ai.provider)
+    } else {
+        false
+    };
 
     let recent_apps: Vec<ForegroundAppInfo> = managed
         .shared
@@ -95,11 +120,11 @@ fn build_snapshot(managed: &AppManagedState) -> AppSnapshot {
     }
 
     AppSnapshot {
-        active_profile_id: store.active_profile_id.clone(),
+        active_profile_id,
         profiles,
-        eco_ram_mode: store.eco_ram_mode,
-        ui_theme: store.ui_theme.clone(),
-        is_admin: is_running_as_admin(),
+        eco_ram_mode,
+        ui_theme,
+        is_admin: cached_is_admin(),
         auto_start_enabled: is_auto_start_enabled(),
         engine: managed.shared.engine_config(),
         platform: managed.shared.platform_settings(),
@@ -119,7 +144,8 @@ fn get_app_snapshot(state: State<'_, AppManagedState>) -> AppSnapshot {
 #[tauri::command]
 fn set_vietnamese_enabled(enabled: bool, state: State<'_, AppManagedState>) -> AppSnapshot {
     state.shared.set_vietnamese_mode(enabled);
-    if let Ok(mut store) = state.store.lock() {
+    {
+        let mut store = lock_store(&state);
         store.active_profile_mut().engine.vietnamese_enabled = enabled;
         let _ = store.save();
     }
@@ -129,7 +155,8 @@ fn set_vietnamese_enabled(enabled: bool, state: State<'_, AppManagedState>) -> A
 #[tauri::command]
 fn update_engine_config(config: EngineConfig, state: State<'_, AppManagedState>) -> AppSnapshot {
     state.shared.update_engine_config(config.clone());
-    if let Ok(mut store) = state.store.lock() {
+    {
+        let mut store = lock_store(&state);
         store.active_profile_mut().engine = config;
         let _ = store.save();
     }
@@ -142,7 +169,8 @@ fn update_platform_settings(
     state: State<'_, AppManagedState>,
 ) -> AppSnapshot {
     state.shared.update_platform_settings(settings.clone());
-    if let Ok(mut store) = state.store.lock() {
+    {
+        let mut store = lock_store(&state);
         store.active_profile_mut().platform = settings;
         let _ = store.save();
     }
@@ -151,7 +179,9 @@ fn update_platform_settings(
 
 #[tauri::command]
 fn update_ai_settings(ai: AiAssistantConfig, state: State<'_, AppManagedState>) -> AppSnapshot {
-    if let Ok(mut store) = state.store.lock() {
+    state.shared.set_ai_hotkey_enabled(ai.enabled);
+    {
+        let mut store = lock_store(&state);
         store.active_profile_mut().ai = ai;
         let _ = store.save();
     }
@@ -160,16 +190,34 @@ fn update_ai_settings(ai: AiAssistantConfig, state: State<'_, AppManagedState>) 
 
 #[tauri::command]
 fn set_app_preferences(
+    app: AppHandle,
     eco_ram_mode: bool,
     ui_theme: String,
     state: State<'_, AppManagedState>,
 ) -> AppSnapshot {
-    if let Ok(mut store) = state.store.lock() {
+    let normalized_theme = if ui_theme == "light" {
+        "light".to_string()
+    } else {
+        "dark".to_string()
+    };
+    {
+        let mut store = lock_store(&state);
         store.eco_ram_mode = eco_ram_mode;
-        store.ui_theme = ui_theme;
+        store.ui_theme = normalized_theme.clone();
         let _ = store.save();
     }
+    if let Some(win) = app.get_webview_window("dashboard") {
+        apply_glass_vibrancy(&win, &normalized_theme);
+    }
+    if let Some(win) = app.get_webview_window("ai-bar") {
+        apply_glass_vibrancy(&win, &normalized_theme);
+    }
     build_snapshot(&state)
+}
+
+#[tauri::command]
+fn read_system_clipboard() -> String {
+    read_clipboard_text().unwrap_or_default()
 }
 
 #[tauri::command]
@@ -242,30 +290,50 @@ fn convert_charset_text(
 fn inspect_sandbox_word(word: String, state: State<'_, AppManagedState>) -> SandboxInspection {
     let mut cfg = state.shared.engine_config();
     cfg.snippets_enabled = false;
-    let mut engine = Engine::new(cfg);
-    let mut last_breakdown = None;
-    for ch in word.chars() {
-        let res = engine.process_char(ch);
-        if res.breakdown.is_some() {
-            last_breakdown = res.breakdown;
+    cfg.vietnamese_enabled = true;
+
+    let mut feed_engine = Engine::new(cfg.clone());
+    let rendered = feed_engine.feed_str(&word);
+
+    // Inspect the last active word (empty if user just typed trailing whitespace)
+    let last_word_breakdown = if word.chars().last().is_none_or(char::is_whitespace) {
+        None
+    } else if let Some(last_tok) = word.split_whitespace().last() {
+        let mut inspect_engine = Engine::new(cfg);
+        let mut current_breakdown = None;
+        for ch in last_tok.chars() {
+            let res = inspect_engine.process_char(ch);
+            current_breakdown = res.breakdown;
         }
-    }
+        current_breakdown
+    } else {
+        None
+    };
+
     SandboxInspection {
-        rendered: engine.current_word_utf8(),
-        last_word_breakdown: last_breakdown,
+        rendered,
+        last_word_breakdown,
     }
 }
 
 #[tauri::command]
 fn switch_profile(profile_id: String, state: State<'_, AppManagedState>) -> AppSnapshot {
-    if let Ok(mut store) = state.store.lock()
-        && let Some(profile) = store.profiles.iter().find(|p| p.id == profile_id).cloned()
-    {
-        store.active_profile_id = profile_id;
+    let switched = {
+        let mut store = lock_store(&state);
+        if let Some(profile) = store.profiles.iter().find(|p| p.id == profile_id).cloned() {
+            store.active_profile_id = profile_id;
+            let _ = store.save();
+            Some(profile)
+        } else {
+            None
+        }
+    };
+    // Update `shared` AFTER releasing `store` lock to maintain strict lock ordering!
+    if let Some(profile) = switched {
         state.shared.update_engine_config(profile.engine);
         state.shared.update_platform_settings(profile.platform);
         state.shared.set_snippets(profile.snippets);
-        let _ = store.save();
+        state.shared.set_ai_hotkey_enabled(profile.ai.enabled);
     }
     build_snapshot(&state)
 }
@@ -273,9 +341,8 @@ fn switch_profile(profile_id: String, state: State<'_, AppManagedState>) -> AppS
 #[tauri::command]
 fn create_profile(name: String, state: State<'_, AppManagedState>) -> AppSnapshot {
     let trimmed = name.trim();
-    if !trimmed.is_empty()
-        && let Ok(mut store) = state.store.lock()
-    {
+    if !trimmed.is_empty() {
+        let mut store = lock_store(&state);
         let id = format!("profile_{}", chrono::Local::now().timestamp_millis());
         let current = store.active_profile().clone();
         let new_profile = UserProfile {
@@ -295,25 +362,35 @@ fn create_profile(name: String, state: State<'_, AppManagedState>) -> AppSnapsho
 
 #[tauri::command]
 fn delete_profile(profile_id: String, state: State<'_, AppManagedState>) -> AppSnapshot {
-    if let Ok(mut store) = state.store.lock()
-        && store.profiles.len() > 1
-    {
-        store.profiles.retain(|p| p.id != profile_id);
-        if store.active_profile_id == profile_id {
-            let fallback = store.profiles[0].clone();
-            store.active_profile_id = fallback.id;
-            state.shared.update_engine_config(fallback.engine);
-            state.shared.update_platform_settings(fallback.platform);
-            state.shared.set_snippets(fallback.snippets);
+    let fallback_to_apply = {
+        let mut store = lock_store(&state);
+        if store.profiles.len() > 1 {
+            store.profiles.retain(|p| p.id != profile_id);
+            let next_active = if store.active_profile_id == profile_id {
+                let fb = store.profiles[0].clone();
+                store.active_profile_id = fb.id.clone();
+                Some(fb)
+            } else {
+                None
+            };
+            let _ = store.save();
+            next_active
+        } else {
+            None
         }
-        let _ = store.save();
+    };
+    if let Some(fallback) = fallback_to_apply {
+        state.shared.update_engine_config(fallback.engine);
+        state.shared.update_platform_settings(fallback.platform);
+        state.shared.set_snippets(fallback.snippets);
+        state.shared.set_ai_hotkey_enabled(fallback.ai.enabled);
     }
     build_snapshot(&state)
 }
 
 #[tauri::command]
 fn export_backup_json(state: State<'_, AppManagedState>) -> Result<String, String> {
-    let store = state.store.lock().map_err(|e| e.to_string())?;
+    let store = lock_store(&state);
     serde_json::to_string_pretty(&*store).map_err(|e| e.to_string())
 }
 
@@ -322,29 +399,37 @@ fn import_backup_json(
     json_content: String,
     state: State<'_, AppManagedState>,
 ) -> Result<AppSnapshot, String> {
-    let parsed: PersistentStore =
+    let mut parsed: PersistentStore =
         serde_json::from_str(&json_content).map_err(|e| format!("JSON không hợp lệ: {e}"))?;
     if parsed.profiles.is_empty() {
         return Err("File cấu hình không chứa hồ sơ nào.".to_string());
     }
-    if let Ok(mut store) = state.store.lock() {
-        *store = parsed;
-        let active = store.active_profile().clone();
-        state.shared.update_engine_config(active.engine);
-        state.shared.update_platform_settings(active.platform);
-        state.shared.set_snippets(active.snippets);
-        store.save()?;
+    if !parsed
+        .profiles
+        .iter()
+        .any(|p| p.id == parsed.active_profile_id)
+    {
+        parsed.active_profile_id = parsed.profiles[0].id.clone();
     }
+
+    let active = {
+        let mut store = lock_store(&state);
+        *store = parsed;
+        store.save()?;
+        store.active_profile().clone()
+    };
+
+    state.shared.update_engine_config(active.engine);
+    state.shared.update_platform_settings(active.platform);
+    state.shared.set_snippets(active.snippets);
+    state.shared.set_ai_hotkey_enabled(active.ai.enabled);
+
     Ok(build_snapshot(&state))
 }
 
 #[tauri::command]
 fn close_dashboard_window(app: AppHandle, state: State<'_, AppManagedState>) {
-    let eco = state
-        .store
-        .lock()
-        .map(|s| s.eco_ram_mode)
-        .unwrap_or(false);
+    let eco = lock_store(&state).eco_ram_mode;
     if let Some(win) = app.get_webview_window("dashboard") {
         if eco {
             let _ = win.destroy();
@@ -364,7 +449,7 @@ fn set_auto_start(enabled: bool, state: State<'_, AppManagedState>) -> Result<Ap
 fn relaunch_admin(app: AppHandle, state: State<'_, AppManagedState>) -> Result<(), String> {
     request_relaunch_as_admin()?;
     QUIT_REQUESTED.store(true, Ordering::SeqCst);
-    if let Ok(mut svc) = state._service.lock() {
+    if let Ok(mut svc) = state.service.lock() {
         svc.shutdown();
     }
     app.exit(0);
@@ -456,10 +541,26 @@ async fn open_web_ai_login(app: AppHandle, provider: String) -> Result<(), Strin
     };
     let title = title.to_string();
     tauri::async_runtime::spawn_blocking(move || {
-        open_or_navigate_web_companion(&app, &url_str, &title)
+        open_or_navigate_web_companion(&app, &url_str, &title, true)
     })
     .await
     .map_err(|e| format!("Lỗi tác vụ mở Web AI Companion: {e}"))?
+}
+
+#[tauri::command]
+async fn focus_web_ai_window(app: AppHandle, provider: String) -> Result<(), String> {
+    let url_str = build_web_companion_url(&provider, "");
+    let title = if provider == "chatgpt_web" {
+        "MinKey AI Companion — ChatGPT"
+    } else {
+        "MinKey AI Companion — Google Gemini"
+    };
+    let title = title.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        open_or_navigate_web_companion(&app, &url_str, &title, false)
+    })
+    .await
+    .map_err(|e| format!("Lỗi tác vụ hiện Web AI Companion: {e}"))?
 }
 
 #[tauri::command]
@@ -481,8 +582,11 @@ async fn dispatch_web_ai_action(
     };
     let title = title.to_string();
     let prompt_out = prompt.clone();
+    // For ChatGPT Web we navigate to `?q=...` to pre-fill the prompt; for Gemini Web avoid reloading
+    // an already-open Gemini session so the user can press Ctrl+V instantaneously!
+    let force_navigate = provider == "chatgpt_web";
     tauri::async_runtime::spawn_blocking(move || {
-        open_or_navigate_web_companion(&app, &url_str, &title)
+        open_or_navigate_web_companion(&app, &url_str, &title, force_navigate)
     })
     .await
     .map_err(|e| format!("Lỗi tác vụ mở Web AI Companion: {e}"))??;
@@ -516,12 +620,24 @@ fn apply_clipboard_to_target(app: AppHandle, state: State<'_, AppManagedState>) 
     Ok(())
 }
 
-fn open_or_navigate_web_companion(app: &AppHandle, url_str: &str, title: &str) -> Result<(), String> {
+fn open_or_navigate_web_companion(
+    app: &AppHandle,
+    url_str: &str,
+    title: &str,
+    force_navigate: bool,
+) -> Result<(), String> {
     let parsed_url = tauri::Url::parse(url_str).map_err(|e| format!("URL không hợp lệ: {e}"))?;
 
     if let Some(win) = app.get_webview_window("web-ai") {
+        let same_host = win
+            .url()
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            == parsed_url.host_str().map(str::to_string);
         let _ = win.set_title(title);
-        let _ = win.navigate(parsed_url);
+        if force_navigate || !same_host {
+            let _ = win.navigate(parsed_url);
+        }
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
@@ -613,9 +729,32 @@ fn dismiss_ai_bar(app: AppHandle, state: State<'_, AppManagedState>) {
     }
 }
 
-pub fn show_or_create_ai_bar(app: &AppHandle, capture: &CapturedSelection) {
-    if let Some(win) = app.get_webview_window("ai-bar") {
+fn position_ai_bar_near_anchor(win: &WebviewWindow, anchor: (i32, i32)) {
+    if anchor == (0, 0) {
         let _ = win.center();
+        return;
+    }
+    let dpi = get_monitor_dpi_at_point(anchor.0, anchor.1);
+    let scale = (dpi as f32 / 96.0).clamp(1.0, 2.5);
+    let phys_w = (620.0 * scale).round() as i32;
+    let phys_h = (460.0 * scale).round() as i32;
+    let desired_x = anchor.0 - phys_w / 3;
+    let desired_y = anchor.1 + (28.0 * scale).round() as i32;
+    let (clamped_x, clamped_y) = clamp_hud_to_monitor_sized(desired_x, desired_y, phys_w, phys_h);
+    let _ = win.set_position(PhysicalPosition::new(clamped_x, clamped_y));
+}
+
+fn current_ui_theme(app: &AppHandle) -> String {
+    app.try_state::<AppManagedState>()
+        .map(|s| lock_store(&s).ui_theme.clone())
+        .unwrap_or_else(|| "dark".to_string())
+}
+
+pub fn show_or_create_ai_bar(app: &AppHandle, capture: &CapturedSelection) {
+    let theme = current_ui_theme(app);
+    if let Some(win) = app.get_webview_window("ai-bar") {
+        position_ai_bar_near_anchor(&win, capture.anchor_point);
+        apply_glass_vibrancy(&win, &theme);
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
@@ -640,7 +779,8 @@ pub fn show_or_create_ai_bar(app: &AppHandle, capture: &CapturedSelection) {
     .center()
     .build()
     {
-        apply_glass_vibrancy(&win);
+        position_ai_bar_near_anchor(&win, capture.anchor_point);
+        apply_glass_vibrancy(&win, &theme);
         let _ = win.set_focus();
         let _ = app.emit("minkey://ai-session", capture);
     }
@@ -649,23 +789,30 @@ pub fn show_or_create_ai_bar(app: &AppHandle, capture: &CapturedSelection) {
 #[tauri::command]
 fn quit_application(app: AppHandle, state: State<'_, AppManagedState>) {
     QUIT_REQUESTED.store(true, Ordering::SeqCst);
-    if let Ok(mut svc) = state._service.lock() {
+    if let Ok(mut svc) = state.service.lock() {
         svc.shutdown();
     }
     app.exit(0);
 }
 
-fn apply_glass_vibrancy(win: &WebviewWindow) {
+fn apply_glass_vibrancy(win: &WebviewWindow, theme: &str) {
     #[cfg(target_os = "windows")]
     {
-        // Prefer rich dark Acrylic glass, gracefully fallback to Mica if Acrylic is unsupported
-        if window_vibrancy::apply_acrylic(win, Some((10, 14, 24, 200))).is_err() {
-            let _ = window_vibrancy::apply_mica(win, Some(true));
+        let is_light = theme == "light";
+        let tint = if is_light {
+            Some((244, 247, 252, 215))
+        } else {
+            Some((10, 14, 24, 200))
+        };
+        // Prefer rich Acrylic glass tinted to match Dark/Light theme, gracefully fallback to Mica
+        if window_vibrancy::apply_acrylic(win, tint).is_err() {
+            let _ = window_vibrancy::apply_mica(win, Some(!is_light));
         }
     }
 }
 
 pub fn open_or_focus_dashboard(app: &AppHandle) {
+    let theme = current_ui_theme(app);
     if let Some(win) = app.get_webview_window("dashboard") {
         let _ = win.show();
         let _ = win.unminimize();
@@ -683,10 +830,11 @@ pub fn open_or_focus_dashboard(app: &AppHandle) {
     .min_inner_size(900.0, 600.0)
     .decorations(false)
     .transparent(true)
+    .shadow(true)
     .center()
     .build()
     {
-        apply_glass_vibrancy(&win);
+        apply_glass_vibrancy(&win, &theme);
         let _ = win.set_focus();
     }
 }
@@ -699,6 +847,7 @@ pub fn run() {
     };
 
     let store = PersistentStore::load_or_default();
+    let initial_theme = store.ui_theme.clone();
     let initial_profile = store.active_profile().clone();
 
     let shared = Arc::new(SharedState::new(
@@ -706,6 +855,7 @@ pub fn run() {
         initial_profile.platform,
     ));
     shared.set_snippets(initial_profile.snippets);
+    shared.set_ai_hotkey_enabled(initial_profile.ai.enabled);
 
     let (tx, rx) = mpsc::channel();
     shared.subscribe(tx);
@@ -716,14 +866,14 @@ pub fn run() {
         shared: Arc::clone(&shared),
         store: Mutex::new(store),
         pending_ai_capture: Mutex::new(CapturedSelection::default()),
-        _service: Mutex::new(service),
+        service: Mutex::new(service),
     };
 
     let app = tauri::Builder::default()
         .manage(managed)
         .setup(move |app| {
             if let Some(win) = app.get_webview_window("dashboard") {
-                apply_glass_vibrancy(&win);
+                apply_glass_vibrancy(&win, &initial_theme);
             }
 
             // Bridge native `PlatformEvent`s directly to Tauri frontend & window lifecycle!
@@ -736,10 +886,21 @@ pub fn run() {
                             PlatformEvent::RequestOpenDashboard => {
                                 open_or_focus_dashboard(&app_handle);
                             }
+                            PlatformEvent::TrayConfigUpdated { engine, platform } => {
+                                // Persist System Tray changes immediately so settings survive restart!
+                                if let Some(st) = app_handle.try_state::<AppManagedState>() {
+                                    let mut store = lock_store(&st);
+                                    let prof = store.active_profile_mut();
+                                    prof.engine = engine.clone();
+                                    prof.platform = platform.clone();
+                                    let _ = store.save();
+                                }
+                                let _ = app_handle.emit("minkey://platform-event", &ev);
+                            }
                             PlatformEvent::AiAssistantHotkey => {
                                 let enabled = app_handle
                                     .try_state::<AppManagedState>()
-                                    .and_then(|s| s.store.lock().ok().map(|st| st.active_profile().ai.enabled))
+                                    .map(|s| lock_store(&s).active_profile().ai.enabled)
                                     .unwrap_or(true);
                                 if enabled {
                                     let ah = app_handle.clone();
@@ -756,6 +917,12 @@ pub fn run() {
                             }
                             PlatformEvent::RequestQuit => {
                                 QUIT_REQUESTED.store(true, Ordering::SeqCst);
+                                // Cleanly unhook WH_KEYBOARD_LL, stop watcher/HUD/tray BEFORE exiting!
+                                if let Some(st) = app_handle.try_state::<AppManagedState>()
+                                    && let Ok(mut svc) = st.service.lock()
+                                {
+                                    svc.shutdown();
+                                }
                                 app_handle.exit(0);
                                 break;
                             }
@@ -786,7 +953,7 @@ pub fn run() {
                 let app = window.app_handle();
                 let eco = app
                     .try_state::<AppManagedState>()
-                    .and_then(|s| s.store.lock().ok().map(|st| st.eco_ram_mode))
+                    .map(|s| lock_store(&s).eco_ram_mode)
                     .unwrap_or(false);
                 if eco {
                     let _ = window.destroy();
@@ -802,6 +969,7 @@ pub fn run() {
             update_platform_settings,
             update_ai_settings,
             set_app_preferences,
+            read_system_clipboard,
             upsert_snippet,
             delete_snippet,
             import_unikey_macros,
@@ -823,6 +991,7 @@ pub fn run() {
             get_cli_login_status,
             launch_cli_login,
             open_web_ai_login,
+            focus_web_ai_window,
             dispatch_web_ai_action,
             apply_clipboard_to_target,
             get_ai_session,

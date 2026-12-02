@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -11,9 +11,9 @@ use windows::Win32::Graphics::Gdi::{
     BLENDFUNCTION, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
     DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_LEFT, DT_NOCLIP, DT_NOPREFIX, DT_SINGLELINE,
     DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FF_DONTCARE, FW_BOLD, FW_MEDIUM, FW_SEMIBOLD,
-    GetDC, GetDeviceCaps, LOGPIXELSX, OUT_TT_PRECIS, ReleaseDC, SelectObject, SetBkMode,
-    SetTextColor, TRANSPARENT,
+    GetDC, OUT_TT_PRECIS, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer, MSG,
@@ -24,6 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
+use crate::app_watcher::{get_monitor_dpi_at_point, query_caret_or_cursor_point};
 use crate::state::{PlatformEvent, SharedState};
 
 const WM_HUD_SHOW: u32 = WM_APP + 201;
@@ -57,12 +58,15 @@ struct HudAnimContext {
     target_x: AtomicI32,
     target_y: AtomicI32,
     shown_at: Mutex<Instant>,
+    steady_drawn: AtomicBool,
 }
 
 /// Non-activating, click-through Spatial Glass Floating Caret HUD with 4x SSAA + TrueType typography.
 pub struct FloatingHudRunner {
     hwnd_raw: Arc<AtomicIsize>,
     stopped: Arc<AtomicBool>,
+    event_wakeup: Option<mpsc::Sender<PlatformEvent>>,
+    event_handle: Option<JoinHandle<()>>,
     join_handle: Option<JoinHandle<()>>,
 }
 
@@ -73,6 +77,7 @@ impl FloatingHudRunner {
             target_x: AtomicI32::new(240),
             target_y: AtomicI32::new(240),
             shown_at: Mutex::new(Instant::now()),
+            steady_drawn: AtomicBool::new(false),
         };
         if let Ok(mut slot) = GLOBAL_HUD_CTX.write() {
             *slot = Some(ctx);
@@ -85,13 +90,18 @@ impl FloatingHudRunner {
         let stopped_for_events = Arc::clone(&stopped);
         let stopped_for_win = Arc::clone(&stopped);
 
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let event_wakeup = tx.clone();
         state.subscribe(tx);
 
         let state_for_events = Arc::clone(&state);
-        thread::Builder::new()
+        let event_handle = thread::Builder::new()
             .name("minkey-hud-events".to_string())
             .spawn(move || {
+                // Initialize COM on this dedicated off-hook thread so Tier-2 MSAA (`OBJID_CARET`)
+                // works reliably in Chrome / Edge / VS Code / Firefox without ever blocking `WH_KEYBOARD_LL`!
+                let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+
                 while let Ok(ev) = rx.recv() {
                     if stopped_for_events.load(Ordering::Relaxed) {
                         break;
@@ -102,11 +112,17 @@ impl FloatingHudRunner {
                         {
                             continue;
                         }
+                        let resolved_pt = if hud_point == (0, 0) {
+                            query_caret_or_cursor_point()
+                        } else {
+                            hud_point
+                        };
                         if let Ok(guard) = GLOBAL_HUD_CTX.read()
                             && let Some(c) = guard.as_ref()
                         {
-                            c.target_x.store(hud_point.0, Ordering::Relaxed);
-                            c.target_y.store(hud_point.1, Ordering::Relaxed);
+                            c.target_x.store(resolved_pt.0, Ordering::Relaxed);
+                            c.target_y.store(resolved_pt.1, Ordering::Relaxed);
+                            c.steady_drawn.store(false, Ordering::Relaxed);
                             if let Ok(mut ts) = c.shown_at.lock() {
                                 *ts = Instant::now();
                             }
@@ -124,9 +140,14 @@ impl FloatingHudRunner {
                         }
                     }
                 }
+
+                if com_ok {
+                    unsafe { CoUninitialize() };
+                }
             })
             .expect("failed to spawn minkey-hud-events");
 
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
         let join_handle = thread::Builder::new()
             .name("minkey-hud-window".to_string())
             .spawn(move || unsafe {
@@ -161,13 +182,15 @@ impl FloatingHudRunner {
                     hinstance,
                     None,
                 ) else {
+                    let _ = ready_tx.send(());
                     return;
                 };
 
                 hwnd_for_win.store(hwnd.0 as isize, Ordering::SeqCst);
+                let _ = ready_tx.send(());
 
                 let mut msg = MSG::default();
-                while GetMessageW(&mut msg, None, 0, 0).into() {
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                     if msg.message == WM_HUD_SHUTDOWN {
                         break;
                     }
@@ -181,15 +204,25 @@ impl FloatingHudRunner {
             })
             .expect("failed to spawn minkey-hud-window");
 
+        let _ = ready_rx.recv();
+
         Self {
             hwnd_raw,
             stopped,
+            event_wakeup: Some(event_wakeup),
+            event_handle: Some(event_handle),
             join_handle: Some(join_handle),
         }
     }
 
     pub fn stop(&mut self) {
         self.stopped.store(true, Ordering::SeqCst);
+        if let Some(tx) = self.event_wakeup.take() {
+            let _ = tx.send(PlatformEvent::RequestQuit);
+        }
+        if let Some(eh) = self.event_handle.take() {
+            let _ = eh.join();
+        }
         let raw = self.hwnd_raw.swap(0, Ordering::SeqCst);
         if raw != 0 {
             unsafe {
@@ -249,8 +282,18 @@ unsafe extern "system" fn hud_wnd_proc(
                 let y_offset = ((1.0 - ease) * 6.0).round() as i32;
                 unsafe { present_animated_frame(hwnd, alpha, y_offset) };
             } else if elapsed_ms < 860.0 {
-                // Steady crystal-clear hold
-                unsafe { present_animated_frame(hwnd, 255, 0) };
+                // Steady crystal-clear hold: draw full-opacity frame ONCE instead of reallocating GDI DIBs every 15ms!
+                let should_draw = GLOBAL_HUD_CTX
+                    .read()
+                    .ok()
+                    .and_then(|g| {
+                        g.as_ref()
+                            .map(|c| !c.steady_drawn.swap(true, Ordering::Relaxed))
+                    })
+                    .unwrap_or(false);
+                if should_draw {
+                    unsafe { present_animated_frame(hwnd, 255, 0) };
+                }
             } else if elapsed_ms < 1140.0 {
                 // Gentle upward drift (0px -> -4px) + smooth fade out
                 let t = ((elapsed_ms - 860.0) / 280.0).clamp(0.0, 1.0);
@@ -284,8 +327,8 @@ unsafe fn present_animated_frame(hwnd: HWND, master_alpha: u8, y_offset: i32) {
         return;
     };
 
+    let dpi = get_monitor_dpi_at_point(base_x, base_y);
     let screen_dc = unsafe { GetDC(None) };
-    let dpi = unsafe { GetDeviceCaps(screen_dc, LOGPIXELSX) }.max(96);
     let frame = render_or_get_cached_hud(vi, method, dpi);
 
     let bmi = BITMAPINFO {

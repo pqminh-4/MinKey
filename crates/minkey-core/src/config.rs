@@ -42,6 +42,7 @@ pub enum Charset {
 
 /// Custom user-definable key bindings for Vietnamese marks and tones.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CustomKeymap {
     pub tone_sac: char,
     pub tone_huyen: char,
@@ -55,6 +56,29 @@ pub struct CustomKeymap {
     pub breve_a: char,
     pub horn_ou: char,
     pub stroke_d: char,
+}
+
+impl CustomKeymap {
+    /// Returns `true` if `ch` (case-insensitive for ASCII) matches any configured binding.
+    pub fn contains_key(&self, ch: char) -> bool {
+        let lower = ch.to_ascii_lowercase();
+        [
+            self.tone_sac,
+            self.tone_huyen,
+            self.tone_hoi,
+            self.tone_nga,
+            self.tone_nang,
+            self.remove_tone,
+            self.circumflex_a,
+            self.circumflex_e,
+            self.circumflex_o,
+            self.breve_a,
+            self.horn_ou,
+            self.stroke_d,
+        ]
+        .iter()
+        .any(|k| k.to_ascii_lowercase() == lower)
+    }
 }
 
 impl Default for CustomKeymap {
@@ -78,6 +102,7 @@ impl Default for CustomKeymap {
 
 /// Runtime configuration for the MinKey core typing engine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct EngineConfig {
     /// Master Vietnamese mode (`true` = VI, `false` = EN).
     pub vietnamese_enabled: bool,

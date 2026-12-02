@@ -6,9 +6,11 @@ import {
   FileCode2,
   Keyboard,
   Layers,
+  Moon,
   Power,
   Search,
   Sparkles,
+  Sun,
   Zap,
 } from "lucide-react";
 import type { AppSnapshot, InputMethod, NavTabId } from "../../types";
@@ -19,6 +21,7 @@ interface CommandPaletteProps {
   snapshot: AppSnapshot;
   onNavigate: (tab: NavTabId) => void;
   onToggleVietnamese: () => void;
+  onToggleTheme: () => void;
   onSelectMethod: (method: InputMethod) => void;
   onQuit: () => void;
 }
@@ -37,6 +40,7 @@ export function CommandPalette({
   snapshot,
   onNavigate,
   onToggleVietnamese,
+  onToggleTheme,
   onSelectMethod,
   onQuit,
 }: CommandPaletteProps) {
@@ -50,6 +54,8 @@ export function CommandPalette({
     }
   }, [open]);
 
+  const isLight = snapshot.ui_theme === "light";
+
   const items = useMemo<PaletteItem[]>(
     () => [
       {
@@ -62,11 +68,27 @@ export function CommandPalette({
         action: onToggleVietnamese,
       },
       {
+        id: "toggle-theme",
+        label: isLight
+          ? "Chuyển sang giao diện Tối (Dark Glass)"
+          : "Chuyển sang giao diện Sáng (Light Glass)",
+        hint: "Giao diện",
+        icon: isLight ? Moon : Sun,
+        action: onToggleTheme,
+      },
+      {
         id: "method-telex",
         label: "Đổi sang kiểu gõ Telex",
         hint: "Input Method",
         icon: Keyboard,
         action: () => onSelectMethod("telex"),
+      },
+      {
+        id: "method-simple-telex",
+        label: "Đổi sang kiểu gõ Simple Telex",
+        hint: "Input Method",
+        icon: Keyboard,
+        action: () => onSelectMethod("simple_telex"),
       },
       {
         id: "method-vni",
@@ -81,6 +103,13 @@ export function CommandPalette({
         hint: "Input Method",
         icon: Keyboard,
         action: () => onSelectMethod("viqr"),
+      },
+      {
+        id: "method-custom",
+        label: "Đổi sang kiểu gõ Tự định nghĩa (Custom)",
+        hint: "Input Method",
+        icon: Keyboard,
+        action: () => onSelectMethod("custom"),
       },
       {
         id: "nav-overview",
@@ -112,7 +141,7 @@ export function CommandPalette({
       },
       {
         id: "nav-ai",
-        label: "Cấu hình AI Inline Assistant (Gemini / OpenAI / Ollama)",
+        label: "Cấu hình AI Inline Assistant (Gemini / ChatGPT / Ollama)",
         hint: "AI",
         icon: Sparkles,
         action: () => onNavigate("ai"),
@@ -133,10 +162,12 @@ export function CommandPalette({
       },
     ],
     [
+      isLight,
       snapshot.engine.vietnamese_enabled,
       onNavigate,
       onQuit,
       onSelectMethod,
+      onToggleTheme,
       onToggleVietnamese,
     ]
   );
@@ -154,101 +185,110 @@ export function CommandPalette({
     setSelectedIdx(0);
   }, [query]);
 
-  if (!open) return null;
+  // Global keyboard handler while palette is open (works even if focus leaves the search input)
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      } else if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setSelectedIdx((prev) =>
+          filtered.length ? (prev + 1) % filtered.length : 0
+        );
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setSelectedIdx((prev) =>
+          filtered.length ? (prev - 1 + filtered.length) % filtered.length : 0
+        );
+      } else if (e.key === "Enter" && filtered[selectedIdx]) {
+        e.preventDefault();
+        filtered[selectedIdx].action();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [filtered, onClose, open, selectedIdx]);
 
   return (
     <AnimatePresence>
-      <motion.div
-        initial={{ opacity: 0 }}
-        animate={{ opacity: 1 }}
-        exit={{ opacity: 0 }}
-        onClick={onClose}
-        className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 backdrop-blur-sm pt-20 px-4"
-      >
+      {open && (
         <motion.div
-          initial={{ opacity: 0, scale: 0.96, y: -8 }}
-          animate={{ opacity: 1, scale: 1, y: 0 }}
-          exit={{ opacity: 0, scale: 0.96, y: -8 }}
-          transition={{ duration: 0.16 }}
-          onClick={(e) => e.stopPropagation()}
-          onKeyDown={(e) => {
-            if (e.key === "Escape") onClose();
-            if (e.key === "ArrowDown") {
-              e.preventDefault();
-              setSelectedIdx((prev) =>
-                filtered.length ? (prev + 1) % filtered.length : 0
-              );
-            }
-            if (e.key === "ArrowUp") {
-              e.preventDefault();
-              setSelectedIdx((prev) =>
-                filtered.length
-                  ? (prev - 1 + filtered.length) % filtered.length
-                  : 0
-              );
-            }
-            if (e.key === "Enter" && filtered[selectedIdx]) {
-              e.preventDefault();
-              filtered[selectedIdx].action();
-              onClose();
-            }
-          }}
-          className="w-full max-w-xl overflow-hidden rounded-2xl border border-white/15 bg-[#0d1322]/95 shadow-2xl"
+          key="minkey-command-palette"
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          transition={{ duration: 0.14 }}
+          onClick={onClose}
+          className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 backdrop-blur-sm pt-20 px-4"
         >
-          <div className="flex items-center gap-3 border-b border-white/10 px-4 py-3.5">
-            <Search className="h-4 w-4 text-cyan-400 shrink-0" />
-            <input
-              autoFocus
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Tìm nhanh lệnh, kiểu gõ, cấu hình MinKey..."
-              className="w-full bg-transparent text-sm text-white placeholder-slate-400 focus:outline-none"
-            />
-            <kbd className="kbd-cap">ESC</kbd>
-          </div>
+          <motion.div
+            initial={{ opacity: 0, scale: 0.96, y: -8 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={{ opacity: 0, scale: 0.96, y: -8 }}
+            transition={{ duration: 0.16 }}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-xl overflow-hidden rounded-2xl border border-white/15 bg-[#0d1322]/95 shadow-2xl"
+          >
+            <div className="flex items-center gap-3 border-b border-white/10 px-4 py-3.5">
+              <Search className="h-4 w-4 text-cyan-400 shrink-0" />
+              <input
+                autoFocus
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="Tìm nhanh lệnh, kiểu gõ, giao diện MinKey..."
+                className="w-full bg-transparent text-sm text-white placeholder-slate-400 focus:outline-none"
+              />
+              <kbd className="kbd-cap">ESC</kbd>
+            </div>
 
-          <div className="max-h-80 overflow-y-auto p-2">
-            {filtered.length === 0 ? (
-              <div className="py-8 text-center text-xs text-slate-400">
-                Không tìm thấy lệnh phù hợp với &ldquo;{query}&rdquo;
-              </div>
-            ) : (
-              filtered.map((item, idx) => {
-                const Icon = item.icon;
-                const active = idx === selectedIdx;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onMouseEnter={() => setSelectedIdx(idx)}
-                    onClick={() => {
-                      item.action();
-                      onClose();
-                    }}
-                    className={`flex w-full items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 text-left text-xs transition-colors ${
-                      active
-                        ? "bg-gradient-to-r from-indigo-500/25 to-cyan-500/15 text-white border border-indigo-400/30"
-                        : "text-slate-300 border border-transparent hover:bg-white/5"
-                    }`}
-                  >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <Icon
-                        className={`h-4 w-4 shrink-0 ${
-                          active ? "text-cyan-300" : "text-slate-400"
-                        }`}
-                      />
-                      <span className="truncate font-medium">{item.label}</span>
-                    </div>
-                    <span className="shrink-0 font-mono text-[11px] text-slate-400">
-                      {item.hint}
-                    </span>
-                  </button>
-                );
-              })
-            )}
-          </div>
+            <div className="max-h-80 overflow-y-auto p-2">
+              {filtered.length === 0 ? (
+                <div className="py-8 text-center text-xs text-slate-400">
+                  Không tìm thấy lệnh phù hợp với &ldquo;{query}&rdquo;
+                </div>
+              ) : (
+                filtered.map((item, idx) => {
+                  const Icon = item.icon;
+                  const active = idx === selectedIdx;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onMouseEnter={() => setSelectedIdx(idx)}
+                      onClick={() => {
+                        item.action();
+                        onClose();
+                      }}
+                      className={`flex w-full items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 text-left text-xs transition-colors cursor-pointer ${
+                        active
+                          ? "bg-gradient-to-r from-indigo-500/25 to-cyan-500/15 text-white border border-indigo-400/30"
+                          : "text-slate-300 border border-transparent hover:bg-white/5"
+                      }`}
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <Icon
+                          className={`h-4 w-4 shrink-0 ${
+                            active ? "text-cyan-300" : "text-slate-400"
+                          }`}
+                        />
+                        <span className="truncate font-medium">
+                          {item.label}
+                        </span>
+                      </div>
+                      <span className="shrink-0 font-mono text-[11px] text-slate-400">
+                        {item.hint}
+                      </span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </motion.div>
         </motion.div>
-      </motion.div>
+      )}
     </AnimatePresence>
   );
 }

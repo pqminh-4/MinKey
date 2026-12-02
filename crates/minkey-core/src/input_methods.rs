@@ -105,6 +105,12 @@ pub fn classify_key(
             _ => KeyIntent::Literal,
         },
         InputMethod::Custom => {
+            let ca = custom.circumflex_a.to_ascii_lowercase();
+            let ce = custom.circumflex_e.to_ascii_lowercase();
+            let co = custom.circumflex_o.to_ascii_lowercase();
+            let ba = custom.breve_a.to_ascii_lowercase();
+            let ho = custom.horn_ou.to_ascii_lowercase();
+
             if lower == custom.tone_sac.to_ascii_lowercase() {
                 KeyIntent::Tone(Tone::Sac)
             } else if lower == custom.tone_huyen.to_ascii_lowercase() {
@@ -119,26 +125,21 @@ pub fn classify_key(
                 KeyIntent::RemoveTone
             } else if lower == custom.stroke_d.to_ascii_lowercase() {
                 KeyIntent::StrokeD
-            } else if lower == custom.circumflex_a.to_ascii_lowercase() && lower == 'a' {
-                KeyIntent::Circumflex(Some('a'))
-            } else if lower == custom.circumflex_e.to_ascii_lowercase() && lower == 'e' {
-                KeyIntent::Circumflex(Some('e'))
-            } else if lower == custom.circumflex_o.to_ascii_lowercase() && lower == 'o' {
-                KeyIntent::Circumflex(Some('o'))
-            } else if lower == custom.circumflex_a.to_ascii_lowercase()
-                && custom.circumflex_a == custom.circumflex_e
-                && custom.circumflex_e == custom.circumflex_o
-            {
+            } else if lower == ca && ca == ce && ce == co {
                 KeyIntent::Circumflex(None)
-            } else if lower == custom.breve_a.to_ascii_lowercase()
-                && custom.breve_a == custom.horn_ou
-            {
+            } else if lower == ca {
+                KeyIntent::Circumflex(Some('a'))
+            } else if lower == ce {
+                KeyIntent::Circumflex(Some('e'))
+            } else if lower == co {
+                KeyIntent::Circumflex(Some('o'))
+            } else if lower == ba && ba == ho {
                 KeyIntent::TelexW {
-                    allow_standalone_u_horn: true,
+                    allow_standalone_u_horn: lower == 'w',
                 }
-            } else if lower == custom.breve_a.to_ascii_lowercase() {
+            } else if lower == ba {
                 KeyIntent::BreveA
-            } else if lower == custom.horn_ou.to_ascii_lowercase() {
+            } else if lower == ho {
                 KeyIntent::HornOU
             } else {
                 KeyIntent::Literal
@@ -148,7 +149,12 @@ pub fn classify_key(
 }
 
 /// Returns whether `ch` can act as part of a word rather than a word separator under `method`.
-pub fn is_word_key(ch: char, method: InputMethod, telex_brackets: bool) -> bool {
+pub fn is_word_key(
+    ch: char,
+    method: InputMethod,
+    telex_brackets: bool,
+    custom: &CustomKeymap,
+) -> bool {
     if ch.is_ascii_alphabetic() || crate::chars::VnLetter::from_unicode(ch).is_some() {
         return true;
     }
@@ -158,6 +164,6 @@ pub fn is_word_key(ch: char, method: InputMethod, telex_brackets: bool) -> bool 
         }
         InputMethod::Vni => ch.is_ascii_digit(),
         InputMethod::Viqr => matches!(ch, '\'' | '`' | '?' | '~' | '.' | '^' | '+' | '*' | '('),
-        InputMethod::Custom => ch.is_ascii_alphanumeric(),
+        InputMethod::Custom => ch.is_ascii_alphanumeric() || custom.contains_key(ch),
     }
 }

@@ -7,6 +7,7 @@ pub use actions::{AiQuickAction, build_prompt_pair};
 pub use cli_bridge::{
     CliLoginStatus, build_web_companion_prompt, build_web_companion_url, detect_cli_status,
     launch_cli_login_terminal, run_codex_cli, run_gemini_cli, url_encode_query,
+    validate_cli_model_arg,
 };
 pub use credentials::{CredentialError, delete_api_key, has_api_key, load_api_key, save_api_key};
 pub use provider::{

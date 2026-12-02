@@ -1,15 +1,16 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use minkey_core::{EngineConfig, InputMethod, SnippetEntry, SnippetStore, ToneStyle};
 use minkey_platform_win::PlatformSettings;
 use serde::{Deserialize, Serialize};
 
-/// AI Inline Assistant configuration stored inside each profile (ready for Phase 5 live execution).
+/// AI Inline Assistant configuration stored inside each profile.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AiAssistantConfig {
     pub enabled: bool,
-    /// `"gemini"`, `"openai"`, or `"ollama"`
+    /// `"gemini_web"`, `"chatgpt_web"`, `"gemini_cli"`, `"codex_cli"`, `"gemini"`, `"openai"`, or `"ollama"`
     pub provider: String,
     pub model: String,
     pub endpoint_url: String,
@@ -33,6 +34,7 @@ impl Default for AiAssistantConfig {
 
 /// A named user configuration profile (e.g. Default, Coding, Content Writing).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct UserProfile {
     pub id: String,
     pub name: String,
@@ -42,8 +44,22 @@ pub struct UserProfile {
     pub ai: AiAssistantConfig,
 }
 
+impl Default for UserProfile {
+    fn default() -> Self {
+        Self {
+            id: "default".to_string(),
+            name: "Mặc định (Đa năng)".to_string(),
+            engine: EngineConfig::default(),
+            platform: PlatformSettings::default(),
+            snippets: SnippetStore::with_defaults().entries().to_vec(),
+            ai: AiAssistantConfig::default(),
+        }
+    }
+}
+
 /// Root persistent store written atomically to `%APPDATA%\MinKey\minkey_profiles.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PersistentStore {
     pub version: u32,
     pub active_profile_id: String,
@@ -104,30 +120,47 @@ impl PersistentStore {
 
     pub fn load_or_default() -> Self {
         let path = Self::config_file_path();
-        if let Ok(raw) = fs::read_to_string(&path)
-            && let Ok(mut parsed) = serde_json::from_str::<Self>(&raw)
-            && !parsed.profiles.is_empty()
-        {
-            if !parsed
-                .profiles
-                .iter()
-                .any(|p| p.id == parsed.active_profile_id)
+        Self::load_from_path(&path)
+    }
+
+    pub fn load_from_path(path: &Path) -> Self {
+        if let Ok(raw) = fs::read_to_string(path) {
+            if let Ok(mut parsed) = serde_json::from_str::<Self>(&raw)
+                && !parsed.profiles.is_empty()
             {
-                parsed.active_profile_id = parsed.profiles[0].id.clone();
+                if !parsed
+                    .profiles
+                    .iter()
+                    .any(|p| p.id == parsed.active_profile_id)
+                {
+                    parsed.active_profile_id = parsed.profiles[0].id.clone();
+                }
+                return parsed;
             }
-            return parsed;
+            // Never silently wipe a corrupted/unparseable user config: preserve a `.bak` copy first!
+            let ts = chrono::Local::now().timestamp();
+            let backup_name = format!("minkey_profiles.corrupt.{ts}.bak");
+            let backup_path = path.with_file_name(backup_name);
+            let _ = fs::copy(path, backup_path);
         }
         let store = Self::default();
-        let _ = store.save();
+        let _ = store.save_to_path(path);
         store
     }
 
     pub fn save(&self) -> Result<(), String> {
         let path = Self::config_file_path();
+        self.save_to_path(&path)
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
         let tmp_path = path.with_extension("json.tmp");
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         fs::write(&tmp_path, json).map_err(|e| e.to_string())?;
-        fs::rename(&tmp_path, &path).map_err(|e| e.to_string())?;
+        fs::rename(&tmp_path, path).map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -145,5 +178,54 @@ impl PersistentStore {
         } else {
             &mut self.profiles[0]
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_serde_default_forward_compat_and_corrupt_backup() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "minkey_cfg_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+
+        // 1. Minimal legacy JSON missing optional fields must deserialize cleanly via #[serde(default)]
+        let partial_path = tmp_dir.join("partial.json");
+        let partial_json = r#"{
+            "active_profile_id": "custom_1",
+            "profiles": [
+                {
+                    "id": "custom_1",
+                    "name": "Hồ sơ cũ",
+                    "engine": { "input_method": "vni" }
+                }
+            ]
+        }"#;
+        fs::write(&partial_path, partial_json).unwrap();
+        let loaded = PersistentStore::load_from_path(&partial_path);
+        assert_eq!(loaded.active_profile_id, "custom_1");
+        assert_eq!(loaded.active_profile().engine.input_method, InputMethod::Vni);
+        assert!(loaded.active_profile().engine.smart_english_restore);
+
+        // 2. Corrupted JSON must be backed up as `.corrupt.*.bak` before restoring defaults
+        let corrupt_path = tmp_dir.join("corrupt.json");
+        fs::write(&corrupt_path, "{ invalid json !!!").unwrap();
+        let recovered = PersistentStore::load_from_path(&corrupt_path);
+        assert!(!recovered.profiles.is_empty());
+        let has_bak = fs::read_dir(&tmp_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("minkey_profiles.corrupt.")
+            });
+        assert!(has_bak, "Corrupted config must produce a .bak backup");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

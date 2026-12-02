@@ -15,9 +15,12 @@ use std::sync::Arc;
 
 pub use app_watcher::{
     AppInputRule, AppWatcherRunner, ForegroundAppInfo, clamp_hud_to_monitor,
-    query_caret_or_cursor_point, query_foreground_app,
+    clamp_hud_to_monitor_sized, get_monitor_dpi_at_point, query_caret_or_cursor_point,
+    query_foreground_app,
 };
-pub use clipboard::{read_clipboard_text, write_clipboard_text};
+pub use clipboard::{
+    clear_clipboard, has_non_text_clipboard_content, read_clipboard_text, write_clipboard_text,
+};
 pub use hook::HookRunner;
 pub use hud_overlay::{FloatingHudRunner, render_spatial_glass_hud};
 pub use icon_extractor::get_app_icon_data_url;

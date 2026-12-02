@@ -173,6 +173,11 @@ export type PlatformEventPayload =
       app_exe: string;
       hud_point: [number, number];
     }
+  | {
+      type: "tray_config_updated";
+      engine: EngineConfig;
+      platform: PlatformSettings;
+    }
   | ({ type: "foreground_app_changed" } & ForegroundAppInfo)
   | {
       type: "engine_state_updated";

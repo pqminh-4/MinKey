@@ -8,18 +8,23 @@ use minkey_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::app_watcher::{AppInputRule, ForegroundAppInfo, query_caret_or_cursor_point};
+use crate::app_watcher::{AppInputRule, ForegroundAppInfo};
 use crate::injector::InjectionMode;
 
 /// Events broadcast from the low-level platform layer to the System Tray & Tauri v2 UI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PlatformEvent {
-    /// Vietnamese / English mode toggled (includes caret coordinates for Floating HUD!).
+    /// Vietnamese / English mode toggled (`hud_point == (0, 0)` defers caret lookup off-hook).
     ModeChanged {
         vietnamese_enabled: bool,
         app_exe: String,
         hud_point: (i32, i32),
+    },
+    /// Engine or platform settings changed from the native System Tray menu (needs persistence & UI sync).
+    TrayConfigUpdated {
+        engine: EngineConfig,
+        platform: PlatformSettings,
     },
     /// Active foreground window changed.
     ForegroundAppChanged(ForegroundAppInfo),
@@ -41,6 +46,7 @@ pub enum PlatformEvent {
 
 /// Platform-specific settings complementing `EngineConfig`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PlatformSettings {
     pub injection_mode: InjectionMode,
     pub smart_per_app_enabled: bool,
@@ -81,6 +87,7 @@ pub struct SharedState {
     inner: Mutex<MutableCore>,
     ctrl_shift_toggle: AtomicBool,
     alt_z_toggle: AtomicBool,
+    ai_hotkey_enabled: AtomicBool,
     bypassed_now: AtomicBool,
     last_latency_us: AtomicU64,
 }
@@ -106,6 +113,7 @@ impl SharedState {
             }),
             ctrl_shift_toggle: AtomicBool::new(cs),
             alt_z_toggle: AtomicBool::new(az),
+            ai_hotkey_enabled: AtomicBool::new(true),
             bypassed_now: AtomicBool::new(false),
             last_latency_us: AtomicU64::new(0),
         }
@@ -129,6 +137,14 @@ impl SharedState {
 
     pub fn is_alt_z_toggle_enabled(&self) -> bool {
         self.alt_z_toggle.load(Ordering::Relaxed)
+    }
+
+    pub fn is_ai_hotkey_enabled(&self) -> bool {
+        self.ai_hotkey_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_ai_hotkey_enabled(&self, enabled: bool) {
+        self.ai_hotkey_enabled.store(enabled, Ordering::Relaxed);
     }
 
     pub fn is_bypassed_for_current_app(&self) -> bool {
@@ -162,11 +178,35 @@ impl SharedState {
         } else {
             return;
         };
-        let pt = query_caret_or_cursor_point();
+        // Defer COM/MSAA caret lookup off-hook to the HUD thread (`hud_point = (0, 0)`).
         self.emit(PlatformEvent::ModeChanged {
             vietnamese_enabled: vi_enabled,
             app_exe: exe,
-            hud_point: pt,
+            hud_point: (0, 0),
+        });
+    }
+
+    pub fn update_engine_config_from_tray(&self, cfg: EngineConfig) {
+        let (vi_enabled, exe, engine_snap, platform_snap) = if let Ok(mut guard) = self.inner.lock()
+        {
+            let vi = cfg.vietnamese_enabled;
+            let exe = guard.current_app.exe_name.clone();
+            if !exe.is_empty() {
+                guard.remembered_app_modes.insert(exe.clone(), vi);
+            }
+            guard.engine.set_config(cfg.clone());
+            (vi, exe, cfg, guard.platform_settings.clone())
+        } else {
+            return;
+        };
+        self.emit(PlatformEvent::ModeChanged {
+            vietnamese_enabled: vi_enabled,
+            app_exe: exe,
+            hud_point: (0, 0),
+        });
+        self.emit(PlatformEvent::TrayConfigUpdated {
+            engine: engine_snap,
+            platform: platform_snap,
         });
     }
 
@@ -186,6 +226,24 @@ impl SharedState {
             guard.platform_settings = settings;
             let bypass = compute_bypass(&guard.platform_settings, &guard.current_app);
             self.bypassed_now.store(bypass, Ordering::Relaxed);
+        }
+    }
+
+    pub fn update_platform_settings_from_tray(&self, settings: PlatformSettings) {
+        self.ctrl_shift_toggle
+            .store(settings.ctrl_shift_toggle, Ordering::Relaxed);
+        self.alt_z_toggle
+            .store(settings.alt_z_toggle, Ordering::Relaxed);
+        let snap = if let Ok(mut guard) = self.inner.lock() {
+            guard.platform_settings = settings.clone();
+            let bypass = compute_bypass(&guard.platform_settings, &guard.current_app);
+            self.bypassed_now.store(bypass, Ordering::Relaxed);
+            Some((guard.engine.config().clone(), settings))
+        } else {
+            None
+        };
+        if let Some((engine, platform)) = snap {
+            self.emit(PlatformEvent::TrayConfigUpdated { engine, platform });
         }
     }
 
@@ -235,11 +293,12 @@ impl SharedState {
             return true;
         };
 
-        let pt = query_caret_or_cursor_point();
+        // Never invoke cross-process COM/MSAA inside `WH_KEYBOARD_LL`!
+        // `hud_point: (0, 0)` tells `FloatingHudRunner` to resolve caret coordinates on its own COM-initialized thread.
         self.emit(PlatformEvent::ModeChanged {
             vietnamese_enabled: next_vi,
             app_exe: exe,
-            hud_point: pt,
+            hud_point: (0, 0),
         });
         next_vi
     }
@@ -256,11 +315,10 @@ impl SharedState {
             return;
         };
 
-        let pt = query_caret_or_cursor_point();
         self.emit(PlatformEvent::ModeChanged {
             vietnamese_enabled: enabled,
             app_exe: exe,
-            hud_point: pt,
+            hud_point: (0, 0),
         });
     }
 
@@ -271,12 +329,21 @@ impl SharedState {
     }
 
     pub fn handle_foreground_app_change(&self, app: ForegroundAppInfo) {
+        // Ignore MinKey's own windows so opening the Dashboard / AI Bar never overwrites
+        // `current_app`, pollutes `recent_apps`, or triggers a spurious per-app VI/EN switch.
+        if app.pid == std::process::id()
+            || matches!(app.exe_name.as_str(), "minkey.exe" | "minkey-app.exe")
+        {
+            self.reset_word_buffer();
+            return;
+        }
+
         let mut mode_changed_to: Option<(bool, String)> = None;
 
         if let Ok(mut guard) = self.inner.lock() {
             guard.engine.reset();
 
-            if !app.exe_name.is_empty() && app.exe_name != "minkey.exe" {
+            if !app.exe_name.is_empty() {
                 if let Some(existing) = guard
                     .recent_apps
                     .iter_mut()
@@ -325,11 +392,10 @@ impl SharedState {
         self.emit(PlatformEvent::ForegroundAppChanged(app));
 
         if let Some((vi, exe)) = mode_changed_to {
-            let pt = query_caret_or_cursor_point();
             self.emit(PlatformEvent::ModeChanged {
                 vietnamese_enabled: vi,
                 app_exe: exe,
-                hud_point: pt,
+                hud_point: (0, 0),
             });
         }
     }

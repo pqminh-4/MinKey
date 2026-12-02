@@ -1,12 +1,13 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    ClientToScreen, GetDC, GetDeviceCaps, GetMonitorInfoW, LOGPIXELSX, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromPoint, MonitorFromWindow, ReleaseDC,
 };
 use windows::Win32::System::Threading::{
     GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -15,11 +16,14 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Accessibility::{
     AccessibleObjectFromWindow, HWINEVENTHOOK, IAccessible, SetWinEventHook, UnhookWinEvent,
 };
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GUITHREADINFO, GetCursorPos, GetDesktopWindow,
-    GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetSystemMetrics, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, MSG, OBJID_CARET, PostThreadMessageW, SM_CXSCREEN,
-    SM_CYSCREEN, TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT,
+    DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GUITHREADINFO, GWL_STYLE, GetCursorPos,
+    GetDesktopWindow, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowLongW,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, MSG, OBJID_CARET, PM_NOREMOVE,
+    PeekMessageW, PostThreadMessageW, TranslateMessage, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_QUIT, WS_CAPTION, WS_THICKFRAME,
 };
 use windows::core::{PWSTR, VARIANT};
 
@@ -122,25 +126,64 @@ unsafe fn inspect_hwnd(hwnd: HWND) -> ForegroundAppInfo {
 }
 
 unsafe fn check_is_fullscreen(hwnd: HWND, exe_name: &str) -> bool {
-    if matches!(exe_name, "explorer.exe" | "") {
+    if matches!(
+        exe_name,
+        "explorer.exe"
+            | "searchhost.exe"
+            | "shellexperiencehost.exe"
+            | "startmenuexperiencehost.exe"
+            | "lockapp.exe"
+            | "minkey.exe"
+            | "minkey-app.exe"
+            | ""
+    ) {
         return false;
     }
     let desktop = unsafe { GetDesktopWindow() };
     if hwnd == desktop {
         return false;
     }
+
+    // 1. Direct3D exclusive fullscreen games reported directly by Windows Shell
+    if let Ok(state) = unsafe { SHQueryUserNotificationState() }
+        && state == QUNS_RUNNING_D3D_FULL_SCREEN
+    {
+        return true;
+    }
+
+    // 2. Multi-monitor borderless fullscreen check:
+    // Compare against the exact monitor containing `hwnd`, AND require the window to be truly
+    // borderless (`!WS_CAPTION`) so normal maximized productivity apps (even with Auto-Hide Taskbar)
+    // are NEVER misclassified as fullscreen games!
     let mut rect = RECT::default();
     if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
         return false;
     }
-    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-    screen_w > 0
-        && screen_h > 0
-        && rect.left <= 0
-        && rect.top <= 0
-        && (rect.right - rect.left) >= screen_w
-        && (rect.bottom - rect.top) >= screen_h
+
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
+        return false;
+    }
+    let mon = mi.rcMonitor;
+
+    let covers_monitor = rect.left <= mon.left
+        && rect.top <= mon.top
+        && rect.right >= mon.right
+        && rect.bottom >= mon.bottom;
+    if !covers_monitor {
+        return false;
+    }
+
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
+    let has_thick_frame = (style & WS_THICKFRAME.0) != 0;
+
+    // Borderless fullscreen window covers the entire monitor without standard window caption/frame
+    !has_caption && !has_thick_frame
 }
 
 /// Locates the best screen `(x, y)` coordinates near the active text caret (or mouse cursor fallback)
@@ -211,11 +254,36 @@ pub fn query_caret_or_cursor_point() -> (i32, i32) {
     }
 }
 
+/// Queries the effective DPI of the monitor nearest to screen coordinate `(x, y)`.
+pub fn get_monitor_dpi_at_point(x: i32, y: i32) -> i32 {
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut dpi_x = 0u32;
+        let mut dpi_y = 0u32;
+        if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+            && dpi_x >= 96
+        {
+            return dpi_x as i32;
+        }
+        let dc = GetDC(None);
+        let fallback = GetDeviceCaps(dc, LOGPIXELSX).max(96);
+        let _ = ReleaseDC(None, dc);
+        fallback
+    }
+}
+
 /// Clamps the Spatial Glass HUD window `(x, y)` inside the nearest monitor's work area (`rcWork`),
-/// supporting negative coordinates on multi-monitor desktops!
+/// supporting negative coordinates on multi-monitor desktops and DPI-scaled HUD dimensions!
 pub fn clamp_hud_to_monitor(x: i32, y: i32) -> (i32, i32) {
-    const HUD_W: i32 = 224;
-    const HUD_H: i32 = 72;
+    let dpi = get_monitor_dpi_at_point(x, y);
+    let scale = (dpi as f32 / 96.0).clamp(1.0, 2.5);
+    let hud_w = (182.0 * scale).round() as i32;
+    let hud_h = (74.0 * scale).round() as i32;
+    clamp_hud_to_monitor_sized(x, y, hud_w, hud_h)
+}
+
+/// Clamps a window of explicit physical size `(hud_w, hud_h)` inside the nearest monitor's `rcWork`.
+pub fn clamp_hud_to_monitor_sized(x: i32, y: i32, hud_w: i32, hud_h: i32) -> (i32, i32) {
     unsafe {
         let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
@@ -224,12 +292,12 @@ pub fn clamp_hud_to_monitor(x: i32, y: i32) -> (i32, i32) {
         };
         if GetMonitorInfoW(hmon, &mut mi).as_bool() {
             let work = mi.rcWork;
-            let cx = x.clamp(work.left + 8, (work.right - HUD_W - 8).max(work.left + 8));
+            let cx = x.clamp(work.left + 8, (work.right - hud_w - 8).max(work.left + 8));
             let cy = if y < work.top + 8 {
                 // If caret is at the very top edge of screen, flip HUD below the caret!
-                (y + 64).min(work.bottom - HUD_H - 8)
+                (y + 64).clamp(work.top + 8, (work.bottom - hud_h - 8).max(work.top + 8))
             } else {
-                y.clamp(work.top + 8, (work.bottom - HUD_H - 8).max(work.top + 8))
+                y.clamp(work.top + 8, (work.bottom - hud_h - 8).max(work.top + 8))
             };
             return (cx, cy);
         }
@@ -256,11 +324,14 @@ impl AppWatcherRunner {
 
         let thread_id = Arc::new(AtomicU32::new(0));
         let tid_clone = Arc::clone(&thread_id);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
 
         let handle = thread::Builder::new()
             .name("minkey-app-watcher".to_string())
             .spawn(move || unsafe {
                 let current_tid = GetCurrentThreadId();
+                let mut init_msg = MSG::default();
+                let _ = PeekMessageW(&mut init_msg, None, 0, 0, PM_NOREMOVE);
                 tid_clone.store(current_tid, Ordering::SeqCst);
 
                 let hook: HWINEVENTHOOK = SetWinEventHook(
@@ -273,8 +344,10 @@ impl AppWatcherRunner {
                     WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
                 );
 
+                let _ = ready_tx.send(());
+
                 let mut msg = MSG::default();
-                while GetMessageW(&mut msg, None, 0, 0).into() {
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                     if msg.message == WM_QUIT {
                         break;
                     }
@@ -287,6 +360,8 @@ impl AppWatcherRunner {
                 }
             })
             .expect("failed to spawn minkey-app-watcher thread");
+
+        let _ = ready_rx.recv();
 
         Self {
             thread_id,

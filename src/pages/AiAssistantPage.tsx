@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Bot,
   Check,
@@ -112,6 +112,11 @@ const BUILTIN_ACTIONS = [
     title: "Nâng cấp Văn phong Chuyên nghiệp",
     desc: "Viết lại câu lịch sự, trang trọng cho Email công việc hoặc báo cáo khách hàng.",
   },
+  {
+    key: "4",
+    title: "Viết gọn, Súc tích",
+    desc: "Cắt gọn từ thừa, giữ trọn ý chính rõ ràng và dễ đọc ngay tại chỗ.",
+  },
 ];
 
 export function AiAssistantPage({
@@ -120,12 +125,70 @@ export function AiAssistantPage({
   onSnapshotUpdated,
 }: AiAssistantPageProps) {
   const [apiKeyDraft, setApiKeyDraft] = useState("");
+  const [modelDraft, setModelDraft] = useState(ai.model);
+  const [endpointDraft, setEndpointDraft] = useState(ai.endpoint_url);
   const [testing, setTesting] = useState(false);
   const [cliStatus, setCliStatus] = useState<CliLoginStatus | null>(null);
   const [statusBanner, setStatusBanner] = useState<{
     ok: boolean;
     text: string;
   } | null>(null);
+  const debounceTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setModelDraft(ai.model);
+    setEndpointDraft(ai.endpoint_url);
+  }, [ai.provider, ai.model, ai.endpoint_url]);
+
+  useEffect(() => {
+    return () => {
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+      }
+    };
+  }, []);
+
+  const scheduleAiFieldSave = (nextModel: string, nextEndpoint: string) => {
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+    }
+    debounceTimerRef.current = window.setTimeout(() => {
+      debounceTimerRef.current = null;
+      onUpdateAi({ ...ai, model: nextModel, endpoint_url: nextEndpoint });
+    }, 400);
+  };
+
+  const flushAiFieldSave = () => {
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    if (modelDraft !== ai.model || endpointDraft !== ai.endpoint_url) {
+      onUpdateAi({ ...ai, model: modelDraft, endpoint_url: endpointDraft });
+    }
+  };
+
+  const selectProvider = (
+    providerId: string,
+    modelDefault: string,
+    endpointDefault?: string
+  ) => {
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    setStatusBanner(null);
+    setApiKeyDraft("");
+    setModelDraft(modelDefault);
+    const nextEndpoint = endpointDefault ?? ai.endpoint_url;
+    setEndpointDraft(nextEndpoint);
+    onUpdateAi({
+      ...ai,
+      provider: providerId,
+      model: modelDefault,
+      endpoint_url: nextEndpoint,
+    });
+  };
 
   const refreshCliStatus = async () => {
     const st = await minkeyApi.getCliLoginStatus();
@@ -255,13 +318,7 @@ export function AiAssistantPage({
               <button
                 key={p.id}
                 type="button"
-                onClick={() =>
-                  onUpdateAi({
-                    ...ai,
-                    provider: p.id,
-                    model: p.modelDefault,
-                  })
-                }
+                onClick={() => selectProvider(p.id, p.modelDefault)}
                 className={`rounded-xl border p-4 text-left transition-all cursor-pointer ${
                   active
                     ? "border-cyan-400/50 bg-gradient-to-br from-indigo-500/20 to-cyan-500/12 shadow-[0_0_20px_rgba(6,182,212,0.14)]"
@@ -445,12 +502,7 @@ export function AiAssistantPage({
                 key={p.id}
                 type="button"
                 onClick={() =>
-                  onUpdateAi({
-                    ...ai,
-                    provider: p.id,
-                    model: p.modelDefault,
-                    endpoint_url: p.endpointDefault,
-                  })
+                  selectProvider(p.id, p.modelDefault, p.endpointDefault)
                 }
                 className={`rounded-xl border p-3.5 text-left transition-all cursor-pointer ${
                   active
@@ -483,10 +535,13 @@ export function AiAssistantPage({
                   <Bot className="absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-400" />
                   <input
                     type="text"
-                    value={ai.model}
-                    onChange={(e) =>
-                      onUpdateAi({ ...ai, model: e.target.value })
-                    }
+                    value={modelDraft}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setModelDraft(val);
+                      scheduleAiFieldSave(val, endpointDraft);
+                    }}
+                    onBlur={flushAiFieldSave}
                     className="w-full rounded-xl border border-white/12 bg-black/35 pl-9 pr-3 py-2 font-mono text-xs text-white focus:border-cyan-400 focus:outline-none"
                   />
                 </div>
@@ -500,10 +555,13 @@ export function AiAssistantPage({
                   <Globe className="absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-400" />
                   <input
                     type="text"
-                    value={ai.endpoint_url}
-                    onChange={(e) =>
-                      onUpdateAi({ ...ai, endpoint_url: e.target.value })
-                    }
+                    value={endpointDraft}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setEndpointDraft(val);
+                      scheduleAiFieldSave(modelDraft, val);
+                    }}
+                    onBlur={flushAiFieldSave}
                     placeholder="Để trống dùng Endpoint chính thức"
                     className="w-full rounded-xl border border-white/12 bg-black/35 pl-9 pr-3 py-2 font-mono text-xs text-white placeholder-slate-500 focus:border-cyan-400 focus:outline-none"
                   />
@@ -586,7 +644,7 @@ export function AiAssistantPage({
             Phím tắt Một-Chạm bên trong AI Command Bar
           </h3>
         </div>
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           {BUILTIN_ACTIONS.map((act) => (
             <div
               key={act.title}

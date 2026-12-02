@@ -1,5 +1,5 @@
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -10,12 +10,11 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT,
-    LLKHF_INJECTED, MSG, PostThreadMessageW, SetWindowsHookExW, TranslateMessage,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    LLKHF_INJECTED, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
+    TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
-use crate::app_watcher::ForegroundAppInfo;
 use crate::injector::{MINKEY_EXTRA_INFO, inject_replacement};
 use crate::state::{PlatformEvent, SharedState};
 use crate::vk_mapper::{MappedKey, ModifierSnapshot, is_ctrl_vk, is_shift_vk, map_virtual_key};
@@ -39,18 +38,25 @@ impl HookRunner {
 
         let thread_id = Arc::new(AtomicU32::new(0));
         let tid_clone = Arc::clone(&thread_id);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
 
         let handle = thread::Builder::new()
             .name("minkey-win32-hook".to_string())
             .spawn(move || unsafe {
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
                 let current_tid = GetCurrentThreadId();
+
+                // Force creation of the thread message queue before exposing `thread_id` so
+                // `PostThreadMessageW(..., WM_QUIT)` can never race on immediate shutdown.
+                let mut init_msg = MSG::default();
+                let _ = PeekMessageW(&mut init_msg, None, 0, 0, PM_NOREMOVE);
                 tid_clone.store(current_tid, Ordering::SeqCst);
 
                 let kbd_hook: HHOOK =
                     match SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), None, 0) {
                         Ok(h) => h,
                         Err(err) => {
+                            let _ = ready_tx.send(());
                             state.emit(PlatformEvent::HookError(format!(
                                 "Failed to install WH_KEYBOARD_LL: {err}"
                             )));
@@ -61,8 +67,10 @@ impl HookRunner {
                 let mouse_hook: Option<HHOOK> =
                     SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), None, 0).ok();
 
+                let _ = ready_tx.send(());
+
                 let mut msg = MSG::default();
-                while GetMessageW(&mut msg, None, 0, 0).into() {
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                     if msg.message == WM_QUIT {
                         break;
                     }
@@ -76,6 +84,8 @@ impl HookRunner {
                 }
             })
             .expect("failed to spawn minkey-win32-hook thread");
+
+        let _ = ready_rx.recv();
 
         Self {
             thread_id,
@@ -157,9 +167,16 @@ unsafe extern "system" fn keyboard_hook_proc(
         Arc::clone(s)
     };
 
+    // 2. Fullscreen Game / Per-App `BypassHook`: pass EVERY physical key (including Ctrl+Shift,
+    // Alt+Z for NVIDIA Overlay, and Ctrl+Shift+Space) directly through untouched!
+    if state.is_bypassed_for_current_app() {
+        CTRL_SHIFT_ARMED.store(false, Ordering::Relaxed);
+        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    }
+
     let mods = ModifierSnapshot::query_current();
 
-    // 2. Smart `Ctrl + Shift` chord detection (fires ONLY on clean release with no 3rd key!)
+    // 3. Smart `Ctrl + Shift` chord detection (fires ONLY on clean release with no 3rd key!)
     if is_ctrl_vk(vk) || is_shift_vk(vk) {
         if is_keydown {
             // If one modifier is already down and the other just went down (with no Alt/Win)
@@ -185,7 +202,7 @@ unsafe extern "system" fn keyboard_hook_proc(
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
 
-    // 3. Global Hotkeys (`Alt + Z` toggle VI/EN, `Ctrl + Shift + Space` AI Inline Bar)
+    // 4. Global Hotkeys (`Alt + Z` toggle VI/EN, `Ctrl + Shift + Space` AI Inline Bar when enabled)
     // `Alt + Z` (`0x5A`)
     if vk == 0x5A && mods.alt && !mods.ctrl && !mods.win && !mods.shift && state.is_alt_z_toggle_enabled()
     {
@@ -193,18 +210,20 @@ unsafe extern "system" fn keyboard_hook_proc(
         return LRESULT(1); // Swallow `Alt + Z` so target app doesn't beep
     }
 
-    // `Ctrl + Shift + Space` (`0x20`) -> Trigger AI Inline Assistant event
-    if vk == 0x20 && mods.ctrl && mods.shift && !mods.alt && !mods.win {
+    // `Ctrl + Shift + Space` (`0x20`) -> Trigger AI Inline Assistant ONLY when enabled!
+    if vk == 0x20
+        && mods.ctrl
+        && mods.shift
+        && !mods.alt
+        && !mods.win
+        && state.is_ai_hotkey_enabled()
+    {
         state.reset_word_buffer();
         state.emit(PlatformEvent::AiAssistantHotkey);
         return LRESULT(1);
     }
 
-    // 4. Bypass completely if Game/Fullscreen Bypass is active or Ctrl/Alt/Win shortcuts are pressed
-    if state.is_bypassed_for_current_app() {
-        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
-    }
-
+    // 5. Bypass command chords (`Ctrl+...`, `Alt+...`, `Win+...`)
     if mods.has_command_modifier() {
         state.reset_word_buffer();
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
@@ -258,7 +277,3 @@ unsafe extern "system" fn keyboard_hook_proc(
         }
     }
 }
-
-// Keep unused imports clean while exposing helper types for sibling modules
-#[allow(dead_code)]
-type _UnusedSyncTypes = (AtomicU64, Mutex<()>, ForegroundAppInfo);

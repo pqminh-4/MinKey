@@ -1,5 +1,5 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{Arc, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 
 use minkey_core::{InputMethod, ToneStyle};
@@ -20,9 +20,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HICON,
     ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_DESTROY,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
+    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+    WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
 };
 use windows::core::PCWSTR;
 
@@ -33,6 +33,7 @@ use crate::state::{PlatformEvent, SharedState};
 const WM_TRAY_CALLBACK: u32 = WM_APP + 101;
 const WM_TRAY_REFRESH: u32 = WM_APP + 102;
 const WM_TRAY_SHUTDOWN: u32 = WM_APP + 103;
+const WM_TRAY_REBUILD: u32 = WM_APP + 105;
 const TRAY_ICON_ID: u32 = 1;
 
 // Menu command IDs
@@ -41,6 +42,7 @@ const CMD_METHOD_TELEX: usize = 1010;
 const CMD_METHOD_SIMPLE_TELEX: usize = 1011;
 const CMD_METHOD_VNI: usize = 1012;
 const CMD_METHOD_VIQR: usize = 1013;
+const CMD_METHOD_CUSTOM: usize = 1014;
 const CMD_TONE_MODERN: usize = 1020;
 const CMD_TONE_TRADITIONAL: usize = 1021;
 const CMD_SMART_ENGLISH: usize = 1030;
@@ -49,11 +51,14 @@ const CMD_OPEN_DASHBOARD: usize = 1040;
 const CMD_QUIT: usize = 1099;
 
 static GLOBAL_TRAY_STATE: RwLock<Option<Arc<SharedState>>> = RwLock::new(None);
+static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 /// Runs the native Win32 System Tray icon (`V` / `E` Aurora badge) and right-click quick menu.
 pub struct SystemTrayRunner {
-    hwnd_raw: Arc< std::sync::atomic::AtomicIsize >,
+    hwnd_raw: Arc<AtomicIsize>,
     stopped: Arc<AtomicBool>,
+    event_wakeup: Option<mpsc::Sender<PlatformEvent>>,
+    event_handle: Option<JoinHandle<()>>,
     join_handle: Option<JoinHandle<()>>,
 }
 
@@ -63,24 +68,28 @@ impl SystemTrayRunner {
             *slot = Some(Arc::clone(&state));
         }
 
-        let hwnd_raw = Arc::new(std::sync::atomic::AtomicIsize::new(0));
+        let hwnd_raw = Arc::new(AtomicIsize::new(0));
         let hwnd_clone = Arc::clone(&hwnd_raw);
         let stopped = Arc::new(AtomicBool::new(false));
         let stopped_clone = Arc::clone(&stopped);
 
         // Subscribe to platform events so any hotkey or per-app switch immediately refreshes the Tray Icon!
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let event_wakeup = tx.clone();
         state.subscribe(tx);
         let hwnd_for_events = Arc::clone(&hwnd_raw);
         let stopped_for_events = Arc::clone(&stopped);
-        thread::Builder::new()
+        let event_handle = thread::Builder::new()
             .name("minkey-tray-sync".to_string())
             .spawn(move || {
                 while let Ok(ev) = rx.recv() {
                     if stopped_for_events.load(Ordering::Relaxed) {
                         break;
                     }
-                    if matches!(ev, PlatformEvent::ModeChanged { .. }) {
+                    if matches!(
+                        ev,
+                        PlatformEvent::ModeChanged { .. } | PlatformEvent::TrayConfigUpdated { .. }
+                    ) {
                         let raw = hwnd_for_events.load(Ordering::SeqCst);
                         if raw != 0 {
                             unsafe {
@@ -97,9 +106,14 @@ impl SystemTrayRunner {
             })
             .expect("failed to spawn minkey-tray-sync");
 
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
         let join_handle = thread::Builder::new()
             .name("minkey-system-tray".to_string())
             .spawn(move || unsafe {
+                let taskbar_msg_w: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
+                let taskbar_msg = RegisterWindowMessageW(PCWSTR(taskbar_msg_w.as_ptr()));
+                WM_TASKBAR_CREATED.store(taskbar_msg, Ordering::SeqCst);
+
                 let hinstance = GetModuleHandleW(None).unwrap_or_default();
                 let class_name: Vec<u16> = TRAY_WND_CLASS.encode_utf16().collect();
 
@@ -126,17 +140,25 @@ impl SystemTrayRunner {
                     None,
                 ) {
                     Ok(h) => h,
-                    Err(_) => return,
+                    Err(_) => {
+                        let _ = ready_tx.send(());
+                        return;
+                    }
                 };
 
                 hwnd_clone.store(hwnd.0 as isize, Ordering::SeqCst);
 
                 let mut current_icon = add_or_update_tray_icon(hwnd, &state, true, None);
+                let _ = ready_tx.send(());
 
                 let mut msg = MSG::default();
-                while GetMessageW(&mut msg, None, 0, 0).into() {
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                     if msg.message == WM_TRAY_REFRESH {
                         current_icon = add_or_update_tray_icon(hwnd, &state, false, current_icon);
+                        continue;
+                    }
+                    if msg.message == WM_TRAY_REBUILD {
+                        current_icon = add_or_update_tray_icon(hwnd, &state, true, current_icon);
                         continue;
                     }
                     if msg.message == WM_TRAY_SHUTDOWN {
@@ -155,15 +177,25 @@ impl SystemTrayRunner {
             })
             .expect("failed to spawn minkey-system-tray");
 
+        let _ = ready_rx.recv();
+
         Self {
             hwnd_raw,
             stopped,
+            event_wakeup: Some(event_wakeup),
+            event_handle: Some(event_handle),
             join_handle: Some(join_handle),
         }
     }
 
     pub fn stop(&mut self) {
         self.stopped.store(true, Ordering::SeqCst);
+        if let Some(tx) = self.event_wakeup.take() {
+            let _ = tx.send(PlatformEvent::RequestQuit);
+        }
+        if let Some(eh) = self.event_handle.take() {
+            let _ = eh.join();
+        }
         let raw = self.hwnd_raw.swap(0, Ordering::SeqCst);
         if raw != 0 {
             unsafe {
@@ -253,6 +285,14 @@ unsafe extern "system" fn tray_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let taskbar_created = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
+    if taskbar_created != 0 && msg == taskbar_created {
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_TRAY_REBUILD, WPARAM(0), LPARAM(0));
+        }
+        return LRESULT(0);
+    }
+
     match msg {
         WM_TRAY_OPEN_DASHBOARD_EXTERNAL => {
             if let Ok(guard) = GLOBAL_TRAY_STATE.read()
@@ -339,6 +379,11 @@ unsafe fn show_context_menu(hwnd: HWND, state: &SharedState) {
         "Kiểu gõ VIQR",
         cfg.input_method == InputMethod::Viqr,
     );
+    add_item(
+        CMD_METHOD_CUSTOM,
+        "Kiểu gõ Tự định nghĩa (Custom)",
+        cfg.input_method == InputMethod::Custom,
+    );
     add_sep();
     add_item(
         CMD_TONE_MODERN,
@@ -379,46 +424,55 @@ unsafe fn show_context_menu(hwnd: HWND, state: &SharedState) {
             None,
         );
         let _ = DestroyMenu(hmenu);
+        // Required per Microsoft KB135788 so subsequent tray right-clicks dismiss reliably
+        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
 
         let cmd = selected.0 as usize;
         match cmd {
             CMD_TOGGLE_VI => {
-                state.toggle_vietnamese_mode();
+                let mut c = state.engine_config();
+                c.vietnamese_enabled = !c.vietnamese_enabled;
+                state.update_engine_config_from_tray(c);
             }
             CMD_METHOD_TELEX => {
                 let mut c = state.engine_config();
                 c.input_method = InputMethod::Telex;
-                state.update_engine_config(c);
+                state.update_engine_config_from_tray(c);
             }
             CMD_METHOD_SIMPLE_TELEX => {
                 let mut c = state.engine_config();
                 c.input_method = InputMethod::SimpleTelex;
-                state.update_engine_config(c);
+                state.update_engine_config_from_tray(c);
             }
             CMD_METHOD_VNI => {
                 let mut c = state.engine_config();
                 c.input_method = InputMethod::Vni;
-                state.update_engine_config(c);
+                state.update_engine_config_from_tray(c);
             }
             CMD_METHOD_VIQR => {
                 let mut c = state.engine_config();
                 c.input_method = InputMethod::Viqr;
-                state.update_engine_config(c);
+                state.update_engine_config_from_tray(c);
+            }
+            CMD_METHOD_CUSTOM => {
+                let mut c = state.engine_config();
+                c.input_method = InputMethod::Custom;
+                state.update_engine_config_from_tray(c);
             }
             CMD_TONE_MODERN => {
                 let mut c = state.engine_config();
                 c.tone_style = ToneStyle::Modern;
-                state.update_engine_config(c);
+                state.update_engine_config_from_tray(c);
             }
             CMD_TONE_TRADITIONAL => {
                 let mut c = state.engine_config();
                 c.tone_style = ToneStyle::Traditional;
-                state.update_engine_config(c);
+                state.update_engine_config_from_tray(c);
             }
             CMD_SMART_ENGLISH => {
                 let mut c = state.engine_config();
                 c.smart_english_restore = !c.smart_english_restore;
-                state.update_engine_config(c);
+                state.update_engine_config_from_tray(c);
             }
             CMD_BROWSER_FIX => {
                 let mut p = state.platform_settings();
@@ -427,7 +481,7 @@ unsafe fn show_context_menu(hwnd: HWND, state: &SharedState) {
                 } else {
                     InjectionMode::FastAtomic
                 };
-                state.update_platform_settings(p);
+                state.update_platform_settings_from_tray(p);
             }
             CMD_OPEN_DASHBOARD => {
                 state.emit(PlatformEvent::RequestOpenDashboard);

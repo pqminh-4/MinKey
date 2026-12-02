@@ -40,7 +40,7 @@ pub fn is_running_as_admin() -> bool {
     }
 }
 
-/// Checks whether MinKey is registered under `HKCU\...\Run` to launch automatically with Windows.
+/// Checks whether MinKey is registered under `HKCU\...\Run` AND points to the current executable path.
 pub fn is_auto_start_enabled() -> bool {
     unsafe {
         let subkey_w: Vec<u16> = RUN_REG_SUBKEY.encode_utf16().collect();
@@ -59,18 +59,36 @@ pub fn is_auto_start_enabled() -> bool {
             return false;
         }
 
-        let exists = RegQueryValueExW(
+        let mut buf = [0u8; 2048];
+        let mut buf_len = buf.len() as u32;
+        let query_ok = RegQueryValueExW(
             hkey,
             PCWSTR(val_w.as_ptr()),
             None,
             None,
-            None,
-            None,
+            Some(buf.as_mut_ptr()),
+            Some(&mut buf_len),
         )
         .is_ok();
 
         let _ = RegCloseKey(hkey);
-        exists
+        if !query_ok || buf_len < 2 {
+            return false;
+        }
+
+        let wide_len = (buf_len as usize) / 2;
+        let (chunks, _) = buf[..wide_len * 2].as_chunks::<2>();
+        let wide: Vec<u16> = chunks
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        let reg_val = String::from_utf16_lossy(&wide);
+        let reg_trimmed = reg_val.trim_matches(|c| c == '\0' || c == '"' || c == ' ');
+
+        match std::env::current_exe() {
+            Ok(exe) => reg_trimmed.eq_ignore_ascii_case(&exe.display().to_string()),
+            Err(_) => !reg_trimmed.is_empty(),
+        }
     }
 }
 

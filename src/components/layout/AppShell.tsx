@@ -8,10 +8,12 @@ import {
   FolderCog,
   Keyboard,
   Minus,
+  Moon,
   Power,
   Search,
   Sparkles,
   Square,
+  Sun,
   X,
 } from "lucide-react";
 import { minkeyApi } from "../../api";
@@ -20,10 +22,12 @@ import type { AppSnapshot, NavTabId } from "../../types";
 
 interface AppShellProps {
   snapshot: AppSnapshot;
+  liveLatencyUs: number;
   activeTab: NavTabId;
   onSelectTab: (tab: NavTabId) => void;
   onOpenPalette: () => void;
   onToggleVi: () => void;
+  onToggleTheme: () => void;
   onSwitchProfile: (id: string) => void;
   children: ReactNode;
 }
@@ -74,14 +78,18 @@ const NAV_ITEMS: Array<{
 
 export function AppShell({
   snapshot,
+  liveLatencyUs,
   activeTab,
   onSelectTab,
   onOpenPalette,
   onToggleVi,
+  onToggleTheme,
   onSwitchProfile,
   children,
 }: AppShellProps) {
   const isVi = snapshot.engine.vietnamese_enabled;
+  const isLight = snapshot.ui_theme === "light";
+  const measuredLatency = liveLatencyUs || snapshot.last_latency_us;
 
   return (
     <div className="relative flex h-screen w-screen flex-col overflow-hidden rounded-2xl border border-white/[0.12] glass-shell select-none">
@@ -117,9 +125,7 @@ export function AppShell({
           <div className="hidden md:flex items-center gap-1.5 rounded-full border border-emerald-400/20 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] text-emerald-300">
             <Activity className="h-3 w-3" />
             <span className="font-mono">
-              {snapshot.last_latency_us > 0
-                ? `${snapshot.last_latency_us} µs`
-                : "< 25 µs"}
+              {measuredLatency > 0 ? `${measuredLatency} µs` : "—"}
             </span>
           </div>
         </div>
@@ -128,15 +134,33 @@ export function AppShell({
         <button
           type="button"
           onClick={onOpenPalette}
-          className="hidden sm:flex items-center gap-3 rounded-xl border border-white/10 bg-white/[0.04] px-3.5 py-1.5 text-xs text-slate-300 transition-all hover:border-indigo-400/40 hover:bg-white/[0.07]"
+          className="hidden sm:flex items-center gap-3 rounded-xl border border-white/10 bg-white/[0.04] px-3.5 py-1.5 text-xs text-slate-300 transition-all hover:border-indigo-400/40 hover:bg-white/[0.07] cursor-pointer"
         >
           <Search className="h-3.5 w-3.5 text-slate-400" />
           <span>Tìm nhanh cài đặt & lệnh...</span>
           <kbd className="kbd-cap">Ctrl K</kbd>
         </button>
 
-        {/* Right Profile Pill & Native Window Controls */}
+        {/* Right Theme Switcher, Profile Pill & Native Window Controls */}
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={onToggleTheme}
+            title={
+              isLight
+                ? "Chuyển sang giao diện Tối (Dark Glass)"
+                : "Chuyển sang giao diện Sáng (Light Glass)"
+            }
+            aria-label="Chuyển đổi giao diện Sáng / Tối"
+            className="flex h-7 w-7 items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-slate-300 hover:border-cyan-400/40 hover:text-cyan-300 transition-colors cursor-pointer"
+          >
+            {isLight ? (
+              <Moon className="h-3.5 w-3.5 text-indigo-600" />
+            ) : (
+              <Sun className="h-3.5 w-3.5 text-amber-300" />
+            )}
+          </button>
+
           <select
             value={snapshot.active_profile_id}
             onChange={(e) => onSwitchProfile(e.target.value)}

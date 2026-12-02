@@ -106,11 +106,13 @@ impl SnippetStore {
     }
 
     pub fn upsert(&mut self, entry: SnippetEntry) {
-        if let Some(existing) = self
-            .entries
-            .iter_mut()
-            .find(|e| e.trigger.eq_ignore_ascii_case(&entry.trigger))
-        {
+        if let Some(existing) = self.entries.iter_mut().find(|e| {
+            if e.case_sensitive && entry.case_sensitive {
+                e.trigger == entry.trigger
+            } else {
+                e.trigger.to_lowercase() == entry.trigger.to_lowercase()
+            }
+        }) {
             *existing = entry;
         } else {
             self.entries.push(entry);
@@ -119,8 +121,12 @@ impl SnippetStore {
 
     pub fn remove(&mut self, trigger: &str) -> bool {
         let before = self.entries.len();
-        self.entries
-            .retain(|e| !e.trigger.eq_ignore_ascii_case(trigger));
+        if self.entries.iter().any(|e| e.trigger == trigger) {
+            self.entries.retain(|e| e.trigger != trigger);
+        } else {
+            let lower = trigger.to_lowercase();
+            self.entries.retain(|e| e.trigger.to_lowercase() != lower);
+        }
         self.entries.len() != before
     }
 
@@ -145,14 +151,15 @@ impl SnippetStore {
             }
         })?;
 
-        let rendered_template = render_template_variables(&matched.expansion, ctx);
+        let rendered_template = render_template_variables(&matched.expansion, ctx, true);
         let adapted = if matched.case_sensitive {
             rendered_template
         } else {
             adapt_casing(typed_word, &rendered_template)
         };
+        let with_clipboard = adapted.replace(CLIPBOARD_SENTINEL, &ctx.clipboard_text);
 
-        Some(extract_cursor_marker(&adapted))
+        Some(extract_cursor_marker(&with_clipboard))
     }
 
     /// Imports macro definitions from UniKey (`ukmacro.txt`) or EVKey text format (`trigger:expansion`).
@@ -197,7 +204,26 @@ impl SnippetStore {
     }
 }
 
-fn render_template_variables(template: &str, ctx: &SnippetContext) -> String {
+const CLIPBOARD_SENTINEL: &str = "\u{E000}MINKEY_CLIPBOARD_SLOT\u{E001}";
+
+fn format_timestamp_safe(ts: &DateTime<Local>, fmt: &str) -> Option<String> {
+    use chrono::format::{Item, StrftimeItems};
+    use std::fmt::Write;
+
+    let items: Vec<Item<'_>> = StrftimeItems::new(fmt).collect();
+    if items.iter().any(|item| matches!(item, Item::Error)) {
+        return None;
+    }
+    let mut formatted = String::new();
+    write!(formatted, "{}", ts.format_with_items(items.into_iter())).ok()?;
+    Some(formatted)
+}
+
+fn render_template_variables(
+    template: &str,
+    ctx: &SnippetContext,
+    defer_clipboard: bool,
+) -> String {
     let mut out = String::with_capacity(template.len() + 16);
     let mut rest = template;
 
@@ -217,7 +243,12 @@ fn render_template_variables(template: &str, ctx: &SnippetContext) -> String {
                     out.push_str(&ctx.timestamp.format("%d/%m/%Y %H:%M").to_string());
                 }
                 "clipboard" => {
-                    out.push_str(&ctx.clipboard_text);
+                    if defer_clipboard {
+                        // Defer clipboard substitution until after `adapt_casing` so URLs/tokens are never uppercased!
+                        out.push_str(CLIPBOARD_SENTINEL);
+                    } else {
+                        out.push_str(&ctx.clipboard_text);
+                    }
                 }
                 "cursor" => {
                     // Keep `{{cursor}}` intact until casing adaptation completes, then strip & measure!
@@ -225,7 +256,13 @@ fn render_template_variables(template: &str, ctx: &SnippetContext) -> String {
                 }
                 other if other.starts_with("date:") => {
                     let custom_fmt = human_date_fmt_to_chrono(&other["date:".len()..]);
-                    out.push_str(&ctx.timestamp.format(&custom_fmt).to_string());
+                    if let Some(formatted) = format_timestamp_safe(&ctx.timestamp, &custom_fmt) {
+                        out.push_str(&formatted);
+                    } else {
+                        out.push_str("{{");
+                        out.push_str(token);
+                        out.push_str("}}");
+                    }
                 }
                 _ => {
                     // Unrecognized placeholder: preserve literally
@@ -263,16 +300,25 @@ fn adapt_casing(typed: &str, expansion: &str) -> String {
 
     let all_upper = alpha_chars.len() > 1 && alpha_chars.iter().all(|c| c.is_uppercase());
     if all_upper {
-        // Uppercase everything EXCEPT `{{cursor}}` marker
+        // Uppercase everything EXCEPT `{{cursor}}` and deferred `{{clipboard}}` markers
         return expansion
             .split("{{cursor}}")
-            .map(str::to_uppercase)
+            .map(|seg| {
+                seg.split(CLIPBOARD_SENTINEL)
+                    .map(str::to_uppercase)
+                    .collect::<Vec<_>>()
+                    .join(CLIPBOARD_SENTINEL)
+            })
             .collect::<Vec<_>>()
             .join("{{cursor}}");
     }
 
     let first_upper = alpha_chars[0].is_uppercase();
     if first_upper {
+        // Never touch leading sentinel if expansion begins with `{{clipboard}}` or `{{cursor}}`
+        if expansion.starts_with(CLIPBOARD_SENTINEL) || expansion.starts_with("{{cursor}}") {
+            return expansion.to_string();
+        }
         let mut chars = expansion.chars();
         if let Some(first) = chars.next() {
             let mut res: String = first.to_uppercase().collect();
@@ -287,11 +333,11 @@ fn adapt_casing(typed: &str, expansion: &str) -> String {
 fn extract_cursor_marker(rendered: &str) -> ExpandedSnippet {
     if let Some(byte_pos) = rendered.find("{{cursor}}") {
         let before = &rendered[..byte_pos];
-        let after = &rendered[byte_pos + "{{cursor}}".len()..];
-        let cursor_move_left = after.chars().count();
-        let mut text = String::with_capacity(before.len() + after.len());
+        let after_cleaned = rendered[byte_pos + "{{cursor}}".len()..].replace("{{cursor}}", "");
+        let cursor_move_left = after_cleaned.chars().count();
+        let mut text = String::with_capacity(before.len() + after_cleaned.len());
         text.push_str(before);
-        text.push_str(after);
+        text.push_str(&after_cleaned);
         ExpandedSnippet {
             text,
             cursor_move_left,

@@ -74,6 +74,7 @@ unsafe fn extract_exe_icon_png_data_url(exe_path: &str) -> Option<String> {
     };
 
     let mut bgra = vec![0u8; W * H * 4];
+    let mut mask_bgra = vec![0u8; W * H * 4];
     let hdc = unsafe { GetDC(None) };
     let scanlines = if !icon_info.hbmColor.is_invalid() {
         unsafe {
@@ -84,6 +85,33 @@ unsafe fn extract_exe_icon_png_data_url(exe_path: &str) -> Option<String> {
                 H as u32,
                 Some(bgra.as_mut_ptr().cast()),
                 &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        }
+    } else {
+        0
+    };
+    let mask_scanlines = if scanlines > 0 && !icon_info.hbmMask.is_invalid() {
+        let mut mask_bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: W as i32,
+                biHeight: -(H as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        unsafe {
+            GetDIBits(
+                hdc,
+                icon_info.hbmMask,
+                0,
+                H as u32,
+                Some(mask_bgra.as_mut_ptr().cast()),
+                &mut mask_bmi,
                 DIB_RGB_COLORS,
             )
         }
@@ -105,12 +133,20 @@ unsafe fn extract_exe_icon_png_data_url(exe_path: &str) -> Option<String> {
         return None;
     }
 
-    // Convert BGRA -> RGBA (if all alpha bytes are 0 on a legacy 24-bit icon, force alpha = 255)
+    // Convert BGRA -> RGBA (on legacy 24-bit icons without an alpha channel, honor the 1-bit AND mask!)
     let (px_chunks, _) = bgra.as_chunks::<4>();
+    let (mask_chunks, _) = mask_bgra.as_chunks::<4>();
     let has_any_alpha = px_chunks.iter().any(|px| px[3] != 0);
     let mut rgba = Vec::with_capacity(W * H * 4);
-    for &[b, g, r, a_raw] in px_chunks {
-        let a = if has_any_alpha { a_raw } else { 255 };
+    for (idx, &[b, g, r, a_raw]) in px_chunks.iter().enumerate() {
+        let a = if has_any_alpha {
+            a_raw
+        } else if mask_scanlines > 0 && mask_chunks[idx][0] != 0 {
+            // In Win32 AND mask bitmaps, white (`!= 0`) marks transparent background pixels
+            0
+        } else {
+            255
+        };
         rgba.extend_from_slice(&[r, g, b, a]);
     }
 

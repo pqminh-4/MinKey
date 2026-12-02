@@ -1,3 +1,4 @@
+import { AlertTriangle, RotateCcw } from "lucide-react";
 import {
   GlassCard,
   GlassToggle,
@@ -10,6 +11,48 @@ import type {
   InputMethod,
   PlatformSettings,
 } from "../types";
+
+const DEFAULT_CUSTOM_KEYMAP: CustomKeymap = {
+  tone_sac: "s",
+  tone_huyen: "f",
+  tone_hoi: "r",
+  tone_nga: "x",
+  tone_nang: "j",
+  remove_tone: "z",
+  circumflex_a: "a",
+  circumflex_e: "e",
+  circumflex_o: "o",
+  breve_a: "w",
+  horn_ou: "w",
+  stroke_d: "d",
+};
+
+function findCustomKeymapConflicts(km: CustomKeymap): Set<keyof CustomKeymap> {
+  const conflicts = new Set<keyof CustomKeymap>();
+  const byChar = new Map<string, Array<keyof CustomKeymap>>();
+  for (const field of CUSTOM_FIELDS) {
+    const ch = (km[field.key] || "").toLowerCase();
+    if (!ch) continue;
+    const list = byChar.get(ch) ?? [];
+    list.push(field.key);
+    byChar.set(ch, list);
+  }
+  for (const [, keys] of byChar) {
+    if (keys.length <= 1) continue;
+    // Allowed intentional multi-purpose pairs:
+    // 1. `breve_a` + `horn_ou` (Telex `w` style)
+    // 2. `circumflex_a` + `circumflex_e` + `circumflex_o` (VNI `6` / VIQR `^` style)
+    const allBreveHorn = keys.every((k) => k === "breve_a" || k === "horn_ou");
+    const allCircumflex = keys.every(
+      (k) =>
+        k === "circumflex_a" || k === "circumflex_e" || k === "circumflex_o"
+    );
+    if (!allBreveHorn && !allCircumflex) {
+      keys.forEach((k) => conflicts.add(k));
+    }
+  }
+  return conflicts;
+}
 
 interface EngineSettingsPageProps {
   engine: EngineConfig;
@@ -77,6 +120,8 @@ export function EngineSettingsPage({
   onUpdateEngine,
   onUpdatePlatform,
 }: EngineSettingsPageProps) {
+  const conflicts = findCustomKeymapConflicts(engine.custom_keymap);
+
   const updateKeymapChar = (field: keyof CustomKeymap, val: string) => {
     const ch = val.slice(-1);
     if (!ch) return;
@@ -136,25 +181,61 @@ export function EngineSettingsPage({
 
         {/* Custom Keymap Matrix */}
         {engine.input_method === "custom" && (
-          <div className="mt-4 rounded-xl border border-indigo-400/25 bg-indigo-950/20 p-4">
-            <div className="mb-3 text-xs font-semibold text-indigo-200">
-              Bảng ánh xạ phím tự định nghĩa (nhập 1 ký tự cho mỗi chức năng)
+          <div className="mt-4 rounded-xl border border-indigo-400/25 bg-indigo-950/20 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-semibold text-indigo-200">
+                Bảng ánh xạ phím tự định nghĩa (nhập 1 ký tự chữ, số hoặc ký hiệu)
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateEngine({
+                    ...engine,
+                    custom_keymap: { ...DEFAULT_CUSTOM_KEYMAP },
+                  })
+                }
+                className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-white/[0.04] px-2.5 py-1 text-[11px] text-slate-300 hover:bg-white/10 hover:text-white transition-colors cursor-pointer"
+              >
+                <RotateCcw className="h-3 w-3" />
+                <span>Khôi phục mặc định</span>
+              </button>
             </div>
+
+            {conflicts.size > 0 && (
+              <div className="flex items-center gap-2 rounded-lg border border-amber-400/40 bg-amber-500/15 px-3 py-2 text-[11px] text-amber-200">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  Phát hiện phím bị gán trùng chức năng! Các ô viền cam sẽ ưu tiên chức năng đầu tiên.
+                </span>
+              </div>
+            )}
+
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
-              {CUSTOM_FIELDS.map((f) => (
-                <div
-                  key={f.key}
-                  className="flex items-center justify-between rounded-lg border border-white/10 bg-black/30 px-3 py-2"
-                >
-                  <span className="text-[11px] text-slate-300">{f.label}</span>
-                  <input
-                    type="text"
-                    value={engine.custom_keymap[f.key]}
-                    onChange={(e) => updateKeymapChar(f.key, e.target.value)}
-                    className="w-8 rounded bg-white/10 py-0.5 text-center font-mono text-xs font-bold text-cyan-300 focus:outline-none focus:ring-1 focus:ring-cyan-400"
-                  />
-                </div>
-              ))}
+              {CUSTOM_FIELDS.map((f) => {
+                const isConflict = conflicts.has(f.key);
+                return (
+                  <div
+                    key={f.key}
+                    className={`flex items-center justify-between rounded-lg border px-3 py-2 ${
+                      isConflict
+                        ? "border-amber-400/60 bg-amber-500/10"
+                        : "border-white/10 bg-black/30"
+                    }`}
+                  >
+                    <span className="text-[11px] text-slate-300">{f.label}</span>
+                    <input
+                      type="text"
+                      value={engine.custom_keymap[f.key]}
+                      onChange={(e) => updateKeymapChar(f.key, e.target.value)}
+                      className={`w-8 rounded py-0.5 text-center font-mono text-xs font-bold focus:outline-none focus:ring-1 ${
+                        isConflict
+                          ? "bg-amber-500/20 text-amber-200 focus:ring-amber-400"
+                          : "bg-white/10 text-cyan-300 focus:ring-cyan-400"
+                      }`}
+                    />
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}
@@ -225,10 +306,18 @@ export function EngineSettingsPage({
           <GlassToggle
             checked={engine.smart_english_restore}
             onChange={(next) =>
-              onUpdateEngine({ ...engine, smart_english_restore: next })
+              onUpdateEngine({
+                ...engine,
+                smart_english_restore: next,
+                spellcheck_enabled: next ? true : engine.spellcheck_enabled,
+              })
             }
             label="Tự động khôi phục từ Tiếng Anh & Lập trình"
-            description="Gõ song ngữ Việt – Anh mượt mà không cần tắt bộ gõ (window, raw, view, user, function, root, pass...)."
+            description={
+              engine.spellcheck_enabled
+                ? "Gõ song ngữ Việt – Anh mượt mà không cần tắt bộ gõ (window, raw, view, user, function, root, pass...)."
+                : "Lưu ý: Tính năng này yêu cầu bật 'Kiểm tra chính tả âm vị' ở trên để tự nhận diện từ tiếng Anh."
+            }
             badge="Smart"
           />
           <GlassToggle
@@ -284,7 +373,7 @@ export function EngineSettingsPage({
             {
               id: "auto" as InjectionMode,
               label: "Tự động Thông minh",
-              desc: "Tự bật khử gợi ý trên Chrome/Edge/Excel, siêu tốc ở các app khác.",
+              desc: "Tự khử gợi ý trên Chrome/Edge/Excel (nếu gặp nhấp nháy trong Google Docs/Notion, hãy chọn SendInput Thuần).",
             },
             {
               id: "autocomplete_safe" as InjectionMode,

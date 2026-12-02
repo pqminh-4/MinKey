@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { minkeyApi } from "./api";
 import { AppShell } from "./components/layout/AppShell";
 import { CommandPalette } from "./components/layout/CommandPalette";
@@ -19,6 +19,14 @@ import type {
   SyllableBreakdown,
 } from "./types";
 
+function applyDocumentTheme(theme: string) {
+  const normalized = theme === "light" ? "light" : "dark";
+  const root = document.documentElement;
+  root.dataset.theme = normalized;
+  root.classList.toggle("dark", normalized === "dark");
+  root.classList.toggle("light", normalized === "light");
+}
+
 export function App() {
   const [snapshot, setSnapshot] = useState<AppSnapshot | null>(null);
   const [activeTab, setActiveTab] = useState<NavTabId>("overview");
@@ -27,16 +35,32 @@ export function App() {
     null
   );
   const [liveWord, setLiveWord] = useState("");
+  const [liveLatencyUs, setLiveLatencyUs] = useState(0);
+  const fgRefreshTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
-    void minkeyApi.getSnapshot().then(setSnapshot);
+    void minkeyApi.getSnapshot().then((snap) => {
+      setSnapshot(snap);
+      setLiveLatencyUs(snap.last_latency_us);
+      applyDocumentTheme(snap.ui_theme);
+    });
   }, []);
 
-  // Subscribe to real-time Win32 Hook & App Watcher events
   useEffect(() => {
+    if (snapshot) {
+      applyDocumentTheme(snapshot.ui_theme);
+    }
+  }, [snapshot?.ui_theme]);
+
+  // Subscribe to real-time Win32 Hook & App Watcher events (StrictMode-safe cleanup!)
+  useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | undefined;
+
     void minkeyApi
       .onPlatformEvent((ev) => {
+        if (disposed) return;
+
         if (ev.type === "mode_changed") {
           setSnapshot((prev) =>
             prev
@@ -49,31 +73,58 @@ export function App() {
                 }
               : prev
           );
+        } else if (ev.type === "tray_config_updated") {
+          setSnapshot((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  engine: ev.engine,
+                  platform: ev.platform,
+                }
+              : prev
+          );
         } else if (ev.type === "foreground_app_changed") {
           if (
             ev.exe_name &&
             ev.exe_name !== "minkey-app.exe" &&
             ev.exe_name !== "minkey.exe"
           ) {
-            void minkeyApi.getSnapshot().then(setSnapshot);
+            // Debounce rapid Alt+Tab bursts to avoid flooding IPC with icon payloads
+            if (fgRefreshTimerRef.current !== null) {
+              window.clearTimeout(fgRefreshTimerRef.current);
+            }
+            fgRefreshTimerRef.current = window.setTimeout(() => {
+              fgRefreshTimerRef.current = null;
+              if (!disposed) {
+                void minkeyApi.getSnapshot().then((snap) => {
+                  if (!disposed) setSnapshot(snap);
+                });
+              }
+            }, 300);
           }
         } else if (ev.type === "engine_state_updated") {
+          // Keep high-frequency typing telemetry isolated from root `snapshot` so other tabs don't re-render!
           setLiveWord(ev.word_surface);
           setLiveBreakdown(ev.breakdown);
           if (ev.latency_us > 0) {
-            setSnapshot((prev) =>
-              prev ? { ...prev, last_latency_us: ev.latency_us } : prev
-            );
+            setLiveLatencyUs(ev.latency_us);
           }
-        } else if (ev.type === "ai_assistant_hotkey") {
-          setActiveTab("ai");
         }
       })
       .then((fn) => {
-        unlisten = fn;
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
       });
 
     return () => {
+      disposed = true;
+      if (fgRefreshTimerRef.current !== null) {
+        window.clearTimeout(fgRefreshTimerRef.current);
+        fgRefreshTimerRef.current = null;
+      }
       if (unlisten) unlisten();
     };
   }, []);
@@ -94,6 +145,17 @@ export function App() {
     if (!snapshot) return;
     const next = await minkeyApi.setVietnameseEnabled(
       !snapshot.engine.vietnamese_enabled
+    );
+    setSnapshot(next);
+  }, [snapshot]);
+
+  const handleToggleTheme = useCallback(async () => {
+    if (!snapshot) return;
+    const nextTheme = snapshot.ui_theme === "light" ? "dark" : "light";
+    applyDocumentTheme(nextTheme);
+    const next = await minkeyApi.setAppPreferences(
+      snapshot.eco_ram_mode,
+      nextTheme
     );
     setSnapshot(next);
   }, [snapshot]);
@@ -150,15 +212,18 @@ export function App() {
     <>
       <AppShell
         snapshot={snapshot}
+        liveLatencyUs={liveLatencyUs}
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         onOpenPalette={() => setPaletteOpen(true)}
         onToggleVi={() => void handleToggleVi()}
+        onToggleTheme={() => void handleToggleTheme()}
         onSwitchProfile={(id) => void handleSwitchProfile(id)}
       >
         {activeTab === "overview" && (
           <OverviewPage
             snapshot={snapshot}
+            liveLatencyUs={liveLatencyUs}
             liveBreakdown={liveBreakdown}
             liveWord={liveWord}
             onToggleVi={() => void handleToggleVi()}
@@ -212,6 +277,7 @@ export function App() {
         snapshot={snapshot}
         onNavigate={setActiveTab}
         onToggleVietnamese={() => void handleToggleVi()}
+        onToggleTheme={() => void handleToggleTheme()}
         onSelectMethod={handleSelectMethod}
         onQuit={() => minkeyApi.quitApp()}
       />

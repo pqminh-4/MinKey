@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Check,
   ClipboardCopy,
@@ -65,24 +65,41 @@ const QUICK_PROVIDERS = [
   { id: "codex_cli", label: "Codex CLI" },
 ];
 
+const API_PROVIDER_LABELS: Record<string, string> = {
+  gemini: "Gemini API",
+  openai: "OpenAI API",
+  ollama: "Local Ollama",
+};
+
+function applyAiWindowTheme(theme: string) {
+  const normalized = theme === "light" ? "light" : "dark";
+  const root = document.documentElement;
+  root.dataset.theme = normalized;
+  root.classList.toggle("dark", normalized === "dark");
+  root.classList.toggle("light", normalized === "light");
+}
+
 export function AiCommandBarWindow() {
   const [aiCfg, setAiCfg] = useState<AiAssistantConfig | null>(null);
   const [inputText, setInputText] = useState("");
   const [targetHwnd, setTargetHwnd] = useState(0);
   const [customPrompt, setCustomPrompt] = useState("");
   const [loading, setLoading] = useState(false);
+  const [dispatchingWeb, setDispatchingWeb] = useState(false);
   const [result, setResult] = useState<AiExecutionResult | null>(null);
   const [webDispatchedPrompt, setWebDispatchedPrompt] = useState<string | null>(
     null
   );
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const requestSeqRef = useRef(0);
 
   const loadSnapshotAndSession = useCallback(async () => {
     const [snap, sess] = await Promise.all([
       minkeyApi.getSnapshot(),
       minkeyApi.getAiSession(),
     ]);
+    applyAiWindowTheme(snap.ui_theme);
     setAiCfg(snap.ai);
     setTargetHwnd(sess.target_hwnd);
     if (sess.selected_text) setInputText(sess.selected_text);
@@ -91,10 +108,18 @@ export function AiCommandBarWindow() {
   useEffect(() => {
     void loadSnapshotAndSession();
 
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     void minkeyApi
       .onAiSession((sess) => {
-        void minkeyApi.getSnapshot().then((snap) => setAiCfg(snap.ai));
+        if (disposed) return;
+        // Invalidate any in-flight AI response from a previous session!
+        requestSeqRef.current += 1;
+        void minkeyApi.getSnapshot().then((snap) => {
+          if (disposed) return;
+          applyAiWindowTheme(snap.ui_theme);
+          setAiCfg(snap.ai);
+        });
         setTargetHwnd(sess.target_hwnd);
         setInputText(sess.selected_text || "");
         setCustomPrompt("");
@@ -102,12 +127,18 @@ export function AiCommandBarWindow() {
         setWebDispatchedPrompt(null);
         setErrorMsg(null);
         setLoading(false);
+        setDispatchingWeb(false);
       })
       .then((fn) => {
-        unlisten = fn;
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
       });
 
     return () => {
+      disposed = true;
       if (unlisten) unlisten();
     };
   }, [loadSnapshotAndSession]);
@@ -115,6 +146,7 @@ export function AiCommandBarWindow() {
   const activeProvider = aiCfg?.provider ?? "gemini_web";
   const isWebCompanion =
     activeProvider === "gemini_web" || activeProvider === "chatgpt_web";
+  const customApiBadge = API_PROVIDER_LABELS[activeProvider] ?? null;
 
   const switchProvider = async (nextProvider: string) => {
     if (!aiCfg) return;
@@ -137,25 +169,35 @@ export function AiCommandBarWindow() {
 
   const runAction = useCallback(
     async (action: AiQuickAction) => {
-      if (loading) return;
+      if (loading || dispatchingWeb) return;
       if (!inputText.trim() && action.kind !== "custom") {
         setErrorMsg("Hãy bôi đen hoặc nhập nội dung cần xử lý trước nhé.");
         return;
       }
 
       setErrorMsg(null);
+      const reqSeq = ++requestSeqRef.current;
 
       // Web Companion Mode (Direct Google / ChatGPT login — zero API key!)
       if (isWebCompanion) {
+        setDispatchingWeb(true);
         try {
           const prompt = await minkeyApi.dispatchWebAiAction(
             activeProvider,
             action,
             inputText
           );
-          setWebDispatchedPrompt(prompt);
+          if (reqSeq === requestSeqRef.current) {
+            setWebDispatchedPrompt(prompt);
+          }
         } catch (err) {
-          setErrorMsg(String(err));
+          if (reqSeq === requestSeqRef.current) {
+            setErrorMsg(String(err));
+          }
+        } finally {
+          if (reqSeq === requestSeqRef.current) {
+            setDispatchingWeb(false);
+          }
         }
         return;
       }
@@ -165,14 +207,20 @@ export function AiCommandBarWindow() {
       setResult(null);
       try {
         const res = await minkeyApi.executeAiAction(action, inputText);
-        setResult(res);
+        if (reqSeq === requestSeqRef.current) {
+          setResult(res);
+        }
       } catch (err) {
-        setErrorMsg(String(err));
+        if (reqSeq === requestSeqRef.current) {
+          setErrorMsg(String(err));
+        }
       } finally {
-        setLoading(false);
+        if (reqSeq === requestSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
-    [activeProvider, inputText, isWebCompanion, loading]
+    [activeProvider, dispatchingWeb, inputText, isWebCompanion, loading]
   );
 
   const handleApply = useCallback(async () => {
@@ -189,12 +237,16 @@ export function AiCommandBarWindow() {
     if (targetHwnd !== 0) {
       await minkeyApi.applyAiReplacement(result.output_text);
     } else {
-      await navigator.clipboard.writeText(result.output_text);
-      setCopied(true);
-      setTimeout(() => {
-        setCopied(false);
-        void minkeyApi.dismissAiBar();
-      }, 650);
+      try {
+        await navigator.clipboard.writeText(result.output_text);
+        setCopied(true);
+        setTimeout(() => {
+          setCopied(false);
+          void minkeyApi.dismissAiBar();
+        }, 650);
+      } catch (err) {
+        setErrorMsg(`Không thể sao chép kết quả: ${String(err)}`);
+      }
     }
   }, [result, targetHwnd, webDispatchedPrompt]);
 
@@ -208,19 +260,21 @@ export function AiCommandBarWindow() {
 
       const tag = (e.target as HTMLElement | null)?.tagName;
       const inField = tag === "INPUT" || tag === "TEXTAREA";
+      const onButton = tag === "BUTTON";
 
       if (
         (result || webDispatchedPrompt) &&
         e.key === "Enter" &&
         !e.shiftKey &&
-        !inField
+        !inField &&
+        !onButton
       ) {
         e.preventDefault();
         void handleApply();
         return;
       }
 
-      if (!inField && !loading && !webDispatchedPrompt) {
+      if (!inField && !loading && !dispatchingWeb && !webDispatchedPrompt) {
         const match = QUICK_ACTIONS.find((q) => q.shortcut === e.key);
         if (match) {
           e.preventDefault();
@@ -230,7 +284,14 @@ export function AiCommandBarWindow() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleApply, loading, result, runAction, webDispatchedPrompt]);
+  }, [
+    dispatchingWeb,
+    handleApply,
+    loading,
+    result,
+    runAction,
+    webDispatchedPrompt,
+  ]);
 
   return (
     <div className="relative flex h-screen w-screen flex-col overflow-hidden rounded-2xl border border-cyan-400/25 glass-shell text-slate-100 select-none">
@@ -250,8 +311,13 @@ export function AiCommandBarWindow() {
           <span className="text-xs font-semibold text-white">MinKey AI</span>
         </div>
 
-        {/* Instant Provider Pills */}
+        {/* Instant Provider Pills + Active API/Local Badge */}
         <div className="flex items-center gap-1 overflow-x-auto">
+          {customApiBadge && (
+            <span className="rounded-lg border border-indigo-400/45 bg-indigo-500/20 px-2 py-1 text-[10px] font-semibold text-indigo-200 shrink-0">
+              {customApiBadge}
+            </span>
+          )}
           {QUICK_PROVIDERS.map((p) => {
             const active = activeProvider === p.id;
             return (
@@ -319,7 +385,7 @@ export function AiCommandBarWindow() {
           />
           <button
             type="button"
-            disabled={loading || !customPrompt.trim()}
+            disabled={loading || dispatchingWeb || !customPrompt.trim()}
             onClick={() =>
               void runAction({
                 kind: "custom",
@@ -374,7 +440,7 @@ export function AiCommandBarWindow() {
               </span>
               <button
                 type="button"
-                onClick={() => void minkeyApi.openWebAiLogin(activeProvider)}
+                onClick={() => void minkeyApi.focusWebAiWindow(activeProvider)}
                 className="flex items-center gap-1 text-[11px] text-indigo-300 hover:text-cyan-200 cursor-pointer"
               >
                 <ExternalLink className="h-3 w-3" />
@@ -455,9 +521,13 @@ export function AiCommandBarWindow() {
                 <button
                   type="button"
                   onClick={async () => {
-                    await navigator.clipboard.writeText(result.output_text);
-                    setCopied(true);
-                    setTimeout(() => setCopied(false), 1500);
+                    try {
+                      await navigator.clipboard.writeText(result.output_text);
+                      setCopied(true);
+                      setTimeout(() => setCopied(false), 1500);
+                    } catch (err) {
+                      setErrorMsg(`Không thể sao chép: ${String(err)}`);
+                    }
                   }}
                   className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-white/[0.05] px-3 py-1.5 text-xs text-slate-200 hover:bg-white/10 cursor-pointer"
                 >

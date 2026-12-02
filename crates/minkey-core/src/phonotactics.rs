@@ -74,6 +74,20 @@ pub fn validate_in_progress(
             return ValidationStatus::Invalid("gh_ngh_front_vowel_violation");
         }
     }
+    // - `c` never precedes front vowels `e`, `ê`, `i`, `y` (Vietnamese uses `k` instead)
+    if initial_str == "c" && !vowel_slice.is_empty() {
+        let first_v = vowel_slice[0].toneless_lower_char();
+        if matches!(first_v, 'e' | 'ê' | 'i' | 'y') {
+            return ValidationStatus::Invalid("c_before_front_vowel");
+        }
+    }
+    // - `g` never precedes `e`, `ê` (Vietnamese uses `gh` instead; `gi` is allowed)
+    if initial_str == "g" && !vowel_slice.is_empty() {
+        let first_v = vowel_slice[0].toneless_lower_char();
+        if matches!(first_v, 'e' | 'ê') {
+            return ValidationStatus::Invalid("g_before_e");
+        }
+    }
 
     // 3. Validate vowel cluster (prefix-tolerant so late modifiers like `tieng`+`e` work)
     if !vowel_slice.is_empty() {
@@ -164,6 +178,12 @@ pub fn validate_complete_word(
         && is_common_bare_w_english_word(raw_ascii_lower)
     {
         return ValidationStatus::Invalid("bare_w_english_word");
+    }
+
+    let initial_str: String = initial_slice.iter().map(|l| l.toneless_lower_char()).collect();
+    // Bare `q` + `u` without a following vowel (e.g., `qus` -> `qú`) is not a valid Vietnamese syllable.
+    if initial_str == "q" {
+        return ValidationStatus::Invalid("incomplete_qu_digraph");
     }
 
     let vowel_str: String = vowel_slice.iter().map(|l| l.toneless_lower_char()).collect();
@@ -260,7 +280,7 @@ fn is_valid_complete_vowel_cluster(v: &str, has_coda: bool) -> bool {
             | "oa" | "oe" | "oi"
             | "ôi" | "ơi"
             | "ua" | "uê" | "ui" | "uơ" | "uy"
-            | "ưa" | "ưi" | "ươ" | "ưu"
+            | "ưa" | "ưi" | "ưu"
             | "iêu" | "yêu"
             | "oai" | "oay" | "oao" | "oeo"
             | "uây"

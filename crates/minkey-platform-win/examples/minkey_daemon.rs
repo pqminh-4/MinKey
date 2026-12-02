@@ -64,7 +64,7 @@ fn main() {
                 println!("\n👋 Đang gỡ Hook an toàn và thoát MinKey...");
                 break;
             }
-            PlatformEvent::EngineStateUpdated { .. } => {}
+            PlatformEvent::EngineStateUpdated { .. } | PlatformEvent::TrayConfigUpdated { .. } => {}
         }
     }
 

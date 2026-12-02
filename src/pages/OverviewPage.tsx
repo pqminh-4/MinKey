@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import {
   CheckCircle2,
@@ -22,6 +22,7 @@ import type {
 
 interface OverviewPageProps {
   snapshot: AppSnapshot;
+  liveLatencyUs: number;
   liveBreakdown: SyllableBreakdown | null;
   liveWord: string;
   onToggleVi: () => void;
@@ -34,6 +35,7 @@ const INPUT_METHODS: Array<{ id: InputMethod; label: string; badge: string }> =
     { id: "simple_telex", label: "Simple Telex", badge: "Không w->ư" },
     { id: "vni", label: "VNI", badge: "1..5 6 7 8 9" },
     { id: "viqr", label: "VIQR", badge: "^ + ( ' `" },
+    { id: "custom", label: "Custom", badge: "Tuỳ biến" },
   ];
 
 const CHARSETS: Array<{ id: Charset; label: string }> = [
@@ -55,6 +57,7 @@ const TONE_LABELS: Record<string, string> = {
 
 export function OverviewPage({
   snapshot,
+  liveLatencyUs,
   liveBreakdown,
   liveWord,
   onToggleVi,
@@ -62,7 +65,9 @@ export function OverviewPage({
 }: OverviewPageProps) {
   const [sandboxText, setSandboxText] = useState("");
   const [inspected, setInspected] = useState<SyllableBreakdown | null>(null);
+  const sandboxSeqRef = useRef(0);
   const isVi = snapshot.engine.vietnamese_enabled;
+  const measuredLatency = liveLatencyUs || snapshot.last_latency_us;
 
   useEffect(() => {
     if (liveBreakdown) {
@@ -72,14 +77,15 @@ export function OverviewPage({
 
   const handleSandboxChange = async (val: string) => {
     setSandboxText(val);
-    const tokens = val.trim().split(/\s+/);
-    const lastWord = tokens[tokens.length - 1] ?? "";
-    if (!lastWord) {
+    const seq = ++sandboxSeqRef.current;
+    if (!val.trim() || /\s$/.test(val)) {
       setInspected(null);
       return;
     }
-    const res = await minkeyApi.inspectSandboxWord(lastWord);
-    setInspected(res.last_word_breakdown);
+    const res = await minkeyApi.inspectSandboxWord(val);
+    if (seq === sandboxSeqRef.current) {
+      setInspected(res.last_word_breakdown);
+    }
   };
 
   const activeAst = inspected ?? liveBreakdown;
@@ -107,7 +113,11 @@ export function OverviewPage({
                   : "border-white/15 bg-slate-800/90 shadow-inner"
               }`}
             >
-              <span className="font-mono text-3xl font-bold text-white">
+              <span
+                className={`font-mono text-3xl font-bold ${
+                  isVi ? "text-white preserve-white" : "text-white"
+                }`}
+              >
                 {isVi ? "VI" : "EN"}
               </span>
               <span
@@ -217,12 +227,12 @@ export function OverviewPage({
             <Gauge className="h-4 w-4 text-emerald-400" />
           </div>
           <div className="mt-2 font-mono text-lg font-bold text-white">
-            {snapshot.last_latency_us > 0
-              ? `${snapshot.last_latency_us} µs`
-              : "14 µs"}
+            {measuredLatency > 0 ? `${measuredLatency} µs` : "—"}
           </div>
           <div className="mt-0.5 text-[10px] text-emerald-400">
-            Nhanh hơn 30× ngưỡng 0.5ms
+            {measuredLatency > 0
+              ? "Đo trực tiếp trên luồng Hook"
+              : "Chờ phím gõ đầu tiên để đo"}
           </div>
         </GlassCard>
 

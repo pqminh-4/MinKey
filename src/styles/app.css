@@ -2,15 +2,19 @@
 
 @layer base {
   :root {
-    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-family: "Segoe UI Variable Display", "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
     color-scheme: dark;
+  }
+
+  :root[data-theme="light"] {
+    color-scheme: light;
   }
 
   code,
   kbd,
   pre,
   .font-mono {
-    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-family: "Cascadia Mono", "Cascadia Code", "JetBrains Mono", Consolas, ui-monospace, SFMono-Regular, monospace;
   }
 
   * {
@@ -106,4 +110,156 @@
   border: 1px solid rgba(255, 255, 255, 0.12);
   box-shadow: 0 1px 0 rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.08);
   color: rgb(226, 232, 240);
+}
+
+/* ============================================================================
+   Frosted Pearl Light Glassmorphism Theme (`data-theme="light"`)
+   ============================================================================ */
+:root[data-theme="light"] body {
+  color: rgb(15, 23, 42);
+}
+
+:root[data-theme="light"] .glass-shell {
+  background: linear-gradient(
+    145deg,
+    rgba(248, 250, 252, 0.92) 0%,
+    rgba(241, 245, 249, 0.95) 55%,
+    rgba(238, 244, 255, 0.92) 100%
+  );
+  border-color: rgba(15, 23, 42, 0.12) !important;
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.92),
+    0 20px 50px -12px rgba(15, 23, 42, 0.18);
+  color: rgb(15, 23, 42);
+}
+
+:root[data-theme="light"] .glass-card {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.84) 0%,
+    rgba(248, 250, 252, 0.72) 100%
+  );
+  border: 1px solid rgba(15, 23, 42, 0.09);
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.95),
+    0 2px 10px -2px rgba(15, 23, 42, 0.05);
+}
+
+:root[data-theme="light"] .glass-card-hover:hover {
+  background: rgba(255, 255, 255, 0.95);
+  border-color: rgba(79, 70, 229, 0.35);
+}
+
+:root[data-theme="light"] .kbd-cap {
+  background: rgba(255, 255, 255, 0.85);
+  border: 1px solid rgba(15, 23, 42, 0.16);
+  box-shadow: 0 1px 0 rgba(15, 23, 42, 0.12);
+  color: rgb(30, 41, 59);
+}
+
+:root[data-theme="light"] .glass-shell header,
+:root[data-theme="light"] .glass-shell aside {
+  background-color: rgba(255, 255, 255, 0.55) !important;
+  border-color: rgba(15, 23, 42, 0.09) !important;
+}
+
+/* Text contrast adaptation in Light mode (preserving crisp white inside vibrant gradient CTAs / orbs) */
+:root[data-theme="light"] .text-white:not(.preserve-white) {
+  color: rgb(15, 23, 42);
+}
+
+:root[data-theme="light"] button[class*="from-indigo-500"],
+:root[data-theme="light"] button[class*="from-indigo-600"],
+:root[data-theme="light"] button[class*="from-indigo-500"] .text-white,
+:root[data-theme="light"] button[class*="from-indigo-600"] .text-white {
+  color: #ffffff;
+}
+
+:root[data-theme="light"] .text-slate-100,
+:root[data-theme="light"] .text-slate-200 {
+  color: rgb(30, 41, 59);
+}
+
+:root[data-theme="light"] .text-slate-300 {
+  color: rgb(51, 65, 85);
+}
+
+:root[data-theme="light"] .text-slate-400 {
+  color: rgb(71, 85, 105);
+}
+
+:root[data-theme="light"] .text-cyan-100,
+:root[data-theme="light"] .text-cyan-200,
+:root[data-theme="light"] .text-cyan-300 {
+  color: rgb(8, 145, 178);
+}
+
+:root[data-theme="light"] .text-indigo-200,
+:root[data-theme="light"] .text-indigo-300 {
+  color: rgb(67, 56, 202);
+}
+
+:root[data-theme="light"] .text-emerald-200,
+:root[data-theme="light"] .text-emerald-300 {
+  color: rgb(4, 120, 87);
+}
+
+:root[data-theme="light"] .text-amber-200 {
+  color: rgb(180, 83, 9);
+}
+
+:root[data-theme="light"] .text-rose-200,
+:root[data-theme="light"] .text-rose-300 {
+  color: rgb(190, 18, 60);
+}
+
+:root[data-theme="light"] .bg-black\/25,
+:root[data-theme="light"] .bg-black\/30,
+:root[data-theme="light"] .bg-black\/35,
+:root[data-theme="light"] .bg-black\/40,
+:root[data-theme="light"] .bg-black\/45 {
+  background-color: rgba(255, 255, 255, 0.78);
+}
+
+:root[data-theme="light"] .bg-slate-900,
+:root[data-theme="light"] .bg-slate-900\/80,
+:root[data-theme="light"] .bg-slate-900\/90,
+:root[data-theme="light"] .bg-slate-800\/90 {
+  background-color: rgba(255, 255, 255, 0.92);
+  color: rgb(15, 23, 42);
+}
+
+:root[data-theme="light"] select option {
+  background-color: #ffffff;
+  color: rgb(15, 23, 42);
+}
+
+:root[data-theme="light"] .bg-white\/\[0\.02\],
+:root[data-theme="light"] .bg-white\/\[0\.03\],
+:root[data-theme="light"] .bg-white\/\[0\.04\],
+:root[data-theme="light"] .bg-white\/\[0\.05\] {
+  background-color: rgba(15, 23, 42, 0.03);
+}
+
+:root[data-theme="light"] .border-white\/\[0\.06\],
+:root[data-theme="light"] .border-white\/\[0\.07\],
+:root[data-theme="light"] .border-white\/\[0\.08\],
+:root[data-theme="light"] .border-white\/10,
+:root[data-theme="light"] .border-white\/12,
+:root[data-theme="light"] .border-white\/15 {
+  border-color: rgba(15, 23, 42, 0.12);
+}
+
+:root[data-theme="light"] .bg-\[\#0d1322\]\/95 {
+  background-color: rgba(255, 255, 255, 0.97);
+}
+
+:root[data-theme="light"] .bg-indigo-950\/20,
+:root[data-theme="light"] .bg-indigo-950\/25 {
+  background-color: rgba(238, 242, 255, 0.85);
+}
+
+:root[data-theme="light"] .bg-cyan-950\/20,
+:root[data-theme="light"] .bg-cyan-950\/25 {
+  background-color: rgba(236, 254, 255, 0.88);
 }

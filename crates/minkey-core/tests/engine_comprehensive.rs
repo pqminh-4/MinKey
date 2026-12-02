@@ -487,3 +487,151 @@ tphcm:Thành phố Hồ Chí Minh
         "Thành phố Hồ Chí Minh "
     );
 }
+
+#[test]
+fn test_authentic_vni_windows_compatibility() {
+    // Real VNI-Windows (VNI-Times / UniKey) strings decoded to Unicode and re-encoded back
+    let authentic_pairs = [
+        ("Coäng hoaø xaõ hoäi chuû nghóa Vieät Nam", "Cộng hoà xã hội chủ nghĩa Việt Nam"),
+        ("ñöôïc ñaët taïi maët baèng naéng thaúng saün toå", "được đặt tại mặt bằng nắng thẳng sẵn tổ"),
+        ("CÖÛA TOÅ ÑAËT SAÜN THAÚNG VIEÄT", "CỬA TỔ ĐẶT SẴN THẲNG VIỆT"),
+        ("kî chò chí chæ chòu löïa", "kỵ chị chí chỉ chịu lựa"),
+    ];
+
+    for (vni_win, unicode) in authentic_pairs {
+        let decoded = convert_text(
+            vni_win,
+            Charset::VniWindows,
+            Charset::Unicode,
+            false,
+            TextCaseTransform::Keep,
+        );
+        assert_eq!(decoded, unicode, "Authentic VNI-Windows decode failed for {vni_win:?}");
+
+        let reencoded = convert_text(
+            unicode,
+            Charset::Unicode,
+            Charset::VniWindows,
+            false,
+            TextCaseTransform::Keep,
+        );
+        assert_eq!(reencoded, vni_win, "Authentic VNI-Windows encode failed for {unicode:?}");
+    }
+
+    // Legacy 2-byte `y` + `0xEF` (`kyï`) also decodes cleanly to `kỵ`
+    assert_eq!(
+        convert_text(
+            "kyï",
+            Charset::VniWindows,
+            Charset::Unicode,
+            false,
+            TextCaseTransform::Keep
+        ),
+        "kỵ"
+    );
+}
+
+#[test]
+fn test_custom_keymap_distinct_and_symbol_keys() {
+    use minkey_core::CustomKeymap;
+    let cfg = EngineConfig {
+        input_method: InputMethod::Custom,
+        snippets_enabled: false,
+        custom_keymap: CustomKeymap {
+            circumflex_a: 'q',
+            circumflex_e: '^',
+            circumflex_o: '6',
+            breve_a: '(',
+            horn_ou: '+',
+            tone_sac: '\'',
+            ..CustomKeymap::default()
+        },
+        ..Default::default()
+    };
+    let mut engine = Engine::new(cfg);
+    assert_eq!(engine.feed_str("taqm tie^'ng co6' ta(ng du+o+ng "), "tâm tiếng cố tăng dương ");
+}
+
+#[test]
+fn test_w_undo_free_tone_off_phonotactics_and_backspace_raw() {
+    // 1. Standalone `w` undo after consonants & `gi` (`tww` -> `tw`, `giww` -> `giw`, `ww` -> `w`)
+    assert_eq!(telex_modern("ww tww giww "), "w tw giw ");
+
+    // 2. `free_tone_marking = false` applies consistently to BreveA, HornOU, TelexW as well
+    let strict_telex = EngineConfig {
+        free_tone_marking: false,
+        snippets_enabled: false,
+        ..Default::default()
+    };
+    let mut e_telex = Engine::new(strict_telex);
+    assert_eq!(e_telex.feed_str("tangw duocw "), "tangw duocw ");
+    assert_eq!(e_telex.feed_str("tawng dduowjc "), "tăng được ");
+
+    let strict_vni = EngineConfig {
+        input_method: InputMethod::Vni,
+        free_tone_marking: false,
+        snippets_enabled: false,
+        ..Default::default()
+    };
+    let mut e_vni = Engine::new(strict_vni);
+    assert_eq!(e_vni.feed_str("tan8 "), "tan8 ");
+    assert_eq!(e_vni.feed_str("ta8n "), "tăn ");
+
+    // 3. VNI delayed `9` undo (`da99` -> `da9`)
+    let mut vni = Engine::new(EngineConfig {
+        input_method: InputMethod::Vni,
+        snippets_enabled: false,
+        ..Default::default()
+    });
+    assert_eq!(vni.feed_str("da99 "), "da9 ");
+
+    // 4. Orthographic phonotactics: bare `qu` with tone (`qus`), `c` before `e/i`, `g` before `e`
+    assert_eq!(telex_modern("qus ces cis ges ger "), "qus ces cis ges ger ");
+
+    // 5. Backspace preserves original ASCII `raw_keys` when Smart English Restore triggers later
+    assert_eq!(telex_modern("tieengs\u{0008}k "), "tieensk ");
+}
+
+#[test]
+fn test_snippet_safety_clipboard_casing_and_raw_fallback() {
+    let mut engine = Engine::default();
+    engine.snippets_mut().upsert(SnippetEntry {
+        trigger: "badfmt".to_string(),
+        expansion: "Test {{date:%}} {{date:%Q}}".to_string(),
+        category: "Test".to_string(),
+        enabled: true,
+        case_sensitive: false,
+    });
+    engine.snippets_mut().upsert(SnippetEntry {
+        trigger: "url".to_string(),
+        expansion: "Link: {{clipboard}}".to_string(),
+        category: "Test".to_string(),
+        enabled: true,
+        case_sensitive: false,
+    });
+    engine.snippets_mut().upsert(SnippetEntry {
+        trigger: "as".to_string(),
+        expansion: "Anh Sơn".to_string(),
+        category: "Test".to_string(),
+        enabled: true,
+        case_sensitive: false,
+    });
+
+    let ctx = SnippetContext {
+        timestamp: chrono::Local
+            .with_ymd_and_hms(2026, 12, 3, 10, 30, 0)
+            .unwrap(),
+        clipboard_text: "https://example.com/AbCdEf".to_string(),
+    };
+
+    // Malformed `{{date:%}}` must NEVER panic
+    let bad = engine.snippets().expand("badfmt", &ctx).expect("should expand safely");
+    assert_eq!(bad.text, "Test {{date:%}} {{date:%Q}}");
+
+    // Uppercase trigger `URL` uppercases static text, NOT `{{clipboard}}` URL!
+    let url = engine.snippets().expand("URL", &ctx).expect("should expand url");
+    assert_eq!(url.text, "LINK: https://example.com/AbCdEf");
+
+    // Snippet trigger colliding with Telex tone key (`as` -> `á` before fallback) still expands!
+    assert_eq!(engine.feed_str("as "), "Anh Sơn ");
+}

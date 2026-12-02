@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default window and IPC capabilities for MinKey Dashboard",
-  "windows": ["dashboard", "hud", "ai-bar"],
+  "windows": ["dashboard", "ai-bar"],
   "permissions": [
     "core:default",
     "core:event:default",

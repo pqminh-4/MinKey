@@ -141,3 +141,59 @@ fn test_supersampled_tray_badge_rendering() {
         let _ = std::fs::write(dump_path, bytes);
     }
 }
+
+#[test]
+fn test_shared_state_ignores_minkey_self_and_respects_ai_hotkey_flag() {
+    use minkey_platform_win::{ForegroundAppInfo, SharedState};
+
+    let state = SharedState::default();
+    assert!(state.is_ai_hotkey_enabled());
+    state.set_ai_hotkey_enabled(false);
+    assert!(!state.is_ai_hotkey_enabled());
+
+    // Self-process / minkey.exe / minkey-app.exe must never pollute `recent_apps`
+    state.handle_foreground_app_change(ForegroundAppInfo {
+        hwnd: 1,
+        pid: std::process::id(),
+        exe_name: "some-test-runner.exe".to_string(),
+        ..Default::default()
+    });
+    state.handle_foreground_app_change(ForegroundAppInfo {
+        hwnd: 2,
+        pid: 999_991,
+        exe_name: "minkey-app.exe".to_string(),
+        ..Default::default()
+    });
+    state.handle_foreground_app_change(ForegroundAppInfo {
+        hwnd: 3,
+        pid: 999_992,
+        exe_name: "minkey.exe".to_string(),
+        ..Default::default()
+    });
+    assert!(
+        state.recent_apps().is_empty(),
+        "MinKey's own windows must not appear in recent_apps"
+    );
+
+    // Regular external app IS tracked
+    state.handle_foreground_app_change(ForegroundAppInfo {
+        hwnd: 4,
+        pid: 999_993,
+        exe_name: "notepad.exe".to_string(),
+        window_title: "Untitled - Notepad".to_string(),
+        ..Default::default()
+    });
+    assert_eq!(state.recent_apps().len(), 1);
+    assert_eq!(state.recent_apps()[0].exe_name, "notepad.exe");
+}
+
+#[test]
+fn test_hud_clamping_with_scaled_sizes() {
+    // At 150% and 200% DPI scaled HUD sizes, coordinates must remain safely clamped inside work area
+    for scale in [1.0_f32, 1.5, 2.0] {
+        let w = (182.0 * scale).round() as i32;
+        let h = (74.0 * scale).round() as i32;
+        let (cx, cy) = minkey_platform_win::clamp_hud_to_monitor_sized(999_999, 999_999, w, h);
+        assert!(cx < 999_999 && cy < 999_999);
+    }
+}

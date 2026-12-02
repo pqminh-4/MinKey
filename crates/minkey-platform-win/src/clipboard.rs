@@ -1,20 +1,50 @@
-use windows::Win32::Foundation::{HANDLE, HGLOBAL};
+use std::thread;
+use std::time::Duration;
+
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     SetClipboardData,
 };
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
 
+const CF_BITMAP_ID: u32 = 2;
+const CF_DIB_ID: u32 = 8;
 const CF_UNICODETEXT_ID: u32 = 13;
+const CF_HDROP_ID: u32 = 15;
+const MAX_CLIPBOARD_UTF16_UNITS: usize = 1_048_576;
 
-/// Reads plain UTF-8 text from the Windows Clipboard (`CF_UNICODETEXT`) in < 50 µs.
+unsafe fn open_clipboard_with_retry() -> bool {
+    for attempt in 0..4 {
+        if unsafe { OpenClipboard(None) }.is_ok() {
+            return true;
+        }
+        if attempt < 3 {
+            thread::sleep(Duration::from_millis(8));
+        }
+    }
+    false
+}
+
+/// Returns `true` if the Windows Clipboard currently holds non-text rich data (images or copied files).
+pub fn has_non_text_clipboard_content() -> bool {
+    unsafe {
+        IsClipboardFormatAvailable(CF_DIB_ID).is_ok()
+            || IsClipboardFormatAvailable(CF_BITMAP_ID).is_ok()
+            || IsClipboardFormatAvailable(CF_HDROP_ID).is_ok()
+    }
+}
+
+/// Reads plain UTF-8 text from the Windows Clipboard (`CF_UNICODETEXT`) safely with bounded size & retry.
 /// Returns `None` if Clipboard is locked by another process or holds non-text data.
 pub fn read_clipboard_text() -> Option<String> {
     unsafe {
         if IsClipboardFormatAvailable(CF_UNICODETEXT_ID).is_err() {
             return None;
         }
-        if OpenClipboard(None).is_err() {
+        if !open_clipboard_with_retry() {
             return None;
         }
 
@@ -23,10 +53,12 @@ pub fn read_clipboard_text() -> Option<String> {
             && !handle.0.is_null()
         {
             let hglobal = HGLOBAL(handle.0);
+            let alloc_units = (GlobalSize(hglobal) / std::mem::size_of::<u16>())
+                .min(MAX_CLIPBOARD_UTF16_UNITS);
             let ptr = GlobalLock(hglobal) as *const u16;
-            if !ptr.is_null() {
+            if !ptr.is_null() && alloc_units > 0 {
                 let mut len = 0usize;
-                while len < 65_536 && *ptr.add(len) != 0 {
+                while len < alloc_units && *ptr.add(len) != 0 {
                     len += 1;
                 }
                 let slice = std::slice::from_raw_parts(ptr, len);
@@ -40,10 +72,22 @@ pub fn read_clipboard_text() -> Option<String> {
     }
 }
 
-/// Writes UTF-8 text into the Windows Clipboard as `CF_UNICODETEXT`.
+/// Empties the Windows Clipboard cleanly.
+pub fn clear_clipboard() -> bool {
+    unsafe {
+        if !open_clipboard_with_retry() {
+            return false;
+        }
+        let ok = EmptyClipboard().is_ok();
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+/// Writes UTF-8 text into the Windows Clipboard as `CF_UNICODETEXT`, freeing `HGLOBAL` on error.
 pub fn write_clipboard_text(text: &str) -> bool {
     unsafe {
-        if OpenClipboard(None).is_err() {
+        if !open_clipboard_with_retry() {
             return false;
         }
         let _ = EmptyClipboard();
@@ -61,6 +105,10 @@ pub fn write_clipboard_text(text: &str) -> bool {
                 std::ptr::copy_nonoverlapping(utf16.as_ptr(), dst, utf16.len());
                 let _ = GlobalUnlock(hmem);
                 ok = SetClipboardData(CF_UNICODETEXT_ID, HANDLE(hmem.0)).is_ok();
+            }
+            // Per Win32 contract: if `SetClipboardData` did NOT take ownership, caller MUST free `hmem`.
+            if !ok {
+                let _ = GlobalFree(hmem);
             }
         }
 

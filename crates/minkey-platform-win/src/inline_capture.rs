@@ -10,11 +10,28 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
 
-use crate::app_watcher::query_caret_or_cursor_point;
-use crate::clipboard::{read_clipboard_text, write_clipboard_text};
+use crate::app_watcher::{query_caret_or_cursor_point, query_foreground_app};
+use crate::clipboard::{
+    clear_clipboard, has_non_text_clipboard_content, read_clipboard_text, write_clipboard_text,
+};
 use crate::injector::MINKEY_EXTRA_INFO;
 
 const CAPTURE_SENTINEL: &str = "__MINKEY_INLINE_CAPTURE_SENTINEL__";
+
+fn is_terminal_executable(exe_lower: &str) -> bool {
+    matches!(
+        exe_lower,
+        "windowsterminal.exe"
+            | "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "conhost.exe"
+            | "mintty.exe"
+            | "wezterm-gui.exe"
+            | "alacritty.exe"
+            | "kitty.exe"
+    )
+}
 
 /// Context captured when the user invokes the global AI Inline Assistant shortcut (`Ctrl + Shift + Space`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -25,10 +42,35 @@ pub struct CapturedSelection {
 }
 
 /// Safely captures the currently selected text from the active foreground application
-/// while preserving the user's previous Clipboard contents.
+/// while preserving the user's previous Clipboard contents (including non-text images/files)
+/// and never sending `Ctrl+C` (SIGINT) into interactive terminal processes.
 pub fn capture_inline_selection() -> CapturedSelection {
-    let target_hwnd = unsafe { GetForegroundWindow().0 as isize };
+    let fg_info = query_foreground_app();
+    let target_hwnd = fg_info
+        .as_ref()
+        .map(|f| f.hwnd)
+        .unwrap_or_else(|| unsafe { GetForegroundWindow().0 as isize });
     let anchor_point = query_caret_or_cursor_point();
+
+    // Never send `Ctrl+C` into terminal shells — it triggers SIGINT and aborts running commands!
+    if let Some(ref info) = fg_info
+        && is_terminal_executable(&info.exe_name)
+    {
+        return CapturedSelection {
+            target_hwnd,
+            selected_text: String::new(),
+            anchor_point,
+        };
+    }
+
+    // Do not destroy non-text clipboard items (images, copied files) with our sentinel probe!
+    if has_non_text_clipboard_content() {
+        return CapturedSelection {
+            target_hwnd,
+            selected_text: String::new(),
+            anchor_point,
+        };
+    }
 
     let previous_clip = read_clipboard_text();
     let _ = write_clipboard_text(CAPTURE_SENTINEL);
@@ -52,7 +94,7 @@ pub fn capture_inline_selection() -> CapturedSelection {
     if let Some(prev) = previous_clip {
         let _ = write_clipboard_text(&prev);
     } else if read_clipboard_text().as_deref() == Some(CAPTURE_SENTINEL) {
-        let _ = write_clipboard_text("");
+        let _ = clear_clipboard();
     }
 
     CapturedSelection {
@@ -70,6 +112,7 @@ pub fn commit_inline_replacement(target_hwnd: isize, replacement: &str) {
         return;
     }
 
+    let had_non_text = has_non_text_clipboard_content();
     let previous_clip = read_clipboard_text();
     let _ = write_clipboard_text(replacement);
 
@@ -81,6 +124,8 @@ pub fn commit_inline_replacement(target_hwnd: isize, replacement: &str) {
     thread::sleep(Duration::from_millis(120));
     if let Some(prev) = previous_clip {
         let _ = write_clipboard_text(&prev);
+    } else if !had_non_text {
+        let _ = clear_clipboard();
     }
 }
 
