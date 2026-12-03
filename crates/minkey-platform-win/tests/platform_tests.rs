@@ -143,6 +143,37 @@ fn test_supersampled_tray_badge_rendering() {
 }
 
 #[test]
+fn test_scheduled_task_xml_and_run_registry_parser() {
+    let xml_min = minkey_platform_win::build_scheduled_task_xml(
+        r"DESKTOP\QuocMinh",
+        r"C:\Program Files\MinKey & Apps\minkey-app.exe",
+        true,
+    );
+    assert!(xml_min.contains("<RunLevel>HighestAvailable</RunLevel>"));
+    assert!(xml_min.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+    assert!(xml_min.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+    assert!(xml_min.contains("<Command>C:\\Program Files\\MinKey &amp; Apps\\minkey-app.exe</Command>"));
+    assert!(xml_min.contains("<Arguments>--minimized</Arguments>"));
+
+    let xml_vis = minkey_platform_win::build_scheduled_task_xml(
+        r"DESKTOP\QuocMinh",
+        r"D:\MinKey\minkey-app.exe",
+        false,
+    );
+    assert!(!xml_vis.contains("--minimized"));
+
+    let (exe1, min1) =
+        minkey_platform_win::parse_run_registry_value("\"C:\\Program Files\\MinKey\\minkey-app.exe\" --minimized\0");
+    assert_eq!(exe1, r"C:\Program Files\MinKey\minkey-app.exe");
+    assert!(min1);
+
+    let (exe2, min2) =
+        minkey_platform_win::parse_run_registry_value("\"D:\\MinKey\\minkey-app.exe\"");
+    assert_eq!(exe2, r"D:\MinKey\minkey-app.exe");
+    assert!(!min2);
+}
+
+#[test]
 fn test_shared_state_ignores_minkey_self_and_respects_ai_hotkey_flag() {
     use minkey_platform_win::{ForegroundAppInfo, SharedState};
 

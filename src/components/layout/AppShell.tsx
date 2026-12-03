@@ -3,6 +3,7 @@ import { motion } from "framer-motion";
 import {
   Activity,
   AppWindow,
+  ArrowUpCircle,
   Code2,
   Cpu,
   FolderCog,
@@ -18,14 +19,16 @@ import {
 } from "lucide-react";
 import { minkeyApi } from "../../api";
 import { MinKeyLogo } from "../ui/MinKeyLogo";
-import type { AppSnapshot, NavTabId } from "../../types";
+import type { AppSnapshot, NavTabId, UpdateInfo } from "../../types";
 
 interface AppShellProps {
   snapshot: AppSnapshot;
   liveLatencyUs: number;
+  pendingUpdate: UpdateInfo | null;
   activeTab: NavTabId;
   onSelectTab: (tab: NavTabId) => void;
   onOpenPalette: () => void;
+  onOpenUpdateModal: () => void;
   onToggleVi: () => void;
   onToggleTheme: () => void;
   onSwitchProfile: (id: string) => void;
@@ -79,9 +82,11 @@ const NAV_ITEMS: Array<{
 export function AppShell({
   snapshot,
   liveLatencyUs,
+  pendingUpdate,
   activeTab,
   onSelectTab,
   onOpenPalette,
+  onOpenUpdateModal,
   onToggleVi,
   onToggleTheme,
   onSwitchProfile,
@@ -115,19 +120,30 @@ export function AppShell({
               MinKey
             </span>
             <span className="rounded-md bg-white/[0.06] border border-white/10 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300">
-              v0.1
+              v{snapshot.app_version}
             </span>
             <span className="hidden lg:inline-flex items-center gap-1 rounded-md border border-indigo-400/20 bg-indigo-500/10 px-2 py-0.5 text-[10px] font-medium text-indigo-200">
               by Quốc Minh
             </span>
           </div>
 
-          <div className="hidden md:flex items-center gap-1.5 rounded-full border border-emerald-400/20 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] text-emerald-300">
-            <Activity className="h-3 w-3" />
-            <span className="font-mono">
-              {measuredLatency > 0 ? `${measuredLatency} µs` : "—"}
-            </span>
-          </div>
+          {pendingUpdate ? (
+            <button
+              type="button"
+              onClick={onOpenUpdateModal}
+              className="flex items-center gap-1.5 rounded-full border border-cyan-400/45 bg-gradient-to-r from-indigo-500/30 to-cyan-500/25 px-2.5 py-0.5 text-[11px] font-semibold text-cyan-200 shadow-[0_0_16px_rgba(6,182,212,0.28)] hover:brightness-110 transition-all cursor-pointer"
+            >
+              <ArrowUpCircle className="h-3.5 w-3.5 text-cyan-300" />
+              <span>Bản mới v{pendingUpdate.latest_version}</span>
+            </button>
+          ) : (
+            <div className="hidden md:flex items-center gap-1.5 rounded-full border border-emerald-400/20 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] text-emerald-300">
+              <Activity className="h-3 w-3" />
+              <span className="font-mono">
+                {measuredLatency > 0 ? `${measuredLatency} µs` : "—"}
+              </span>
+            </div>
+          )}
         </div>
 
         {/* Center Command Bar Trigger */}

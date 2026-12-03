@@ -1,0 +1,79 @@
+name: Release MinKey (Signed OTA + Windows Installers)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "pnpm"
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "."
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Static analysis & automated tests
+        run: |
+          pnpm run typecheck
+          cargo clippy --workspace --lib --tests -- -D warnings
+          cargo test --lib --tests
+
+      - name: Build signed Windows installers & publish GitHub Release (latest.json)
+        id: tauri-release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: v__VERSION__
+          releaseName: "MinKey v__VERSION__ — Next-Gen Vietnamese IME (by Quốc Minh)"
+          releaseBody: |
+            ## MinKey v__VERSION__ (by Quốc Minh)
+
+            - Tự động cập nhật chuẩn Tauri v2 kèm xác thực chữ ký mật mã Ed25519 (`latest.json`).
+            - Nếu bạn đã cài bản cài đặt NSIS/MSI trước đó, MinKey sẽ tự động thông báo và cập nhật chỉ bằng 1 click.
+
+            ### Tải xuống thủ công (Windows 10 / 11 x64)
+            - **`MinKey___VERSION___x64-setup.exe`** — Bộ cài đặt NSIS (**Khuyên dùng nhất**)
+            - **`MinKey___VERSION___x64_en-US.msi`** — Gói cài đặt Windows MSI
+            - **`MinKey___VERSION___x64_portable.exe`** — Bản chạy độc lập 1 file
+          releaseDraft: false
+          prerelease: false
+          includeUpdaterJson: true
+
+      - name: Upload standalone Portable .exe to Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ver = (Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json).version
+          $portable = "target/release/MinKey_${ver}_x64_portable.exe"
+          Copy-Item "target/release/minkey-app.exe" $portable -Force
+          gh release upload "v$ver" $portable --clobber

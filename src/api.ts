@@ -15,12 +15,15 @@ import type {
   SandboxInspection,
   SnippetEntry,
   TextCaseTransform,
+  UpdateInfo,
+  UpdateProgressEvent,
 } from "./types";
 
 const isTauri = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 const FALLBACK_SNAPSHOT: AppSnapshot = {
+  app_version: "0.3.0",
   active_profile_id: "default",
   profiles: [
     { id: "default", name: "Mặc định (Đa năng)" },
@@ -30,6 +33,11 @@ const FALLBACK_SNAPSHOT: AppSnapshot = {
   ui_theme: "dark",
   is_admin: false,
   auto_start_enabled: false,
+  auto_start_elevated: false,
+  start_minimized_to_tray: true,
+  auto_elevate_admin: true,
+  auto_check_updates: true,
+  pending_update: null,
   engine: {
     vietnamese_enabled: true,
     input_method: "telex",
@@ -246,9 +254,88 @@ export const minkeyApi = {
   async setAutoStart(enabled: boolean): Promise<AppSnapshot> {
     if (!isTauri()) {
       mockState.auto_start_enabled = enabled;
+      mockState.auto_start_elevated = enabled && mockState.auto_elevate_admin;
       return structuredClone(mockState);
     }
     return invoke<AppSnapshot>("set_auto_start", { enabled });
+  },
+
+  async setStartupPreferences(
+    startMinimizedToTray: boolean,
+    autoElevateAdmin: boolean
+  ): Promise<AppSnapshot> {
+    if (!isTauri()) {
+      mockState.start_minimized_to_tray = startMinimizedToTray;
+      mockState.auto_elevate_admin = autoElevateAdmin;
+      if (mockState.auto_start_enabled) {
+        mockState.auto_start_elevated = autoElevateAdmin;
+      }
+      return structuredClone(mockState);
+    }
+    return invoke<AppSnapshot>("set_startup_preferences", {
+      startMinimizedToTray,
+      autoElevateAdmin,
+    });
+  },
+
+  async checkForUpdates(manual: boolean): Promise<UpdateInfo | null> {
+    if (!isTauri()) return null;
+    return invoke<UpdateInfo | null>("check_for_updates", { manual });
+  },
+
+  async installAvailableUpdate(): Promise<void> {
+    if (isTauri()) {
+      await invoke<void>("install_available_update");
+    }
+  },
+
+  async skipUpdateVersion(version: string): Promise<AppSnapshot> {
+    if (!isTauri()) {
+      mockState.pending_update = null;
+      return structuredClone(mockState);
+    }
+    return invoke<AppSnapshot>("skip_update_version", { version });
+  },
+
+  async setAutoCheckUpdates(enabled: boolean): Promise<AppSnapshot> {
+    if (!isTauri()) {
+      mockState.auto_check_updates = enabled;
+      return structuredClone(mockState);
+    }
+    return invoke<AppSnapshot>("set_auto_check_updates", { enabled });
+  },
+
+  async openReleasesPage(): Promise<void> {
+    if (isTauri()) {
+      await invoke<void>("open_releases_page");
+    } else {
+      window.open("https://github.com/pqminh-4/MinKey/releases/latest", "_blank");
+    }
+  },
+
+  async onUpdateAvailable(
+    handler: (info: UpdateInfo) => void
+  ): Promise<UnlistenFn> {
+    if (!isTauri()) return () => {};
+    return listen<UpdateInfo>("minkey://update-available", (event) => {
+      handler(event.payload);
+    });
+  },
+
+  async onOpenUpdateModal(handler: () => void): Promise<UnlistenFn> {
+    if (!isTauri()) return () => {};
+    return listen<void>("minkey://open-update-modal", () => {
+      handler();
+    });
+  },
+
+  async onUpdateProgress(
+    handler: (ev: UpdateProgressEvent) => void
+  ): Promise<UnlistenFn> {
+    if (!isTauri()) return () => {};
+    return listen<UpdateProgressEvent>("minkey://update-progress", (event) => {
+      handler(event.payload);
+    });
   },
 
   async relaunchAsAdmin(): Promise<void> {

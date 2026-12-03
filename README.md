@@ -53,6 +53,11 @@ Nhấn **`Ctrl + Shift + Space`** ở bất kỳ ứng dụng nào để thêm d
   <img src="docs/assets/ai-command-bar-preview.png" alt="MinKey AI Command Bar" width="580" />
 </p>
 
+### 4. Khởi động Ẩn Quyền Administrator & Tự động Cập nhật Ed25519 (Mới ở `v0.3.0`)
+- **Tự khởi động ẩn dưới khay hệ thống (`--minimized`)**: Mở máy tính tự chạy sẵn biểu tượng `V`/`E` dưới System Tray mà không bật hay nháy cửa sổ Dashboard (giải phóng luôn WebView2 nếu bật Eco RAM).
+- **Tự động chạy quyền Administrator không hỏi UAC khi mở máy**: Đăng ký tác vụ Windows Task Scheduler quyền cao nhất (`RunLevel = HighestAvailable`) cho phép gõ tiếng Việt mượt trong Terminal/Regedit/Game Admin, đồng thời vượt bộ lọc UIPI để bấm shortcut Desktop mở lại Dashboard tức thì không hỏi UAC.
+- **Tự động thông báo & cập nhật OTA chính chủ (Tauri v2 + Ed25519)**: Kiểm tra ngầm từ GitHub Releases (`latest.json`) kể cả khi chạy ẩn, bắn thông báo Windows Tray Balloon kèm hộp thoại cập nhật kính mờ hiển thị tiến trình tải và xác thực chữ ký số mật mã Ed25519 trước khi cài đè.
+
 ---
 
 ## Tải xuống & Cài đặt (Windows 10 / 11 x64)
@@ -61,9 +66,9 @@ Tải trực tiếp bản phát hành mới nhất tại trang **[GitHub Release
 
 | Phiên bản | Mô tả | Khuyên dùng |
 | :--- | :--- | :--- |
-| **`MinKey_0.2.0_x64-setup.exe`** | Bộ cài đặt nhanh NSIS (tự tạo shortcut Start Menu / Desktop & gỡ cài đặt chuẩn Windows) | **Khuyên dùng nhất** |
-| **`MinKey_0.2.0_x64_en-US.msi`** | Gói cài đặt Windows Installer (MSI) | Doanh nghiệp / triển khai hàng loạt |
-| **`MinKey_0.2.0_x64_portable.exe`** | Bản chạy độc lập 1 file duy nhất, không cần cài đặt | Mang theo USB / chạy thử nhanh |
+| **`MinKey_0.3.0_x64-setup.exe`** | Bộ cài đặt nhanh NSIS hỗ trợ **tự động cập nhật OTA** (tự tạo shortcut Start Menu / Desktop & gỡ cài đặt chuẩn Windows) | **Khuyên dùng nhất** |
+| **`MinKey_0.3.0_x64_en-US.msi`** | Gói cài đặt Windows Installer (MSI) hỗ trợ tự động cập nhật OTA | Doanh nghiệp / triển khai hàng loạt |
+| **`MinKey_0.3.0_x64_portable.exe`** | Bản chạy độc lập 1 file duy nhất, không cần cài đặt | Mang theo USB / chạy thử nhanh |
 
 ---
 

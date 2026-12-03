@@ -57,6 +57,10 @@ impl Default for UserProfile {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Root persistent store written atomically to `%APPDATA%\MinKey\minkey_profiles.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -67,6 +71,18 @@ pub struct PersistentStore {
     pub eco_ram_mode: bool,
     /// UI theme (`"dark"` | `"light"`).
     pub ui_theme: String,
+    /// When Windows auto-starts MinKey (`--minimized`), keep Dashboard hidden in System Tray.
+    #[serde(default = "default_true")]
+    pub start_minimized_to_tray: bool,
+    /// Automatically elevate to Administrator (via Task Scheduler on logon and UAC on manual cold launch).
+    #[serde(default = "default_true")]
+    pub auto_elevate_admin: bool,
+    /// Automatically check GitHub Releases for signed updates in the background (even while minimized).
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    /// Optional version string the user chose to skip from background update notifications.
+    #[serde(default)]
+    pub skipped_update_version: Option<String>,
     pub profiles: Vec<UserProfile>,
 }
 
@@ -104,6 +120,10 @@ impl Default for PersistentStore {
             active_profile_id: "default".to_string(),
             eco_ram_mode: false,
             ui_theme: "dark".to_string(),
+            start_minimized_to_tray: true,
+            auto_elevate_admin: true,
+            auto_check_updates: true,
+            skipped_update_version: None,
             profiles: vec![default_profile, coding_profile],
         }
     }
@@ -210,6 +230,10 @@ mod tests {
         assert_eq!(loaded.active_profile_id, "custom_1");
         assert_eq!(loaded.active_profile().engine.input_method, InputMethod::Vni);
         assert!(loaded.active_profile().engine.smart_english_restore);
+        assert!(loaded.start_minimized_to_tray);
+        assert!(loaded.auto_elevate_admin);
+        assert!(loaded.auto_check_updates);
+        assert_eq!(loaded.skipped_update_version, None);
 
         // 2. Corrupted JSON must be backed up as `.corrupt.*.bak` before restoring defaults
         let corrupt_path = tmp_dir.join("corrupt.json");

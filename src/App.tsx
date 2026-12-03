@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { minkeyApi } from "./api";
 import { AppShell } from "./components/layout/AppShell";
 import { CommandPalette } from "./components/layout/CommandPalette";
+import { UpdateModal } from "./components/ui/UpdateModal";
 import { AiAssistantPage } from "./pages/AiAssistantPage";
 import { EngineSettingsPage } from "./pages/EngineSettingsPage";
 import { OverviewPage } from "./pages/OverviewPage";
@@ -17,6 +18,8 @@ import type {
   PlatformSettings,
   SnippetEntry,
   SyllableBreakdown,
+  UpdateInfo,
+  UpdateProgressEvent,
 } from "./types";
 
 function applyDocumentTheme(theme: string) {
@@ -36,14 +39,61 @@ export function App() {
   );
   const [liveWord, setLiveWord] = useState("");
   const [liveLatencyUs, setLiveLatencyUs] = useState(0);
+  const [pendingUpdate, setPendingUpdate] = useState<UpdateInfo | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [updateProgress, setUpdateProgress] =
+    useState<UpdateProgressEvent | null>(null);
   const fgRefreshTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     void minkeyApi.getSnapshot().then((snap) => {
       setSnapshot(snap);
       setLiveLatencyUs(snap.last_latency_us);
+      setPendingUpdate(snap.pending_update);
       applyDocumentTheme(snap.ui_theme);
     });
+  }, []);
+
+  // Listen to background Rust updater events (available update, Tray Balloon click, download progress)
+  useEffect(() => {
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+
+    void Promise.all([
+      minkeyApi.onUpdateAvailable((info) => {
+        if (!disposed) {
+          setPendingUpdate(info);
+        }
+      }),
+      minkeyApi.onOpenUpdateModal(() => {
+        if (!disposed) {
+          void minkeyApi.getSnapshot().then((snap) => {
+            if (disposed) return;
+            setSnapshot(snap);
+            if (snap.pending_update) {
+              setPendingUpdate(snap.pending_update);
+              setUpdateModalOpen(true);
+            }
+          });
+        }
+      }),
+      minkeyApi.onUpdateProgress((ev) => {
+        if (!disposed) {
+          setUpdateProgress(ev);
+        }
+      }),
+    ]).then((fns) => {
+      if (disposed) {
+        fns.forEach((fn) => fn());
+      } else {
+        unlisteners.push(...fns);
+      }
+    });
+
+    return () => {
+      disposed = true;
+      unlisteners.forEach((fn) => fn());
+    };
   }, []);
 
   useEffect(() => {
@@ -198,6 +248,13 @@ export function App() {
     [snapshot, handleUpdateEngine]
   );
 
+  const handleSkipUpdate = useCallback(async (version: string) => {
+    const next = await minkeyApi.skipUpdateVersion(version);
+    setSnapshot(next);
+    setPendingUpdate(null);
+    setUpdateModalOpen(false);
+  }, []);
+
   if (!snapshot) {
     return (
       <div className="flex h-screen w-screen items-center justify-center glass-shell rounded-2xl">
@@ -213,9 +270,14 @@ export function App() {
       <AppShell
         snapshot={snapshot}
         liveLatencyUs={liveLatencyUs}
+        pendingUpdate={pendingUpdate}
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         onOpenPalette={() => setPaletteOpen(true)}
+        onOpenUpdateModal={() => {
+          setUpdateProgress(null);
+          setUpdateModalOpen(true);
+        }}
         onToggleVi={() => void handleToggleVi()}
         onToggleTheme={() => void handleToggleTheme()}
         onSwitchProfile={(id) => void handleSwitchProfile(id)}
@@ -267,9 +329,22 @@ export function App() {
           <ToolkitProfilesPage
             snapshot={snapshot}
             onSnapshotUpdated={setSnapshot}
+            onUpdateFound={(info) => {
+              setPendingUpdate(info);
+              setUpdateProgress(null);
+              setUpdateModalOpen(true);
+            }}
           />
         )}
       </AppShell>
+
+      <UpdateModal
+        open={updateModalOpen}
+        update={pendingUpdate}
+        progress={updateProgress}
+        onClose={() => setUpdateModalOpen(false)}
+        onSkipVersion={(ver) => void handleSkipUpdate(ver)}
+      />
 
       <CommandPalette
         open={paletteOpen}

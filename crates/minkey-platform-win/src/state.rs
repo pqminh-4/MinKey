@@ -38,6 +38,13 @@ pub enum PlatformEvent {
     AiAssistantHotkey,
     /// User clicked "Open Dashboard" in the native System Tray.
     RequestOpenDashboard,
+    /// Notifies the native Windows System Tray to show a Balloon Toast and menu item for a new version.
+    UpdateAvailableNotification {
+        version: String,
+        summary: String,
+    },
+    /// User clicked the Windows Tray Balloon notification or the Tray "Update MinKey" menu item.
+    RequestOpenUpdateDialog,
     /// User clicked "Quit" in the native System Tray.
     RequestQuit,
     /// Diagnostic hook error.

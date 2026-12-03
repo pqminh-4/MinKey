@@ -122,13 +122,36 @@ export interface SandboxInspection {
   last_word_breakdown: SyllableBreakdown | null;
 }
 
+export interface UpdateInfo {
+  current_version: string;
+  latest_version: string;
+  release_notes: string;
+  published_at: string | null;
+  download_url: string;
+  releases_page_url: string;
+}
+
+export interface UpdateProgressEvent {
+  stage: "checking" | "downloading" | "verifying" | "installing" | "error" | string;
+  downloaded_bytes: number;
+  total_bytes: number | null;
+  percent: number;
+  message: string | null;
+}
+
 export interface AppSnapshot {
+  app_version: string;
   active_profile_id: string;
   profiles: ProfileBrief[];
   eco_ram_mode: boolean;
   ui_theme: string;
   is_admin: boolean;
   auto_start_enabled: boolean;
+  auto_start_elevated: boolean;
+  start_minimized_to_tray: boolean;
+  auto_elevate_admin: boolean;
+  auto_check_updates: boolean;
+  pending_update: UpdateInfo | null;
   engine: EngineConfig;
   platform: PlatformSettings;
   snippets: SnippetEntry[];

@@ -1,4 +1,5 @@
 pub mod config_store;
+pub mod updater;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -6,6 +7,10 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
 use std::thread;
 
 use config_store::{AiAssistantConfig, PersistentStore, UserProfile};
+use updater::{
+    GITHUB_RELEASES_URL, UpdateInfo, UpdaterState, check_for_update_core,
+    install_pending_update_core, normalize_version_tag, spawn_background_update_scheduler,
+};
 use minkey_ai::{
     AiExecutionResult, AiQuickAction, AiRuntimeConfig, CliLoginStatus,
     build_web_companion_prompt, build_web_companion_url, delete_api_key, detect_cli_status,
@@ -17,11 +22,13 @@ use minkey_core::{
     TextCaseTransform, convert_text,
 };
 use minkey_platform_win::{
-    CapturedSelection, ForegroundAppInfo, PlatformEvent, PlatformService, PlatformSettings,
-    SharedState, SingleInstanceGuard, capture_inline_selection, clamp_hud_to_monitor_sized,
-    commit_inline_replacement, get_app_icon_data_url, get_monitor_dpi_at_point,
-    is_auto_start_enabled, is_running_as_admin, query_caret_or_cursor_point, read_clipboard_text,
-    refocus_window, request_relaunch_as_admin, set_auto_start_enabled, write_clipboard_text,
+    AutoStartStatus, CapturedSelection, ForegroundAppInfo, PlatformEvent, PlatformService,
+    PlatformSettings, SharedState, SingleInstanceGuard, capture_inline_selection,
+    clamp_hud_to_monitor_sized, commit_inline_replacement, get_app_icon_data_url,
+    get_monitor_dpi_at_point, is_running_as_admin, query_auto_start_status,
+    query_caret_or_cursor_point, read_clipboard_text, refocus_window, request_relaunch_as_admin,
+    request_relaunch_as_admin_with_args, set_auto_start_configured,
+    signal_existing_instance_open_dashboard, write_clipboard_text,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{
@@ -40,7 +47,24 @@ pub struct AppManagedState {
     pub shared: Arc<SharedState>,
     pub store: Mutex<PersistentStore>,
     pub pending_ai_capture: Mutex<CapturedSelection>,
+    pub auto_start_cache: Mutex<AutoStartStatus>,
+    pub updater: UpdaterState,
+    pub single_instance: Mutex<Option<SingleInstanceGuard>>,
     pub service: Mutex<PlatformService>,
+}
+
+/// Cleanly stops keyboard hooks, HUD, System Tray, and releases the single-instance mutex
+/// right before the signed NSIS/MSI updater installer overwrites `minkey-app.exe`.
+pub fn prepare_for_installer_exit(app: &AppHandle) {
+    QUIT_REQUESTED.store(true, Ordering::SeqCst);
+    if let Some(st) = app.try_state::<AppManagedState>() {
+        if let Ok(mut svc) = st.service.lock() {
+            svc.shutdown();
+        }
+        if let Ok(mut guard) = st.single_instance.lock() {
+            let _ = guard.take();
+        }
+    }
 }
 
 fn lock_store(managed: &AppManagedState) -> MutexGuard<'_, PersistentStore> {
@@ -58,12 +82,18 @@ pub struct ProfileBrief {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSnapshot {
+    pub app_version: String,
     pub active_profile_id: String,
     pub profiles: Vec<ProfileBrief>,
     pub eco_ram_mode: bool,
     pub ui_theme: String,
     pub is_admin: bool,
     pub auto_start_enabled: bool,
+    pub auto_start_elevated: bool,
+    pub start_minimized_to_tray: bool,
+    pub auto_elevate_admin: bool,
+    pub auto_check_updates: bool,
+    pub pending_update: Option<UpdateInfo>,
     pub engine: EngineConfig,
     pub platform: PlatformSettings,
     pub snippets: Vec<SnippetEntry>,
@@ -80,7 +110,16 @@ pub struct SandboxInspection {
 }
 
 fn build_snapshot(managed: &AppManagedState) -> AppSnapshot {
-    let (active_profile_id, profiles, eco_ram_mode, ui_theme, mut ai) = {
+    let (
+        active_profile_id,
+        profiles,
+        eco_ram_mode,
+        ui_theme,
+        start_minimized_to_tray,
+        auto_elevate_admin,
+        auto_check_updates,
+        mut ai,
+    ) = {
         let store = lock_store(managed);
         let profiles = store
             .profiles
@@ -95,9 +134,18 @@ fn build_snapshot(managed: &AppManagedState) -> AppSnapshot {
             profiles,
             store.eco_ram_mode,
             store.ui_theme.clone(),
+            store.start_minimized_to_tray,
+            store.auto_elevate_admin,
+            store.auto_check_updates,
             store.active_profile().ai.clone(),
         )
     };
+
+    let auto_start_status = managed
+        .auto_start_cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
 
     ai.has_api_key = if matches!(ai.provider.as_str(), "gemini" | "openai" | "ollama") {
         has_api_key(&ai.provider)
@@ -120,12 +168,18 @@ fn build_snapshot(managed: &AppManagedState) -> AppSnapshot {
     }
 
     AppSnapshot {
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
         active_profile_id,
         profiles,
         eco_ram_mode,
         ui_theme,
         is_admin: cached_is_admin(),
-        auto_start_enabled: is_auto_start_enabled(),
+        auto_start_enabled: auto_start_status.enabled,
+        auto_start_elevated: auto_start_status.elevated_task,
+        start_minimized_to_tray,
+        auto_elevate_admin,
+        auto_check_updates,
+        pending_update: managed.updater.current_info(),
         engine: managed.shared.engine_config(),
         platform: managed.shared.platform_settings(),
         snippets: managed.shared.snippets(),
@@ -440,9 +494,117 @@ fn close_dashboard_window(app: AppHandle, state: State<'_, AppManagedState>) {
 }
 
 #[tauri::command]
-fn set_auto_start(enabled: bool, state: State<'_, AppManagedState>) -> Result<AppSnapshot, String> {
-    set_auto_start_enabled(enabled)?;
+async fn set_auto_start(
+    enabled: bool,
+    state: State<'_, AppManagedState>,
+) -> Result<AppSnapshot, String> {
+    let (auto_elevate, start_minimized) = {
+        let store = lock_store(&state);
+        (store.auto_elevate_admin, store.start_minimized_to_tray)
+    };
+
+    let status = tauri::async_runtime::spawn_blocking(move || {
+        set_auto_start_configured(enabled, auto_elevate, start_minimized)
+    })
+    .await
+    .map_err(|e| format!("Lỗi tác vụ cấu hình khởi động: {e}"))??;
+
+    *state
+        .auto_start_cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = status;
+
     Ok(build_snapshot(&state))
+}
+
+#[tauri::command]
+async fn set_startup_preferences(
+    start_minimized_to_tray: bool,
+    auto_elevate_admin: bool,
+    state: State<'_, AppManagedState>,
+) -> Result<AppSnapshot, String> {
+    let was_auto_start = state
+        .auto_start_cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .enabled;
+
+    // If auto-start is already active, immediately re-sync Windows Task Scheduler / Registry first
+    // so if the user cancels UAC while toggling Admin auto-start, we report the error cleanly.
+    if was_auto_start {
+        let updated_status = tauri::async_runtime::spawn_blocking(move || {
+            set_auto_start_configured(true, auto_elevate_admin, start_minimized_to_tray)
+        })
+        .await
+        .map_err(|e| format!("Lỗi đồng bộ cấu hình tự khởi động: {e}"))??;
+
+        *state
+            .auto_start_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = updated_status;
+    }
+
+    {
+        let mut store = lock_store(&state);
+        store.start_minimized_to_tray = start_minimized_to_tray;
+        store.auto_elevate_admin = auto_elevate_admin;
+        let _ = store.save();
+    }
+
+    Ok(build_snapshot(&state))
+}
+
+#[tauri::command]
+async fn check_for_updates(
+    app: AppHandle,
+    manual: bool,
+) -> Result<Option<UpdateInfo>, String> {
+    check_for_update_core(&app, manual).await
+}
+
+#[tauri::command]
+async fn install_available_update(app: AppHandle) -> Result<(), String> {
+    install_pending_update_core(&app).await
+}
+
+#[tauri::command]
+fn skip_update_version(version: String, state: State<'_, AppManagedState>) -> AppSnapshot {
+    let norm = normalize_version_tag(&version);
+    if !norm.is_empty() {
+        let mut store = lock_store(&state);
+        store.skipped_update_version = Some(norm);
+        let _ = store.save();
+    }
+    state.updater.clear_pending();
+    build_snapshot(&state)
+}
+
+#[tauri::command]
+fn set_auto_check_updates(enabled: bool, state: State<'_, AppManagedState>) -> AppSnapshot {
+    {
+        let mut store = lock_store(&state);
+        store.auto_check_updates = enabled;
+        let _ = store.save();
+    }
+    build_snapshot(&state)
+}
+
+#[tauri::command]
+fn open_releases_page() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("cmd.exe")
+            .args(["/C", "start", "", GITHUB_RELEASES_URL])
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .map_err(|e| format!("Không thể mở trình duyệt tới GitHub Releases: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Chỉ hỗ trợ mở trình duyệt tự động trên Windows.".to_string())
+    }
 }
 
 #[tauri::command]
@@ -814,6 +976,7 @@ fn apply_glass_vibrancy(win: &WebviewWindow, theme: &str) {
 pub fn open_or_focus_dashboard(app: &AppHandle) {
     let theme = current_ui_theme(app);
     if let Some(win) = app.get_webview_window("dashboard") {
+        apply_glass_vibrancy(&win, &theme);
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
@@ -840,15 +1003,48 @@ pub fn open_or_focus_dashboard(app: &AppHandle) {
 }
 
 pub fn run() {
-    let wait_relaunch = std::env::args().any(|a| a == "--relaunch");
-    let Some(_single_instance_guard) = SingleInstanceGuard::try_acquire(wait_relaunch) else {
-        // Another MinKey instance is already running — we signaled it to open its Dashboard!
+    let args: Vec<String> = std::env::args().collect();
+    let wait_relaunch = args.iter().any(|a| a == "--relaunch");
+    let cli_minimized = args.iter().any(|a| a == "--minimized");
+    let no_elevate = args.iter().any(|a| a == "--no-elevate");
+
+    // 1. Fast-path single-instance check BEFORE triggering any UAC dialog!
+    // If an elevated MinKey is already running silently in System Tray, clicking the Desktop/Start
+    // shortcut wakes its Dashboard immediately via UIPI-allowed message with ZERO UAC prompts.
+    if !wait_relaunch && SingleInstanceGuard::is_another_instance_running() {
+        if !cli_minimized {
+            signal_existing_instance_open_dashboard();
+        }
+        return;
+    }
+
+    let store = PersistentStore::load_or_default();
+
+    // 2. Auto-elevate on cold manual launch when `auto_elevate_admin` is enabled and not yet Admin.
+    // On Windows boot via Task Scheduler (`/RL HIGHEST`), we are ALREADY Admin so zero UAC fires!
+    if store.auto_elevate_admin && !cached_is_admin() && !no_elevate {
+        let extra: Vec<&str> = if cli_minimized {
+            vec!["--minimized"]
+        } else {
+            vec![]
+        };
+        if request_relaunch_as_admin_with_args(&extra).is_ok() {
+            return;
+        }
+        // User declined UAC — continue gracefully in standard-user mode instead of exiting silently.
+    }
+
+    let Some(single_instance_guard) =
+        SingleInstanceGuard::try_acquire_with_signal(wait_relaunch, !cli_minimized)
+    else {
         return;
     };
 
-    let store = PersistentStore::load_or_default();
     let initial_theme = store.ui_theme.clone();
+    let initial_eco_ram = store.eco_ram_mode;
+    let start_hidden = cli_minimized;
     let initial_profile = store.active_profile().clone();
+    let initial_auto_start = query_auto_start_status();
 
     let shared = Arc::new(SharedState::new(
         initial_profile.engine,
@@ -866,15 +1062,32 @@ pub fn run() {
         shared: Arc::clone(&shared),
         store: Mutex::new(store),
         pending_ai_capture: Mutex::new(CapturedSelection::default()),
+        auto_start_cache: Mutex::new(initial_auto_start),
+        updater: UpdaterState::default(),
+        single_instance: Mutex::new(Some(single_instance_guard)),
         service: Mutex::new(service),
     };
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(managed)
         .setup(move |app| {
             if let Some(win) = app.get_webview_window("dashboard") {
-                apply_glass_vibrancy(&win, &initial_theme);
+                if start_hidden {
+                    // Stay completely hidden in System Tray (zero window flash!).
+                    // If Eco RAM mode is active, release WebView2 immediately until user opens Dashboard.
+                    if initial_eco_ram {
+                        let _ = win.destroy();
+                    }
+                } else {
+                    apply_glass_vibrancy(&win, &initial_theme);
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                }
             }
+
+            // Launch quiet background update scheduler (works even when hidden in tray / Eco RAM!).
+            spawn_background_update_scheduler(app.handle().clone());
 
             // Bridge native `PlatformEvent`s directly to Tauri frontend & window lifecycle!
             let app_handle = app.handle().clone();
@@ -885,6 +1098,15 @@ pub fn run() {
                         match &ev {
                             PlatformEvent::RequestOpenDashboard => {
                                 open_or_focus_dashboard(&app_handle);
+                            }
+                            PlatformEvent::RequestOpenUpdateDialog => {
+                                open_or_focus_dashboard(&app_handle);
+                                // Give Dashboard WebView a brief beat to mount if woken from Eco RAM!
+                                let ah = app_handle.clone();
+                                thread::spawn(move || {
+                                    thread::sleep(std::time::Duration::from_millis(250));
+                                    let _ = ah.emit("minkey://open-update-modal", ());
+                                });
                             }
                             PlatformEvent::TrayConfigUpdated { engine, platform } => {
                                 // Persist System Tray changes immediately so settings survive restart!
@@ -982,6 +1204,12 @@ pub fn run() {
             export_backup_json,
             import_backup_json,
             set_auto_start,
+            set_startup_preferences,
+            check_for_updates,
+            install_available_update,
+            skip_update_version,
+            set_auto_check_updates,
+            open_releases_page,
             relaunch_admin,
             preview_floating_hud,
             save_ai_api_key,

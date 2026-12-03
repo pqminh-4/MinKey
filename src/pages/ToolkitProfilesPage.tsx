@@ -7,6 +7,8 @@ import {
   FileUp,
   FolderPlus,
   Leaf,
+  Loader2,
+  RefreshCw,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
@@ -19,11 +21,17 @@ import {
   SectionHeader,
 } from "../components/ui/GlassPrimitives";
 import { MinKeyLogo } from "../components/ui/MinKeyLogo";
-import type { AppSnapshot, Charset, TextCaseTransform } from "../types";
+import type {
+  AppSnapshot,
+  Charset,
+  TextCaseTransform,
+  UpdateInfo,
+} from "../types";
 
 interface ToolkitProfilesPageProps {
   snapshot: AppSnapshot;
   onSnapshotUpdated: (snap: AppSnapshot) => void;
+  onUpdateFound: (info: UpdateInfo) => void;
 }
 
 const CHARSETS: Array<{ id: Charset; label: string }> = [
@@ -45,6 +53,7 @@ const CASE_MODES: Array<{ id: TextCaseTransform; label: string }> = [
 export function ToolkitProfilesPage({
   snapshot,
   onSnapshotUpdated,
+  onUpdateFound,
 }: ToolkitProfilesPageProps) {
   const [srcCharset, setSrcCharset] = useState<Charset>("unicode");
   const [dstCharset, setDstCharset] = useState<Charset>("unicode");
@@ -55,6 +64,8 @@ export function ToolkitProfilesPage({
 
   const [newProfileName, setNewProfileName] = useState("");
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateCheckNote, setUpdateCheckNote] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const jsonFileInputRef = useRef<HTMLInputElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -226,18 +237,90 @@ export function ToolkitProfilesPage({
             try {
               const snap = await minkeyApi.setAutoStart(next);
               onSnapshotUpdated(snap);
-              notify(
-                next
-                  ? "Đã bật tự động khởi động MinKey cùng Windows!"
-                  : "Đã tắt tự động khởi động cùng Windows."
-              );
+              if (next) {
+                notify(
+                  snap.auto_start_elevated
+                    ? "Đã bật tự khởi động cùng Windows với quyền Administrator (Windows Task Scheduler · không hiện UAC khi bật máy)!"
+                    : "Đã bật tự động khởi động MinKey cùng Windows!"
+                );
+              } else {
+                notify("Đã tắt tự động khởi động cùng Windows.");
+              }
             } catch (err) {
               notify(String(err));
             }
           }}
           label="Khởi động MinKey tự động cùng Windows"
-          description="Tự chạy ngầm sẵn sàng trên System Tray ngay khi bạn đăng nhập máy tính."
-          badge="System"
+          description="Tự khởi chạy sẵn sàng ngay khi bạn đăng nhập máy tính (tự dùng Task Scheduler quyền cao nhất khi bật quyền Admin)."
+          badge={
+            snapshot.auto_start_enabled
+              ? snapshot.auto_start_elevated
+                ? "Admin Task"
+                : "User Run"
+              : "System"
+          }
+        />
+
+        <GlassToggle
+          checked={snapshot.start_minimized_to_tray}
+          onChange={async (next) => {
+            try {
+              const snap = await minkeyApi.setStartupPreferences(
+                next,
+                snapshot.auto_elevate_admin
+              );
+              onSnapshotUpdated(snap);
+              notify(
+                next
+                  ? "MinKey sẽ chạy ẩn hoàn toàn dưới khay hệ thống khi khởi động cùng Windows."
+                  : "MinKey sẽ mở sẵn cửa sổ Dashboard khi khởi động cùng Windows."
+              );
+            } catch (err) {
+              notify(String(err));
+            }
+          }}
+          label="Chạy ẩn dưới khay hệ thống khi tự khởi động"
+          description="Không hiện hay nháy cửa sổ Dashboard lúc mở máy — chỉ hiển thị biểu tượng V/E dưới System Tray sẵn sàng gõ ngay."
+          badge="Tray"
+        />
+
+        <GlassToggle
+          checked={snapshot.auto_elevate_admin}
+          onChange={async (next) => {
+            try {
+              const snap = await minkeyApi.setStartupPreferences(
+                snapshot.start_minimized_to_tray,
+                next
+              );
+              onSnapshotUpdated(snap);
+              notify(
+                next
+                  ? "Đã bật tự động quyền Administrator (Task Scheduler không UAC lúc mở máy & tự nâng quyền khi mở thủ công)."
+                  : "Đã tắt tự động nâng quyền Administrator."
+              );
+            } catch (err) {
+              notify(String(err));
+            }
+          }}
+          label="Tự động chạy với quyền Administrator"
+          description="Gõ tiếng Việt mượt trong mọi cửa sổ quyền Admin (Terminal, Regedit, Game). Khi bật cùng Tự khởi động sẽ đăng ký Task Scheduler không hỏi UAC mỗi lần bật máy."
+          badge="Admin"
+        />
+
+        <GlassToggle
+          checked={snapshot.auto_check_updates}
+          onChange={async (next) => {
+            const snap = await minkeyApi.setAutoCheckUpdates(next);
+            onSnapshotUpdated(snap);
+            notify(
+              next
+                ? "Đã bật tự động kiểm tra bản cập nhật mới ở tầng nền!"
+                : "Đã tắt tự động kiểm tra cập nhật nền."
+            );
+          }}
+          label="Tự động kiểm tra & thông báo phiên bản mới"
+          description="Kiểm tra định kỳ từ GitHub Releases (kể cả khi đang chạy ẩn dưới khay hệ thống) và xác thực chữ ký số Ed25519 trước khi cập nhật."
+          badge="Auto-Update"
         />
 
         <GlassToggle
@@ -520,7 +603,7 @@ export function ToolkitProfilesPage({
                   MinKey — Bộ gõ Tiếng Việt Thế hệ Mới
                 </h3>
                 <span className="rounded-md border border-cyan-400/30 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-200">
-                  v0.2.0
+                  v{snapshot.app_version}
                 </span>
               </div>
               <p className="mt-1 flex items-center gap-1.5 text-xs text-slate-300">
@@ -533,9 +616,51 @@ export function ToolkitProfilesPage({
             </div>
           </div>
 
-          <div className="flex flex-col items-start sm:items-end gap-1.5">
+          <div className="flex flex-col items-start sm:items-end gap-2">
+            <button
+              type="button"
+              disabled={checkingUpdate}
+              onClick={async () => {
+                setCheckingUpdate(true);
+                setUpdateCheckNote(null);
+                try {
+                  const found = await minkeyApi.checkForUpdates(true);
+                  if (found) {
+                    setUpdateCheckNote(`Đã phát hiện phiên bản mới v${found.latest_version}!`);
+                    onUpdateFound(found);
+                  } else {
+                    const msg = `Bạn đang dùng phiên bản mới nhất (v${snapshot.app_version})!`;
+                    setUpdateCheckNote(msg);
+                    notify(msg);
+                  }
+                } catch (err) {
+                  const msg = String(err);
+                  setUpdateCheckNote(msg);
+                  notify(msg);
+                } finally {
+                  setCheckingUpdate(false);
+                }
+              }}
+              className="flex items-center gap-1.5 rounded-xl border border-cyan-400/35 bg-cyan-500/15 px-3.5 py-1.5 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-50 transition-colors cursor-pointer"
+            >
+              {checkingUpdate ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" />
+              )}
+              <span>
+                {checkingUpdate
+                  ? "Đang kiểm tra cập nhật..."
+                  : "Kiểm tra cập nhật ngay"}
+              </span>
+            </button>
+            {updateCheckNote && (
+              <div className="max-w-xs text-left sm:text-right text-[11px] text-cyan-200/90 leading-snug">
+                {updateCheckNote}
+              </div>
+            )}
             <div className="flex flex-wrap items-center gap-1.5">
-              {["Rust Core", "Tauri v2", "Spatial Glass HUD", "AI Inline"].map(
+              {["Rust Core", "Tauri v2", "Spatial Glass HUD", "Ed25519 OTA"].map(
                 (badge) => (
                   <span
                     key={badge}

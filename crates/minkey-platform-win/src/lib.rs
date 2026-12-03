@@ -30,9 +30,11 @@ pub use injector::{
 pub use inline_capture::{
     CapturedSelection, capture_inline_selection, commit_inline_replacement, refocus_window,
 };
-pub use single_instance::SingleInstanceGuard;
+pub use single_instance::{SingleInstanceGuard, signal_existing_instance_open_dashboard};
 pub use startup::{
-    is_auto_start_enabled, is_running_as_admin, request_relaunch_as_admin, set_auto_start_enabled,
+    AutoStartStatus, build_scheduled_task_xml, is_auto_start_enabled, is_running_as_admin,
+    parse_run_registry_value, query_auto_start_status, request_relaunch_as_admin,
+    request_relaunch_as_admin_with_args, set_auto_start_configured, set_auto_start_enabled,
 };
 pub use state::{PlatformEvent, PlatformSettings, SharedState};
 pub use tray::{SystemTrayRunner, render_tray_badge_bgra};

@@ -21,6 +21,8 @@ minkey-core = { path = "../crates/minkey-core" }
 minkey-platform-win = { path = "../crates/minkey-platform-win" }
 minkey-ai = { path = "../crates/minkey-ai" }
 tauri = { version = "2.2", features = [] }
+tauri-plugin-updater = "2"
+tokio = { version = "1", features = ["time"] }
 window-vibrancy = "0.5"
 dirs = "6.0"
 serde.workspace = true

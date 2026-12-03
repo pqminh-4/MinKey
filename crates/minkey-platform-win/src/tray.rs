@@ -13,16 +13,17 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
-    Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HICON,
-    ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
-    WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    AppendMenuW, ChangeWindowMessageFilterEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos,
+    GetMessageW, HICON, ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_DESTROY, WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
 };
 use windows::core::PCWSTR;
 
@@ -34,6 +35,7 @@ const WM_TRAY_CALLBACK: u32 = WM_APP + 101;
 const WM_TRAY_REFRESH: u32 = WM_APP + 102;
 const WM_TRAY_SHUTDOWN: u32 = WM_APP + 103;
 const WM_TRAY_REBUILD: u32 = WM_APP + 105;
+const WM_TRAY_BALLOON: u32 = WM_APP + 106;
 const TRAY_ICON_ID: u32 = 1;
 
 // Menu command IDs
@@ -48,9 +50,11 @@ const CMD_TONE_TRADITIONAL: usize = 1021;
 const CMD_SMART_ENGLISH: usize = 1030;
 const CMD_BROWSER_FIX: usize = 1031;
 const CMD_OPEN_DASHBOARD: usize = 1040;
+const CMD_OPEN_UPDATE: usize = 1041;
 const CMD_QUIT: usize = 1099;
 
 static GLOBAL_TRAY_STATE: RwLock<Option<Arc<SharedState>>> = RwLock::new(None);
+static PENDING_UPDATE_INFO: RwLock<Option<(String, String)>> = RwLock::new(None);
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 /// Runs the native Win32 System Tray icon (`V` / `E` Aurora badge) and right-click quick menu.
@@ -86,21 +90,38 @@ impl SystemTrayRunner {
                     if stopped_for_events.load(Ordering::Relaxed) {
                         break;
                     }
-                    if matches!(
-                        ev,
-                        PlatformEvent::ModeChanged { .. } | PlatformEvent::TrayConfigUpdated { .. }
-                    ) {
-                        let raw = hwnd_for_events.load(Ordering::SeqCst);
-                        if raw != 0 {
-                            unsafe {
-                                let _ = PostMessageW(
-                                    HWND(raw as *mut core::ffi::c_void),
-                                    WM_TRAY_REFRESH,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                );
+                    match ev {
+                        PlatformEvent::ModeChanged { .. }
+                        | PlatformEvent::TrayConfigUpdated { .. } => {
+                            let raw = hwnd_for_events.load(Ordering::SeqCst);
+                            if raw != 0 {
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        HWND(raw as *mut core::ffi::c_void),
+                                        WM_TRAY_REFRESH,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
                             }
                         }
+                        PlatformEvent::UpdateAvailableNotification { version, summary } => {
+                            if let Ok(mut slot) = PENDING_UPDATE_INFO.write() {
+                                *slot = Some((version, summary));
+                            }
+                            let raw = hwnd_for_events.load(Ordering::SeqCst);
+                            if raw != 0 {
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        HWND(raw as *mut core::ffi::c_void),
+                                        WM_TRAY_BALLOON,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             })
@@ -148,6 +169,14 @@ impl SystemTrayRunner {
 
                 hwnd_clone.store(hwnd.0 as isize, Ordering::SeqCst);
 
+                // Allow standard-user Desktop shortcut clicks to wake up an elevated Admin MinKey Dashboard!
+                let _ = ChangeWindowMessageFilterEx(
+                    hwnd,
+                    WM_TRAY_OPEN_DASHBOARD_EXTERNAL,
+                    MSGFLT_ALLOW,
+                    None,
+                );
+
                 let mut current_icon = add_or_update_tray_icon(hwnd, &state, true, None);
                 let _ = ready_tx.send(());
 
@@ -159,6 +188,10 @@ impl SystemTrayRunner {
                     }
                     if msg.message == WM_TRAY_REBUILD {
                         current_icon = add_or_update_tray_icon(hwnd, &state, true, current_icon);
+                        continue;
+                    }
+                    if msg.message == WM_TRAY_BALLOON {
+                        show_update_balloon(hwnd);
                         continue;
                     }
                     if msg.message == WM_TRAY_SHUTDOWN {
@@ -267,6 +300,42 @@ unsafe fn add_or_update_tray_icon(
     new_icon
 }
 
+unsafe fn show_update_balloon(hwnd: HWND) {
+    let info = PENDING_UPDATE_INFO
+        .read()
+        .ok()
+        .and_then(|g| g.clone());
+    let Some((version, summary)) = info else {
+        return;
+    };
+
+    let title = format!("MinKey có phiên bản mới v{version}");
+    let body = if summary.trim().is_empty() {
+        "Nhấn vào thông báo này để xem thay đổi và tự động cập nhật ngay.".to_string()
+    } else {
+        format!("{summary}\nNhấn vào đây để cập nhật ngay!")
+    };
+
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_INFO,
+        ..Default::default()
+    };
+
+    let title_u16: Vec<u16> = title.encode_utf16().take(63).collect();
+    nid.szInfoTitle[..title_u16.len()].copy_from_slice(&title_u16);
+
+    let body_u16: Vec<u16> = body.encode_utf16().take(255).collect();
+    nid.szInfo[..body_u16.len()].copy_from_slice(&body_u16);
+
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
 unsafe fn remove_tray_icon(hwnd: HWND) {
     let nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -321,6 +390,9 @@ unsafe extern "system" fn tray_wnd_proc(
                     WM_RBUTTONUP => {
                         unsafe { show_context_menu(hwnd, &state) };
                     }
+                    NIN_BALLOONUSERCLICK => {
+                        state.emit(PlatformEvent::RequestOpenUpdateDialog);
+                    }
                     _ => {}
                 }
             }
@@ -352,6 +424,15 @@ unsafe fn show_context_menu(hwnd: HWND, state: &SharedState) {
     let add_sep = || unsafe {
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
     };
+
+    if let Some((ver, _)) = PENDING_UPDATE_INFO.read().ok().and_then(|g| g.clone()) {
+        add_item(
+            CMD_OPEN_UPDATE,
+            &format!("✨ Cập nhật lên MinKey v{ver}..."),
+            false,
+        );
+        add_sep();
+    }
 
     add_item(
         CMD_TOGGLE_VI,
@@ -485,6 +566,9 @@ unsafe fn show_context_menu(hwnd: HWND, state: &SharedState) {
             }
             CMD_OPEN_DASHBOARD => {
                 state.emit(PlatformEvent::RequestOpenDashboard);
+            }
+            CMD_OPEN_UPDATE => {
+                state.emit(PlatformEvent::RequestOpenUpdateDialog);
             }
             CMD_QUIT => {
                 state.emit(PlatformEvent::RequestQuit);
