@@ -4,6 +4,7 @@ import {
   ArrowRight,
   Download,
   ExternalLink,
+  HardDriveDownload,
   Loader2,
   ShieldCheck,
   Sparkles,
@@ -17,6 +18,7 @@ interface UpdateModalProps {
   open: boolean;
   update: UpdateInfo | null;
   progress: UpdateProgressEvent | null;
+  onResetProgress: () => void;
   onClose: () => void;
   onSkipVersion: (version: string) => void;
 }
@@ -31,6 +33,7 @@ export function UpdateModal({
   open,
   update,
   progress,
+  onResetProgress,
   onClose,
   onSkipVersion,
 }: UpdateModalProps) {
@@ -57,6 +60,7 @@ export function UpdateModal({
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !installing) {
+        e.preventDefault();
         onClose();
       }
     };
@@ -66,6 +70,7 @@ export function UpdateModal({
 
   const handleInstallNow = async () => {
     if (installing) return;
+    onResetProgress();
     setInstalling(true);
     setErrorMsg(null);
     try {
@@ -77,6 +82,11 @@ export function UpdateModal({
   };
 
   const pct = Math.min(100, Math.max(0, progress?.percent ?? 0));
+  const isIndeterminate =
+    installing &&
+    progress?.stage !== "installing" &&
+    progress?.stage !== "verifying" &&
+    !progress?.total_bytes;
 
   return (
     <AnimatePresence>
@@ -90,6 +100,9 @@ export function UpdateModal({
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-md p-4 select-none"
         >
           <motion.div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="minkey-update-modal-title"
             initial={{ opacity: 0, scale: 0.96, y: 10 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.96, y: 8 }}
@@ -107,11 +120,14 @@ export function UpdateModal({
                 <div>
                   <div className="flex items-center gap-2">
                     <Sparkles className="h-4 w-4 text-cyan-300" />
-                    <h2 className="text-sm font-semibold text-white">
+                    <h2
+                      id="minkey-update-modal-title"
+                      className="text-sm font-semibold text-white"
+                    >
                       Đã có phiên bản MinKey mới!
                     </h2>
                   </div>
-                  <div className="mt-1 flex items-center gap-2 font-mono text-xs">
+                  <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-xs">
                     <span className="rounded-md border border-white/10 bg-white/[0.05] px-2 py-0.5 text-slate-300">
                       v{update.current_version}
                     </span>
@@ -119,6 +135,11 @@ export function UpdateModal({
                     <span className="rounded-md border border-cyan-400/40 bg-cyan-500/20 px-2 py-0.5 font-semibold text-cyan-200">
                       v{update.latest_version}
                     </span>
+                    {update.is_portable && (
+                      <span className="rounded-md border border-indigo-400/35 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-semibold text-indigo-200">
+                        Portable
+                      </span>
+                    )}
                   </div>
                 </div>
               </div>
@@ -136,14 +157,26 @@ export function UpdateModal({
             </div>
 
             {/* Security Badge */}
-            <div className="mt-3.5 flex items-center gap-2 rounded-xl border border-emerald-400/25 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-200">
-              <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-400" />
+            <div className="mt-3.5 flex items-start gap-2 rounded-xl border border-emerald-400/25 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-200 leading-relaxed">
+              <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
               <span>
                 Bản phát hành chính chủ từ{" "}
                 <strong className="font-semibold">Quốc Minh</strong> · Tự động
                 xác thực chữ ký số mật mã Ed25519 trước khi cài đặt.
               </span>
             </div>
+
+            {update.is_portable && (
+              <div className="mt-2.5 flex items-start gap-2 rounded-xl border border-indigo-400/25 bg-indigo-500/10 px-3 py-2 text-[11px] text-indigo-200 leading-relaxed">
+                <HardDriveDownload className="mt-0.5 h-4 w-4 shrink-0 text-indigo-300" />
+                <span>
+                  Chế độ <strong>Portable tự cập nhật</strong>: MinKey sẽ tải
+                  bản Portable v{update.latest_version} vào cùng thư mục hiện
+                  tại, xác thực chữ ký Ed25519, tự thoát, xoá bản cũ và khởi
+                  chạy bản mới.
+                </span>
+              </div>
+            )}
 
             {/* Release Notes */}
             <div className="mt-3.5">
@@ -155,34 +188,49 @@ export function UpdateModal({
               </div>
             </div>
 
-            {/* Live Download / Install Progress Bar */}
+            {/* Live Download / Verify / Install Progress Bar */}
             {installing && (
               <div className="mt-4 space-y-2 rounded-xl border border-cyan-400/30 bg-indigo-950/30 p-3.5">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="flex items-center gap-2 font-medium text-cyan-200">
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-cyan-300" />
-                    <span>
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="flex items-center gap-2 font-medium text-cyan-200 min-w-0">
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-cyan-300" />
+                    <span className="truncate">
                       {progress?.stage === "installing"
                         ? progress.message ??
                           "Đang cài đặt bản mới và khởi động lại..."
-                        : progress?.message ?? "Đang tải gói cập nhật..."}
+                        : progress?.stage === "verifying"
+                          ? progress.message ??
+                            "Đang xác thực chữ ký Ed25519..."
+                          : progress?.message ?? "Đang tải gói cập nhật..."}
                     </span>
                   </span>
-                  <span className="font-mono text-[11px] text-cyan-300">
+                  <span className="shrink-0 font-mono text-[11px] text-cyan-300">
                     {progress?.total_bytes
                       ? `${formatBytes(progress.downloaded_bytes)} / ${formatBytes(progress.total_bytes)} (${Math.round(pct)}%)`
                       : progress?.downloaded_bytes
                         ? formatBytes(progress.downloaded_bytes)
-                        : `${Math.round(pct)}%`}
+                        : progress?.stage === "installing"
+                          ? "100%"
+                          : "Đang tải..."}
                   </span>
                 </div>
                 <div className="h-2 w-full overflow-hidden rounded-full bg-white/10">
-                  <div
-                    className="h-full rounded-full bg-gradient-to-r from-indigo-500 via-cyan-400 to-emerald-400 transition-all duration-150"
-                    style={{
-                      width: `${progress?.stage === "installing" ? 100 : Math.max(4, pct)}%`,
-                    }}
-                  />
+                  {isIndeterminate ? (
+                    <div className="h-full rounded-full bg-gradient-to-r from-indigo-500 via-cyan-400 to-emerald-400 progress-indeterminate" />
+                  ) : (
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-indigo-500 via-cyan-400 to-emerald-400 transition-all duration-150"
+                      style={{
+                        width: `${
+                          progress?.stage === "installing"
+                            ? 100
+                            : progress?.stage === "verifying"
+                              ? 99
+                              : Math.max(4, pct)
+                        }%`,
+                      }}
+                    />
+                  )}
                 </div>
               </div>
             )}
@@ -226,7 +274,7 @@ export function UpdateModal({
                   type="button"
                   disabled={installing}
                   onClick={() => void handleInstallNow()}
-                  className="flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-indigo-500 to-cyan-500 px-4 py-2 text-xs font-semibold text-white shadow-[0_0_20px_rgba(6,182,212,0.35)] hover:opacity-95 disabled:opacity-50 cursor-pointer"
+                  className="btn-cta-primary flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-indigo-500 to-cyan-500 px-4 py-2 text-xs font-semibold text-white shadow-[0_0_20px_rgba(6,182,212,0.35)] hover:opacity-95 disabled:opacity-50 cursor-pointer"
                 >
                   {installing ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -236,7 +284,9 @@ export function UpdateModal({
                   <span>
                     {installing
                       ? "Đang cập nhật..."
-                      : "Cập nhật & Khởi động lại ngay"}
+                      : update.is_portable
+                        ? "Cập nhật Portable & Mở lại ngay"
+                        : "Cập nhật & Khởi động lại ngay"}
                   </span>
                 </button>
               </div>

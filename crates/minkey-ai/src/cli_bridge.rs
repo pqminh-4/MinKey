@@ -1,30 +1,35 @@
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use crate::provider::{AiError, AiExecutionResult, sanitize_model_output};
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const MAX_CLI_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+static CODEX_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Strict allowlist for CLI `--model` / `-m` arguments to prevent shell metacharacter injection.
+/// Strict allowlist for CLI `--model` / `-m` arguments to prevent shell metacharacter & flag injection.
 pub fn validate_cli_model_arg(model: &str) -> Result<Option<&str>, AiError> {
     let trimmed = model.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
         return Ok(None);
     }
     if trimmed.len() > 128
+        || trimmed.starts_with('-')
         || !trimmed
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '/'))
     {
         return Err(AiError::Network(
-            "Tên Model CLI không hợp lệ (chỉ cho phép chữ, số và ký tự . _ - : /).".to_string(),
+            "Tên Model CLI không hợp lệ (không bắt đầu bằng '-' và chỉ cho phép chữ, số, . _ - : /)."
+                .to_string(),
         ));
     }
     Ok(Some(trimmed))
@@ -38,8 +43,102 @@ impl Drop for TempFileGuard {
     }
 }
 
-fn ps_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+/// RAII Windows Job Object guard (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) so dropping on timeout or cancellation
+/// terminates the entire CLI process tree (including orphaned grandchild `node.exe` processes!).
+#[cfg(target_os = "windows")]
+struct KillTreeJobGuard(windows::Win32::Foundation::HANDLE);
+
+#[cfg(target_os = "windows")]
+unsafe impl Send for KillTreeJobGuard {}
+
+#[cfg(target_os = "windows")]
+impl KillTreeJobGuard {
+    fn attach_pid(pid: u32) -> Option<Self> {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+        use windows::Win32::System::Threading::{
+            OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+        };
+
+        unsafe {
+            let job = CreateJobObjectW(None, None).ok()?;
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+            .is_err()
+            {
+                let _ = CloseHandle(job);
+                return None;
+            }
+            if let Ok(proc_h) = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid) {
+                let assigned = AssignProcessToJobObject(job, proc_h).is_ok();
+                let _ = CloseHandle(proc_h);
+                if assigned {
+                    return Some(Self(job));
+                }
+            }
+            let _ = CloseHandle(job);
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for KillTreeJobGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+fn base64_encode_bytes(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Encodes a PowerShell script as UTF-16LE Base64 for `-EncodedCommand`, and embeds arbitrary file paths
+/// via `[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(...))` — 100% immune to ASCII and
+/// Windows PowerShell 5.1 Unicode curly-quote (`‘` `’` `‚` `‛`) injection!
+pub fn encode_powershell_command(script: &str) -> String {
+    let mut utf16_bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    base64_encode_bytes(&utf16_bytes)
+}
+
+fn ps_path_expr_from_utf8(path: &str) -> String {
+    let b64 = base64_encode_bytes(path.as_bytes());
+    format!("[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{b64}'))")
 }
 
 /// Availability status of official Google Gemini / Antigravity CLI & OpenAI Codex CLI on this machine.
@@ -93,10 +192,18 @@ pub fn find_cli_binary(name: &str) -> Option<PathBuf> {
     } else {
         vec![name.to_string()]
     };
+    find_binary_candidates(&candidates)
+}
 
+#[cfg(target_os = "windows")]
+fn find_exe_only(name: &str) -> Option<PathBuf> {
+    find_binary_candidates(&[format!("{name}.exe")])
+}
+
+fn find_binary_candidates(candidates: &[String]) -> Option<PathBuf> {
     if let Some(path_var) = env::var_os("PATH") {
         for dir in env::split_paths(&path_var) {
-            for cand in &candidates {
+            for cand in candidates {
                 let p = dir.join(cand);
                 if p.is_file() {
                     return Some(p);
@@ -105,10 +212,9 @@ pub fn find_cli_binary(name: &str) -> Option<PathBuf> {
         }
     }
 
-    // Check Antigravity CLI default install location (`%USERPROFILE%\.gemini\bin`)
     if let Some(home) = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME")) {
         let gemini_bin = PathBuf::from(&home).join(".gemini").join("bin");
-        for cand in &candidates {
+        for cand in candidates {
             let p = gemini_bin.join(cand);
             if p.is_file() {
                 return Some(p);
@@ -116,10 +222,9 @@ pub fn find_cli_binary(name: &str) -> Option<PathBuf> {
         }
     }
 
-    // Check standard Windows global npm / pnpm shim folders
     if let Some(appdata) = env::var_os("APPDATA") {
         let npm_dir = PathBuf::from(&appdata).join("npm");
-        for cand in &candidates {
+        for cand in candidates {
             let p = npm_dir.join(cand);
             if p.is_file() {
                 return Some(p);
@@ -128,7 +233,7 @@ pub fn find_cli_binary(name: &str) -> Option<PathBuf> {
     }
     if let Some(local) = env::var_os("LOCALAPPDATA") {
         let pnpm_dir = PathBuf::from(&local).join("pnpm");
-        for cand in &candidates {
+        for cand in candidates {
             let p = pnpm_dir.join(cand);
             if p.is_file() {
                 return Some(p);
@@ -139,20 +244,21 @@ pub fn find_cli_binary(name: &str) -> Option<PathBuf> {
     None
 }
 
-/// Opens a visible PowerShell window guiding the user through official Google / ChatGPT browser OAuth login.
+/// Opens a visible **de-elevated** Standard-User PowerShell window (from `System32`, using Base64
+/// `-EncodedCommand`) guiding the user through official Google / ChatGPT browser OAuth login.
 pub fn launch_cli_login_terminal(cli_provider: &str) -> Result<(), String> {
     let script = match cli_provider {
         "gemini_cli" => match find_google_cli() {
             Some((GoogleCliKind::Antigravity, path)) => {
-                let quoted = ps_single_quote(&path.display().to_string());
+                let bin_expr = ps_path_expr_from_utf8(&path.display().to_string());
                 format!(
-                    "Write-Host 'MinKey da phat hien Google Antigravity CLI (agy)!' -ForegroundColor Cyan; Write-Host 'Neu chua dang nhap, hay lam theo huong dan tren man hinh hoac go /quit de thoat.' -ForegroundColor Gray; & {quoted}"
+                    "$bin = {bin_expr}; Write-Host 'MinKey da phat hien Google Antigravity CLI (agy)!' -ForegroundColor Cyan; Write-Host 'Neu chua dang nhap, hay lam theo huong dan tren man hinh hoac go /quit de thoat.' -ForegroundColor Gray; & $bin"
                 )
             }
             Some((GoogleCliKind::LegacyGemini, path)) => {
-                let quoted = ps_single_quote(&path.display().to_string());
+                let bin_expr = ps_path_expr_from_utf8(&path.display().to_string());
                 format!(
-                    "Write-Host 'Luu y: Google da chuyen tai khoan ca nhan sang Antigravity CLI (https://antigravity.google).' -ForegroundColor Yellow; Start-Process 'https://antigravity.google'; Write-Host 'Hoac ban van co the dang nhap gemini CLI (Workspace/API) ben duoi:' -ForegroundColor Cyan; & {quoted}"
+                    "$bin = {bin_expr}; Write-Host 'Luu y: Google da chuyen tai khoan ca nhan sang Antigravity CLI (https://antigravity.google).' -ForegroundColor Yellow; Start-Process 'https://antigravity.google'; Write-Host 'Hoac ban van co the dang nhap gemini CLI (Workspace/API) ben duoi:' -ForegroundColor Cyan; & $bin"
                 )
             }
             None => {
@@ -161,9 +267,9 @@ pub fn launch_cli_login_terminal(cli_provider: &str) -> Result<(), String> {
         },
         "codex_cli" => {
             if let Some(path) = find_cli_binary("codex") {
-                let quoted = ps_single_quote(&path.display().to_string());
+                let bin_expr = ps_path_expr_from_utf8(&path.display().to_string());
                 format!(
-                    "Write-Host 'Dang mo OpenAI Codex CLI de dang nhap tai khoan ChatGPT...' -ForegroundColor Cyan; & {quoted} login"
+                    "$bin = {bin_expr}; Write-Host 'Dang mo OpenAI Codex CLI de dang nhap tai khoan ChatGPT...' -ForegroundColor Cyan; & $bin login"
                 )
             } else {
                 "Write-Host 'Dang cai dat OpenAI Codex CLI chinh chu (@openai/codex)...' -ForegroundColor Cyan; npm install -g @openai/codex; if ($LASTEXITCODE -eq 0) { codex login }".to_string()
@@ -174,8 +280,17 @@ pub fn launch_cli_login_terminal(cli_provider: &str) -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("powershell.exe")
-            .args(["-NoExit", "-Command", &script])
+        let ps_exe =
+            minkey_platform_win::system32_binary(r"WindowsPowerShell\v1.0\powershell.exe");
+        let encoded = encode_powershell_command(&script);
+        let raw_args = format!("-NoExit -EncodedCommand {encoded}");
+        if minkey_platform_win::is_running_as_admin()
+            && minkey_platform_win::spawn_unelevated_process(&ps_exe, &raw_args, false).is_ok()
+        {
+            return Ok(());
+        }
+        std::process::Command::new(&ps_exe)
+            .args(["-NoExit", "-EncodedCommand", &encoded])
             .spawn()
             .map_err(|e| format!("Không thể mở PowerShell đăng nhập: {e}"))?;
         Ok(())
@@ -189,6 +304,7 @@ pub fn launch_cli_login_terminal(cli_provider: &str) -> Result<(), String> {
 
 /// Runs Google's official Antigravity CLI (`agy`) — or falls back to `gemini` CLI — headlessly
 /// using the user's logged-in Google account (zero API key required).
+/// Always pipes prompts over stdin so user text is NEVER exposed on OS process command lines!
 pub async fn run_gemini_cli(
     model: &str,
     system_prompt: &str,
@@ -206,8 +322,9 @@ pub async fn run_gemini_cli(
 
     match kind {
         GoogleCliKind::Antigravity => {
-            let (mut cmd, uses_cmd_shell) = build_hidden_cli_command(&bin);
-            cmd.current_dir(env::temp_dir())
+            let (mut cmd, _) = build_hidden_cli_command(&bin);
+            cmd.current_dir(app_private_temp_dir())
+                .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .args([
@@ -220,29 +337,15 @@ pub async fn run_gemini_cli(
             if let Some(m) = valid_model {
                 cmd.args(["--model", m]);
             }
+            cmd.args(["-p", ""]);
 
-            // Never pass untrusted user text on a `cmd.exe /C` command line (prevents shell metacharacter injection
-            // and 8191-char limit issues). Use stdin whenever a `.cmd` wrapper is involved or text is long!
-            let output = if uses_cmd_shell || combined.len() > 24_000 {
-                cmd.stdin(Stdio::piped()).args(["-p", ""]);
-                run_with_piped_stdin(
-                    cmd,
-                    &combined,
-                    Duration::from_secs(75),
-                    "Google Antigravity CLI (agy)",
-                )
-                .await?
-            } else {
-                cmd.stdin(Stdio::null()).args(["-p", &combined]);
-                tokio::time::timeout(Duration::from_secs(75), cmd.output())
-                    .await
-                    .map_err(|_| {
-                        AiError::Network(
-                            "Google Antigravity CLI (agy) hết thời gian chờ (75s).".to_string(),
-                        )
-                    })?
-                    .map_err(|e| AiError::Network(format!("Không thể chạy Antigravity CLI: {e}")))?
-            };
+            let output = run_with_piped_stdin(
+                cmd,
+                &combined,
+                Duration::from_secs(75),
+                "Google Antigravity CLI (agy)",
+            )
+            .await?;
 
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -277,7 +380,7 @@ pub async fn run_gemini_cli(
         }
         GoogleCliKind::LegacyGemini => {
             let (mut cmd, _) = build_hidden_cli_command(&bin);
-            cmd.current_dir(env::temp_dir())
+            cmd.current_dir(app_private_temp_dir())
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -286,8 +389,9 @@ pub async fn run_gemini_cli(
             }
             cmd.args(["-p", ""]);
 
-            let output = run_with_piped_stdin(cmd, &combined, Duration::from_secs(75), "Google Gemini CLI")
-                .await?;
+            let output =
+                run_with_piped_stdin(cmd, &combined, Duration::from_secs(75), "Google Gemini CLI")
+                    .await?;
 
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -325,9 +429,17 @@ pub async fn run_gemini_cli(
     }
 }
 
+fn app_private_temp_dir() -> PathBuf {
+    if let Some(local) = env::var_os("LOCALAPPDATA") {
+        let dir = PathBuf::from(local).join("MinKey").join("tmp");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            return dir;
+        }
+    }
+    env::temp_dir()
+}
+
 /// Runs OpenAI's official `codex` CLI headlessly (using the user's logged-in ChatGPT Plus/Pro account, zero API key!).
-/// Passes the UTF-8 prompt cleanly over stdin (`-`) so multi-line text never breaks Windows `.cmd` argument quoting
-/// and stdin EOF is guaranteed immediately (no hang!).
 pub async fn run_codex_cli(
     model: &str,
     system_prompt: &str,
@@ -343,19 +455,21 @@ pub async fn run_codex_cli(
     let started = Instant::now();
     let combined = format!("{system_prompt}\n\n{user_prompt}");
 
-    // Write clean assistant output to a unique temp file via `-o`, guaranteed cleanup via RAII guard!
-    let out_file = env::temp_dir().join(format!(
-        "minkey_codex_{}_{}.txt",
+    let seq = CODEX_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let out_file = app_private_temp_dir().join(format!(
+        "minkey_codex_{}_{}_{}.txt",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
+        seq,
+        nanos
     ));
     let _out_guard = TempFileGuard(out_file.clone());
 
     let (mut cmd, uses_cmd_shell) = build_hidden_cli_command(&bin);
-    cmd.current_dir(env::temp_dir())
+    cmd.current_dir(app_private_temp_dir())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -363,10 +477,8 @@ pub async fn run_codex_cli(
         .arg("--skip-git-repo-check")
         .args(["--sandbox", "read-only"]);
 
-    // Avoid embedded double quotes when wrapped by `cmd.exe` shim
-    if uses_cmd_shell {
-        cmd.args(["-c", "model_reasoning_effort=low"]);
-    } else {
+    // Avoid `=` argument splitting when falling back to `cmd.exe` batch shims
+    if !uses_cmd_shell {
         cmd.args(["-c", "model_reasoning_effort=\"low\""]);
     }
 
@@ -377,7 +489,8 @@ pub async fn run_codex_cli(
     cmd.arg(&out_file);
     cmd.arg("-");
 
-    let output = run_with_piped_stdin(cmd, &combined, Duration::from_secs(75), "OpenAI Codex CLI").await?;
+    let output =
+        run_with_piped_stdin(cmd, &combined, Duration::from_secs(75), "OpenAI Codex CLI").await?;
 
     let file_text = tokio::fs::read_to_string(&out_file).await.ok();
 
@@ -413,6 +526,25 @@ pub async fn run_codex_cli(
     })
 }
 
+async fn read_pipe_capped<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let remaining = MAX_CLI_OUTPUT_BYTES.saturating_sub(buf.len());
+                if remaining > 0 {
+                    buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                }
+            }
+        }
+    }
+    buf
+}
+
+/// Concurrently writes stdin and drains stdout/stderr **inside** `timeout`, attached to a Windows Job Object
+/// so >4 KB prompts never deadlock and grandchild processes are always terminated on timeout!
 async fn run_with_piped_stdin(
     mut cmd: Command,
     stdin_payload: &str,
@@ -424,35 +556,75 @@ async fn run_with_piped_stdin(
         .spawn()
         .map_err(|e| AiError::Network(format!("Không thể khởi chạy {label}: {e}")))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(stdin_payload.as_bytes()).await;
-        let _ = stdin.shutdown().await;
-    }
+    #[cfg(target_os = "windows")]
+    let _job_guard = child.id().and_then(KillTreeJobGuard::attach_pid);
 
-    tokio::time::timeout(timeout, child.wait_with_output())
+    let stdin_opt = child.stdin.take();
+    let stdout_opt = child.stdout.take();
+    let stderr_opt = child.stderr.take();
+    let payload_bytes = stdin_payload.as_bytes().to_vec();
+
+    let io_future = async {
+        let write_fut = async {
+            if let Some(mut stdin) = stdin_opt {
+                let _ = stdin.write_all(&payload_bytes).await;
+                let _ = stdin.shutdown().await;
+            }
+        };
+        let stdout_fut = async {
+            match stdout_opt {
+                Some(r) => read_pipe_capped(r).await,
+                None => Vec::new(),
+            }
+        };
+        let stderr_fut = async {
+            match stderr_opt {
+                Some(r) => read_pipe_capped(r).await,
+                None => Vec::new(),
+            }
+        };
+
+        let (_, stdout, stderr) = tokio::join!(write_fut, stdout_fut, stderr_fut);
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| AiError::Network(format!("Lỗi chờ tiến trình {label}: {e}")))?;
+        Ok::<std::process::Output, AiError>(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    };
+
+    tokio::time::timeout(timeout, io_future)
         .await
-        .map_err(|_| AiError::Network(format!("{label} hết thời gian chờ ({}s).", timeout.as_secs())))?
-        .map_err(|e| AiError::Network(format!("Lỗi đọc kết quả từ {label}: {e}")))
+        .map_err(|_| {
+            AiError::Network(format!(
+                "{label} hết thời gian chờ ({}s).",
+                timeout.as_secs()
+            ))
+        })?
 }
 
-/// Resolves standard npm/pnpm `.cmd` shims directly to `(node.exe, entrypoint.js)` when possible,
-/// bypassing `cmd.exe` entirely (eliminates shell metacharacter injection & quote mangling).
+/// Resolves standard npm/pnpm/yarn `.cmd` shims (`%dp0%\` or `%~dp0\`) directly to `(node.exe, entrypoint.js)`,
+/// bypassing `cmd.exe` entirely (eliminates shell metacharacter injection & CVE-2024-24576 batch issues).
 #[cfg(target_os = "windows")]
 fn try_resolve_npm_cmd_shim(bin: &Path) -> Option<(PathBuf, PathBuf)> {
     let dir = bin.parent()?;
     let content = std::fs::read_to_string(bin).ok()?;
     for line in content.lines() {
-        if let Some(pos) = line.find("%dp0%\\") {
-            let after = &line[pos + "%dp0%\\".len()..];
-            let end = after
-                .find(['"', ' ', '\r', '\n'])
-                .unwrap_or(after.len());
-            let rel = &after[..end];
-            if rel.ends_with(".js") || rel.ends_with(".mjs") || rel.ends_with(".cjs") {
-                let script = dir.join(rel);
-                if script.is_file() {
-                    let node = find_cli_binary("node")?;
-                    return Some((node, script));
+        for marker in ["%dp0%\\", "%~dp0\\"] {
+            if let Some(pos) = line.find(marker) {
+                let after = &line[pos + marker.len()..];
+                let end = after.find(['"', ' ', '\r', '\n']).unwrap_or(after.len());
+                let rel = &after[..end];
+                if rel.ends_with(".js") || rel.ends_with(".mjs") || rel.ends_with(".cjs") {
+                    let script = dir.join(rel);
+                    if script.is_file() {
+                        // Specifically require `node.exe` (NEVER `node.cmd`!)
+                        let node = find_exe_only("node")?;
+                        return Some((node, script));
+                    }
                 }
             }
         }
@@ -474,7 +646,8 @@ fn build_hidden_cli_command(bin: &Path) -> (Command, bool) {
                 c.arg(script);
                 (c, false)
             } else {
-                let mut c = Command::new("cmd.exe");
+                let cmd_exe = minkey_platform_win::system32_binary("cmd.exe");
+                let mut c = Command::new(cmd_exe);
                 c.args(["/C", &bin.display().to_string()]);
                 (c, true)
             }
@@ -556,7 +729,6 @@ pub fn build_web_companion_url(provider: &str, prompt: &str) -> String {
             if prompt.trim().is_empty() {
                 "https://chatgpt.com".to_string()
             } else {
-                // Keep URL safely under ~3800 chars; full prompt is ALWAYS copied to Clipboard too!
                 let encoded = url_encode_query(prompt);
                 if encoded.len() <= 3500 {
                     format!("https://chatgpt.com/?q={encoded}")

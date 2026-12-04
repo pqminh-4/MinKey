@@ -123,7 +123,8 @@ export function EngineSettingsPage({
   const conflicts = findCustomKeymapConflicts(engine.custom_keymap);
 
   const updateKeymapChar = (field: keyof CustomKeymap, val: string) => {
-    const ch = val.slice(-1);
+    const chars = Array.from(val);
+    const ch = chars[chars.length - 1];
     if (!ch) return;
     onUpdateEngine({
       ...engine,
@@ -373,7 +374,7 @@ export function EngineSettingsPage({
             {
               id: "auto" as InjectionMode,
               label: "Tự động Thông minh",
-              desc: "Tự khử gợi ý trên Chrome/Edge/Excel (nếu gặp nhấp nháy trong Google Docs/Notion, hãy chọn SendInput Thuần).",
+              desc: "Chỉ bật khử gợi ý trên thanh địa chỉ/tìm kiếm trình duyệt (qua MSAA) & Excel; giữ SendInput Thuần siêu mượt cho Google Docs/Notion/Web.",
             },
             {
               id: "autocomplete_safe" as InjectionMode,

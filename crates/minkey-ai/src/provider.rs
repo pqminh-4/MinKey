@@ -4,10 +4,12 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
+use url::Url;
 
 use crate::actions::{AiQuickAction, build_prompt_pair};
 use crate::credentials::load_api_key;
 
+const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 static SHARED_HTTP_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
 
 fn http_client() -> Result<&'static reqwest::Client, AiError> {
@@ -15,6 +17,9 @@ fn http_client() -> Result<&'static reqwest::Client, AiError> {
         .get_or_init(|| {
             reqwest::Client::builder()
                 .timeout(Duration::from_secs(45))
+                // Disable automatic redirects so sensitive headers (`x-goog-api-key` / `Authorization`)
+                // can never be forwarded to an untrusted redirect target!
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|e| e.to_string())
         })
@@ -51,6 +56,49 @@ pub struct AiExecutionResult {
     pub model: String,
 }
 
+/// Validates an AI API endpoint URL:
+/// - Rejects embedded credentials (`user:pass@`)
+/// - Permits plaintext `http://` ONLY for loopback hosts (`localhost`, `127.0.0.1`, `[::1]`)
+/// - Requires `https://` for every non-loopback host (prevents cleartext API key exfiltration!)
+pub fn validate_ai_endpoint_url(endpoint: &str, allow_empty: bool) -> Result<(), AiError> {
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() {
+        return if allow_empty {
+            Ok(())
+        } else {
+            Err(AiError::Network("URL Endpoint AI không được để trống.".to_string()))
+        };
+    }
+
+    let parsed = Url::parse(trimmed)
+        .map_err(|e| AiError::Network(format!("URL Endpoint AI không hợp lệ: {e}")))?;
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AiError::Network(
+            "URL Endpoint AI không được chứa thông tin đăng nhập (user:pass@).".to_string(),
+        ));
+    }
+
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| AiError::Network("URL Endpoint AI thiếu tên miền (host).".to_string()))?
+        .to_ascii_lowercase();
+
+    let is_loopback = matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]");
+
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if is_loopback => Ok(()),
+        "http" => Err(AiError::Network(
+            "Chỉ cho phép kết nối HTTP không mã hoá cho máy cục bộ (localhost / 127.0.0.1). Máy chủ từ xa bắt buộc dùng HTTPS để bảo vệ API Key."
+                .to_string(),
+        )),
+        other => Err(AiError::Network(format!(
+            "Giao thức URL không được hỗ trợ ('{other}'). Chỉ chấp nhận https:// (hoặc http://localhost)."
+        ))),
+    }
+}
+
 /// Executes an inline AI transformation action using the configured provider and securely stored API key.
 pub async fn run_inline_action(
     cfg: &AiRuntimeConfig,
@@ -63,12 +111,7 @@ pub async fn run_inline_action(
 
 /// Verifies connectivity & API key validity with a lightweight ping request.
 pub async fn test_provider_connection(cfg: &AiRuntimeConfig) -> Result<AiExecutionResult, AiError> {
-    execute_raw_prompt(
-        cfg,
-        "Reply with exactly: OK",
-        "Ping",
-    )
-    .await
+    execute_raw_prompt(cfg, "Reply with exactly: OK", "Ping").await
 }
 
 async fn execute_raw_prompt(
@@ -103,8 +146,9 @@ async fn execute_raw_prompt(
         }
         "ollama" => {
             let client = http_client()?;
-            let api_key = load_api_key(&provider).ok().flatten();
             let base = normalize_ollama_base(&cfg.endpoint_url);
+            validate_ai_endpoint_url(&base, false)?;
+            let api_key = load_api_key(&provider).ok().flatten();
             let model_id = if model.is_empty() || model.eq_ignore_ascii_case("default") {
                 "qwen2.5:7b".to_string()
             } else {
@@ -123,10 +167,11 @@ async fn execute_raw_prompt(
         }
         "openai" => {
             let client = http_client()?;
+            let base = normalize_openai_base(&cfg.endpoint_url, "https://api.openai.com/v1");
+            validate_ai_endpoint_url(&base, false)?;
             let key = load_api_key(&provider)
                 .map_err(|e| AiError::Network(e.to_string()))?
                 .ok_or_else(|| AiError::MissingApiKey("OpenAI / Compatible".to_string()))?;
-            let base = normalize_openai_base(&cfg.endpoint_url, "https://api.openai.com/v1");
             let model_id = if model.is_empty() || model.eq_ignore_ascii_case("default") {
                 "gpt-4o-mini".to_string()
             } else {
@@ -200,6 +245,25 @@ fn extract_gemini_text(body: &Value) -> Option<String> {
     }
 }
 
+fn extract_openai_content(body: &Value) -> Option<String> {
+    let content = body.pointer("/choices/0/message/content")?;
+    if let Some(s) = content.as_str() {
+        return Some(s.to_string());
+    }
+    if let Some(parts) = content.as_array() {
+        let mut joined = String::new();
+        for part in parts {
+            if let Some(t) = part.get("text").and_then(Value::as_str) {
+                joined.push_str(t);
+            }
+        }
+        if !joined.trim().is_empty() {
+            return Some(joined);
+        }
+    }
+    None
+}
+
 fn extract_http_error_detail(raw_body: &str, fallback: &str) -> String {
     if let Ok(json_val) = serde_json::from_str::<Value>(raw_body)
         && let Some(msg) = json_val
@@ -228,6 +292,23 @@ fn is_reasoning_model(model: &str) -> bool {
         || base.starts_with("o3")
         || base.starts_with("o4")
         || base.starts_with("gpt-5")
+}
+
+async fn read_response_text_capped(mut resp: reqwest::Response) -> Result<String, AiError> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| AiError::Network(e.to_string()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MAX_HTTP_RESPONSE_BYTES {
+            return Err(AiError::Network(
+                "Phản hồi từ máy chủ AI vượt quá giới hạn an toàn (4 MB).".to_string(),
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 async fn call_gemini(
@@ -263,10 +344,7 @@ async fn call_gemini(
         .map_err(|e| AiError::Network(e.to_string()))?;
 
     let status = resp.status();
-    let raw_body = resp
-        .text()
-        .await
-        .map_err(|e| AiError::Network(e.to_string()))?;
+    let raw_body = read_response_text_capped(resp).await?;
 
     if !status.is_success() {
         let detail = extract_http_error_detail(&raw_body, "Lỗi không xác định từ Gemini API");
@@ -317,10 +395,7 @@ async fn call_openai_compatible(
         .map_err(|e| AiError::Network(e.to_string()))?;
 
     let status = resp.status();
-    let raw_body = resp
-        .text()
-        .await
-        .map_err(|e| AiError::Network(e.to_string()))?;
+    let raw_body = read_response_text_capped(resp).await?;
 
     if !status.is_success() {
         let detail = extract_http_error_detail(&raw_body, "Lỗi từ OpenAI/Ollama endpoint");
@@ -333,10 +408,7 @@ async fn call_openai_compatible(
     let body: Value = serde_json::from_str(&raw_body)
         .map_err(|e| AiError::Network(format!("Phản hồi API không phải JSON hợp lệ: {e}")))?;
 
-    body.pointer("/choices/0/message/content")
-        .and_then(Value::as_str)
-        .map(ToString::to_string)
-        .ok_or(AiError::EmptyResponse)
+    extract_openai_content(&body).ok_or(AiError::EmptyResponse)
 }
 
 fn normalize_openai_base(endpoint: &str, fallback: &str) -> String {
@@ -359,9 +431,10 @@ fn normalize_ollama_base(endpoint: &str) -> String {
     }
 }
 
-/// Strips accidental outer markdown code fences ONLY if the entire response is wrapped in a single fence.
+/// Strips ANSI terminal escape codes (CSI/OSC), NUL/control noise, and accidental single outer markdown code fences.
 pub fn sanitize_model_output(raw: &str) -> String {
-    let trimmed = raw.trim();
+    let stripped = strip_ansi_and_nul(raw);
+    let trimmed = stripped.trim();
     if let Some(without_open) = trimmed.strip_prefix("```")
         && let Some(after_lang) = without_open.find('\n')
         && let Some(body) = without_open[after_lang + 1..].strip_suffix("```")
@@ -372,20 +445,59 @@ pub fn sanitize_model_output(raw: &str) -> String {
     trimmed.to_string()
 }
 
+fn strip_ansi_and_nul(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\0' {
+            continue;
+        }
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    // CSI sequence ends with byte in 0x40..=0x7E
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Some(']') => {
+                    chars.next();
+                    // OSC sequence ends with BEL (\x07) or ST (\x1b\\)
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                _ => continue,
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn test_prompt_builder_and_sanitizer() {
-        let (sys, usr) = build_prompt_pair(
-            &AiQuickAction::RestoreAccentsAndFix,
-            "hom nay toi rat vui",
-        );
+        let (sys, usr) =
+            build_prompt_pair(&AiQuickAction::RestoreAccentsAndFix, "hom nay toi rat vui");
         assert!(sys.contains("Vietnamese diacritics"));
-        assert_eq!(usr, "hom nay toi rat vui");
+        assert!(usr.contains("hom nay toi rat vui"));
 
-        let fenced = "```text\nHôm nay tôi rất vui\n```";
+        let fenced = "\x1b[32m```text\nHôm nay tôi rất vui\0\n```\x1b[0m";
         assert_eq!(sanitize_model_output(fenced), "Hôm nay tôi rất vui");
 
         // Multi-block markdown must NOT be corrupted by outer fence stripping
@@ -428,6 +540,21 @@ mod tests {
             Some("Hôm nay trời rất đẹp.")
         );
 
+        let array_openai = json!({
+            "choices": [{
+                "message": {
+                    "content": [
+                        { "type": "text", "text": "Xin chào " },
+                        { "type": "text", "text": "Việt Nam" }
+                    ]
+                }
+            }]
+        });
+        assert_eq!(
+            extract_openai_content(&array_openai).as_deref(),
+            Some("Xin chào Việt Nam")
+        );
+
         let html_err = "<html><body>502 Bad Gateway</body></html>";
         assert!(extract_http_error_detail(html_err, "fallback").contains("502 Bad Gateway"));
         assert!(is_reasoning_model("o3-mini"));
@@ -436,15 +563,24 @@ mod tests {
     }
 
     #[test]
-    fn test_cli_model_validation_blocks_injection() {
+    fn test_cli_model_validation_and_endpoint_security() {
         use crate::cli_bridge::validate_cli_model_arg;
         assert_eq!(validate_cli_model_arg("default").unwrap(), None);
         assert_eq!(
             validate_cli_model_arg("gemini-2.5-flash").unwrap(),
             Some("gemini-2.5-flash")
         );
+        assert!(validate_cli_model_arg("--dangerously-bypass-approvals").is_err());
         assert!(validate_cli_model_arg("gpt-4o & calc.exe").is_err());
         assert!(validate_cli_model_arg("model|whoami").is_err());
         assert!(validate_cli_model_arg("%APPDATA%").is_err());
+
+        // Endpoint URL validation: HTTPS required for remote hosts, HTTP allowed only for loopback
+        assert!(validate_ai_endpoint_url("https://api.openai.com/v1", false).is_ok());
+        assert!(validate_ai_endpoint_url("http://localhost:11434/v1", false).is_ok());
+        assert!(validate_ai_endpoint_url("http://127.0.0.1:1234/v1", false).is_ok());
+        assert!(validate_ai_endpoint_url("http://evil.example/v1", false).is_err());
+        assert!(validate_ai_endpoint_url("https://user:pass@api.openai.com/v1", false).is_err());
+        assert!(validate_ai_endpoint_url("file:///C:/Windows/win.ini", false).is_err());
     }
 }

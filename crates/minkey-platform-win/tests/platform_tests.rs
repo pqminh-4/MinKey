@@ -152,7 +152,10 @@ fn test_scheduled_task_xml_and_run_registry_parser() {
     assert!(xml_min.contains("<RunLevel>HighestAvailable</RunLevel>"));
     assert!(xml_min.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
     assert!(xml_min.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
-    assert!(xml_min.contains("<Command>C:\\Program Files\\MinKey &amp; Apps\\minkey-app.exe</Command>"));
+    assert!(xml_min.contains("<Priority>5</Priority>"));
+    assert!(xml_min.contains(
+        "<Command>&quot;C:\\Program Files\\MinKey &amp; Apps\\minkey-app.exe&quot;</Command>"
+    ));
     assert!(xml_min.contains("<Arguments>--minimized</Arguments>"));
 
     let xml_vis = minkey_platform_win::build_scheduled_task_xml(
@@ -227,4 +230,76 @@ fn test_hud_clamping_with_scaled_sizes() {
         let (cx, cy) = minkey_platform_win::clamp_hud_to_monitor_sized(999_999, 999_999, w, h);
         assert!(cx < 999_999 && cy < 999_999);
     }
+}
+
+#[test]
+fn test_v031_narrowed_autocomplete_security_and_self_window_bypass() {
+    use minkey_platform_win::{
+        AppInputRule, ForegroundAppInfo, PlatformEvent, PlatformSettings, SharedState,
+        is_exe_in_admin_protected_dir, quote_windows_arg,
+    };
+    use std::path::Path;
+
+    // 1. Narrowed `InjectionMode::Auto`: Omnibox -> AutocompleteSafe, web content -> FastAtomic, Excel -> AutocompleteSafe
+    assert_eq!(
+        InjectionMode::Auto.resolve_for_context("chrome.exe", true),
+        InjectionMode::AutocompleteSafe
+    );
+    assert_eq!(
+        InjectionMode::Auto.resolve_for_context("chrome.exe", false),
+        InjectionMode::FastAtomic
+    );
+    assert_eq!(
+        InjectionMode::Auto.resolve_for_context("excel.exe", false),
+        InjectionMode::AutocompleteSafe
+    );
+
+    // 2. Shift+Tab returns NavigationOrReset (never expands snippets!)
+    let shift = ModifierSnapshot {
+        shift: true,
+        ..Default::default()
+    };
+    assert_eq!(map_virtual_key(0x09, shift), MappedKey::NavigationOrReset);
+
+    // 3. `PlatformEvent::HookError { message }` serializes cleanly under internally-tagged `#[serde(tag = "type")]`
+    let ev = PlatformEvent::HookError {
+        message: "test".to_string(),
+    };
+    let json = serde_json::to_string(&ev).expect("HookError must serialize cleanly");
+    assert!(json.contains("\"type\":\"hook_error\""));
+    assert!(json.contains("\"message\":\"test\""));
+
+    // 4. Switching from a BypassHook app to MinKey's own window clears `bypassed_now` so Sandbox works!
+    let mut plat = PlatformSettings::default();
+    plat.per_app_rules
+        .insert("game.exe".to_string(), AppInputRule::BypassHook);
+    let state = SharedState::new(Default::default(), plat);
+    state.handle_foreground_app_change(ForegroundAppInfo {
+        hwnd: 100,
+        pid: 999_900,
+        exe_name: "game.exe".to_string(),
+        ..Default::default()
+    });
+    assert!(state.is_bypassed_for_current_app());
+    state.handle_foreground_app_change(ForegroundAppInfo {
+        hwnd: 200,
+        pid: std::process::id(),
+        exe_name: "minkey-app.exe".to_string(),
+        ..Default::default()
+    });
+    assert!(!state.is_bypassed_for_current_app());
+
+    // 5. Admin-protected dir verification & argument quoting
+    assert!(is_exe_in_admin_protected_dir(Path::new(
+        r"C:\Program Files\MinKey\minkey-app.exe"
+    )));
+    assert!(!is_exe_in_admin_protected_dir(Path::new(
+        r"C:\Users\QuocMinh\Downloads\MinKey_0.3.1_x64_portable.exe"
+    )));
+    assert_eq!(quote_windows_arg("--minimized").unwrap(), "--minimized");
+    assert_eq!(
+        quote_windows_arg(r#"C:\My Apps\a "b".exe"#).unwrap(),
+        r#""C:\My Apps\a \"b\".exe""#
+    );
+    assert!(quote_windows_arg("bad\0arg").is_err());
 }

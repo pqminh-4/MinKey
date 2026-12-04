@@ -26,6 +26,15 @@ const RULE_OPTIONS: Array<{ id: AppInputRule; label: string }> = [
   { id: "bypass_hook", label: "Ngắt Hook (Game / Raw)" },
 ];
 
+function extractNormalizedExeName(raw: string): string {
+  const unquoted = raw.trim().replace(/^["']+|["']+$/g, "");
+  if (!unquoted) return "";
+  const parts = unquoted.split(/[\\/]/);
+  const base = (parts[parts.length - 1] ?? "").trim().toLowerCase();
+  if (!base) return "";
+  return base.endsWith(".exe") ? base : `${base}.exe`;
+}
+
 export function PerAppPage({
   platform,
   recentApps,
@@ -37,28 +46,43 @@ export function PerAppPage({
   const setRuleForExe = (exe: string, rule: AppInputRule) => {
     const key = exe.trim().toLowerCase();
     if (!key) return;
-    const nextRules = { ...platform.per_app_rules, [key]: rule };
+    const nextRules: Record<string, AppInputRule> = {};
+    for (const [k, v] of Object.entries(platform.per_app_rules)) {
+      if (k.toLowerCase() !== key) {
+        nextRules[k] = v;
+      }
+    }
+    nextRules[key] = rule;
     onUpdatePlatform({ ...platform, per_app_rules: nextRules });
   };
 
   const removeRuleForExe = (exe: string) => {
-    const nextRules = { ...platform.per_app_rules };
-    delete nextRules[exe];
+    const targetLower = exe.trim().toLowerCase();
+    const nextRules: Record<string, AppInputRule> = {};
+    for (const [k, v] of Object.entries(platform.per_app_rules)) {
+      if (k.toLowerCase() !== targetLower) {
+        nextRules[k] = v;
+      }
+    }
     onUpdatePlatform({ ...platform, per_app_rules: nextRules });
   };
 
   const handleAddCustom = () => {
-    const cleaned = customExe.trim().toLowerCase();
-    if (!cleaned) return;
-    const exeName = cleaned.endsWith(".exe") ? cleaned : `${cleaned}.exe`;
+    const exeName = extractNormalizedExeName(customExe);
+    if (!exeName) return;
     setRuleForExe(exeName, "force_english");
     setCustomExe("");
   };
 
+  const ruleMapLower = new Map<string, AppInputRule>();
+  for (const [k, v] of Object.entries(platform.per_app_rules)) {
+    ruleMapLower.set(k.toLowerCase(), v);
+  }
+
   const allExeNames = Array.from(
     new Set([
-      ...Object.keys(platform.per_app_rules),
-      ...recentApps.map((a) => a.exe_name),
+      ...Array.from(ruleMapLower.keys()),
+      ...recentApps.map((a) => a.exe_name.toLowerCase()),
     ])
   ).filter(Boolean);
 
@@ -70,7 +94,7 @@ export function PerAppPage({
         rightSlot={
           <button
             type="button"
-            onClick={() => void minkeyApi.previewFloatingHud()}
+            onClick={() => void minkeyApi.previewFloatingHud().catch(() => {})}
             className="flex items-center gap-1.5 rounded-xl border border-cyan-400/35 bg-cyan-500/15 px-3 py-1.5 text-xs font-medium text-cyan-200 hover:bg-cyan-500/25 transition-colors cursor-pointer"
           >
             <Eye className="h-3.5 w-3.5" />
@@ -125,8 +149,8 @@ export function PerAppPage({
               value={customExe}
               onChange={(e) => setCustomExe(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && handleAddCustom()}
-              placeholder="Thêm tên tiến trình (vd: code.exe)"
-              className="w-56 rounded-lg border border-white/12 bg-black/35 px-3 py-1.5 font-mono text-xs text-white placeholder-slate-500 focus:border-cyan-400 focus:outline-none"
+              placeholder="Tên tiến trình hoặc đường dẫn .exe"
+              className="w-60 rounded-lg border border-white/12 bg-black/35 px-3 py-1.5 font-mono text-xs text-white placeholder-slate-500 focus:border-cyan-400 focus:outline-none"
             />
             <button
               type="button"
@@ -147,10 +171,13 @@ export function PerAppPage({
         ) : (
           <div className="space-y-2">
             {allExeNames.map((exe) => {
-              const info = recentApps.find((a) => a.exe_name === exe);
-              const iconUrl = appIcons[exe];
-              const rule = platform.per_app_rules[exe] ?? "remember_last";
-              const isExplicit = exe in platform.per_app_rules;
+              const info = recentApps.find(
+                (a) => a.exe_name.toLowerCase() === exe
+              );
+              const iconUrl =
+                appIcons[exe] ?? (info ? appIcons[info.exe_name] : undefined);
+              const rule = ruleMapLower.get(exe) ?? "remember_last";
+              const isExplicit = ruleMapLower.has(exe);
 
               return (
                 <div

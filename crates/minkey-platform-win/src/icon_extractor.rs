@@ -2,17 +2,21 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits,
-    ReleaseDC,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
 };
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
-use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
+use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DestroyIcon, DrawIconEx};
 use windows::core::PCWSTR;
+
+const MAX_ICON_CACHE_ENTRIES: usize = 128;
 
 static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
 
 /// Extracts the real 32x32 ARGB icon of an executable path (`exe_path`) on Windows
+/// (properly scaled on 125%–200% High-DPI displays via `DrawIconEx` and COM-safe)
 /// and returns a cached `data:image/png;base64,...` data URI for display in the UI.
 pub fn get_app_icon_data_url(exe_path: &str) -> Option<String> {
     if exe_path.is_empty() {
@@ -28,12 +32,35 @@ pub fn get_app_icon_data_url(exe_path: &str) -> Option<String> {
     let extracted = unsafe { extract_exe_icon_png_data_url(exe_path) };
 
     if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_ICON_CACHE_ENTRIES {
+            guard.clear();
+        }
         guard.insert(exe_path.to_string(), extracted.clone());
     }
     extracted
 }
 
+struct ScopedComInit(bool);
+
+impl ScopedComInit {
+    fn enter() -> Self {
+        let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+        Self(initialized)
+    }
+}
+
+impl Drop for ScopedComInit {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 unsafe fn extract_exe_icon_png_data_url(exe_path: &str) -> Option<String> {
+    // MSDN requires COM initialization before calling `SHGetFileInfoW`
+    let _com = ScopedComInit::enter();
+
     let wide_path: Vec<u16> = format!("{exe_path}\0").encode_utf16().collect();
     let mut shfi = SHFILEINFOW::default();
 
@@ -50,21 +77,13 @@ unsafe fn extract_exe_icon_png_data_url(exe_path: &str) -> Option<String> {
         return None;
     }
 
-    let mut icon_info = ICONINFO::default();
-    if unsafe { GetIconInfo(shfi.hIcon, &mut icon_info) }.is_err() {
-        unsafe {
-            let _ = DestroyIcon(shfi.hIcon);
-        }
-        return None;
-    }
-
-    const W: usize = 32;
-    const H: usize = 32;
-    let mut bmi = BITMAPINFO {
+    const W: i32 = 32;
+    const H: i32 = 32;
+    let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: W as i32,
-            biHeight: -(H as i32), // top-down
+            biWidth: W,
+            biHeight: -H, // top-down 32bpp BGRA
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
@@ -73,83 +92,65 @@ unsafe fn extract_exe_icon_png_data_url(exe_path: &str) -> Option<String> {
         ..Default::default()
     };
 
-    let mut bgra = vec![0u8; W * H * 4];
-    let mut mask_bgra = vec![0u8; W * H * 4];
-    let hdc = unsafe { GetDC(None) };
-    let scanlines = if !icon_info.hbmColor.is_invalid() {
-        unsafe {
-            GetDIBits(
-                hdc,
-                icon_info.hbmColor,
-                0,
-                H as u32,
-                Some(bgra.as_mut_ptr().cast()),
-                &mut bmi,
-                DIB_RGB_COLORS,
-            )
+    let screen_dc = unsafe { GetDC(None) };
+    let mem_dc = unsafe { CreateCompatibleDC(screen_dc) };
+    let mut bits_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+
+    // Render `HICON` through `DrawIconEx` into a 32x32 top-down DIBSection so 40/48/64px High-DPI
+    // icons are downscaled cleanly (never cropped!) AND legacy monochrome/24-bit masks are honored.
+    let rgba_opt = match unsafe {
+        CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
+    } {
+        Ok(dib) if !bits_ptr.is_null() => {
+            let px_count = (W * H) as usize;
+            let raw_bytes = unsafe { std::slice::from_raw_parts_mut(bits_ptr as *mut u8, px_count * 4) };
+            raw_bytes.fill(0);
+
+            let old_obj = unsafe { SelectObject(mem_dc, dib) };
+            let drew = unsafe { DrawIconEx(mem_dc, 0, 0, shfi.hIcon, W, H, 0, None, DI_NORMAL) }
+                .is_ok();
+
+            let out = if drew {
+                let (chunks, _) = raw_bytes.as_chunks::<4>();
+                let has_alpha = chunks.iter().any(|px| px[3] != 0);
+                let mut rgba = Vec::with_capacity(px_count * 4);
+                for &[b, g, r, a_raw] in chunks {
+                    let a = if has_alpha {
+                        a_raw
+                    } else if r != 0 || g != 0 || b != 0 {
+                        255
+                    } else {
+                        0
+                    };
+                    rgba.extend_from_slice(&[r, g, b, a]);
+                }
+                Some(rgba)
+            } else {
+                None
+            };
+
+            unsafe {
+                let _ = SelectObject(mem_dc, old_obj);
+                let _ = DeleteObject(dib);
+            }
+            out
         }
-    } else {
-        0
-    };
-    let mask_scanlines = if scanlines > 0 && !icon_info.hbmMask.is_invalid() {
-        let mut mask_bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: W as i32,
-                biHeight: -(H as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        unsafe {
-            GetDIBits(
-                hdc,
-                icon_info.hbmMask,
-                0,
-                H as u32,
-                Some(mask_bgra.as_mut_ptr().cast()),
-                &mut mask_bmi,
-                DIB_RGB_COLORS,
-            )
+        Ok(dib) => {
+            unsafe {
+                let _ = DeleteObject(dib);
+            }
+            None
         }
-    } else {
-        0
+        Err(_) => None,
     };
+
     unsafe {
-        let _ = ReleaseDC(None, hdc);
-        if !icon_info.hbmColor.is_invalid() {
-            let _ = DeleteObject(icon_info.hbmColor);
-        }
-        if !icon_info.hbmMask.is_invalid() {
-            let _ = DeleteObject(icon_info.hbmMask);
-        }
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(None, screen_dc);
         let _ = DestroyIcon(shfi.hIcon);
     }
 
-    if scanlines == 0 {
-        return None;
-    }
-
-    // Convert BGRA -> RGBA (on legacy 24-bit icons without an alpha channel, honor the 1-bit AND mask!)
-    let (px_chunks, _) = bgra.as_chunks::<4>();
-    let (mask_chunks, _) = mask_bgra.as_chunks::<4>();
-    let has_any_alpha = px_chunks.iter().any(|px| px[3] != 0);
-    let mut rgba = Vec::with_capacity(W * H * 4);
-    for (idx, &[b, g, r, a_raw]) in px_chunks.iter().enumerate() {
-        let a = if has_any_alpha {
-            a_raw
-        } else if mask_scanlines > 0 && mask_chunks[idx][0] != 0 {
-            // In Win32 AND mask bitmaps, white (`!= 0`) marks transparent background pixels
-            0
-        } else {
-            255
-        };
-        rgba.extend_from_slice(&[r, g, b, a]);
-    }
-
+    let rgba = rgba_opt?;
     let png_bytes = encode_uncompressed_png(W as u32, H as u32, &rgba);
     Some(format!("data:image/png;base64,{}", base64_encode(&png_bytes)))
 }
@@ -163,12 +164,11 @@ fn encode_uncompressed_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
         raw.extend_from_slice(&rgba[y * stride..(y + 1) * stride]);
     }
 
-    // Wrap `raw` inside a valid zlib stream with uncompressed DEFLATE block (`raw.len() == 4128 <= 65535`)
     let len = raw.len() as u16;
     let nlen = !len;
     let mut zlib_data = Vec::with_capacity(raw.len() + 11);
-    zlib_data.extend_from_slice(&[0x78, 0x01]); // zlib header (CM=8, CINFO=7, FCHECK)
-    zlib_data.push(0x01); // BFINAL=1, BTYPE=00 (stored)
+    zlib_data.extend_from_slice(&[0x78, 0x01]);
+    zlib_data.push(0x01);
     zlib_data.extend_from_slice(&len.to_le_bytes());
     zlib_data.extend_from_slice(&nlen.to_le_bytes());
     zlib_data.extend_from_slice(&raw);

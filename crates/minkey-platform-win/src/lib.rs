@@ -19,38 +19,47 @@ pub use app_watcher::{
     query_foreground_app,
 };
 pub use clipboard::{
-    clear_clipboard, has_non_text_clipboard_content, read_clipboard_text, write_clipboard_text,
+    ClipboardCacheRunner, clear_clipboard, has_non_text_clipboard_content,
+    read_cached_clipboard_text, read_clipboard_text, write_clipboard_text,
+    write_clipboard_text_transient,
 };
 pub use hook::HookRunner;
 pub use hud_overlay::{FloatingHudRunner, render_spatial_glass_hud};
 pub use icon_extractor::get_app_icon_data_url;
 pub use injector::{
-    InjectionMode, MINKEY_EXTRA_INFO, inject_replacement, is_autocomplete_heavy_app,
+    InjectionMode, MINKEY_EXTRA_INFO, inject_replacement, inject_replacement_with_context,
+    inject_unicode_text_direct, is_autocomplete_heavy_app, is_browser_app,
 };
 pub use inline_capture::{
     CapturedSelection, capture_inline_selection, commit_inline_replacement, refocus_window,
 };
 pub use single_instance::{SingleInstanceGuard, signal_existing_instance_open_dashboard};
 pub use startup::{
-    AutoStartStatus, build_scheduled_task_xml, is_auto_start_enabled, is_running_as_admin,
-    parse_run_registry_value, query_auto_start_status, request_relaunch_as_admin,
-    request_relaunch_as_admin_with_args, set_auto_start_configured, set_auto_start_enabled,
+    AutoStartStatus, build_scheduled_task_xml, can_use_elevated_auto_start,
+    current_windows_user_sid, is_auto_start_enabled, is_exe_in_admin_protected_dir,
+    is_running_as_admin, migrate_run_registry_if_pointing_to, open_url_unelevated,
+    parse_run_registry_value, query_auto_start_status, quote_windows_arg,
+    request_relaunch_as_admin, request_relaunch_as_admin_with_args, set_auto_start_configured,
+    set_auto_start_enabled, spawn_unelevated_process, system32_binary,
+    try_handle_autostart_helper_cli,
 };
 pub use state::{PlatformEvent, PlatformSettings, SharedState};
 pub use tray::{SystemTrayRunner, render_tray_badge_bgra};
 
 /// All-in-one Windows IME background service combining `WH_KEYBOARD_LL`, `AppWatcherRunner`,
-/// non-activating `FloatingHudRunner`, and optional native `SystemTrayRunner`.
+/// non-blocking `ClipboardCacheRunner`, non-activating `FloatingHudRunner`, and optional native `SystemTrayRunner`.
 pub struct PlatformService {
     state: Arc<SharedState>,
     hook: HookRunner,
     watcher: AppWatcherRunner,
+    clipboard_cache: ClipboardCacheRunner,
     hud: FloatingHudRunner,
     tray: Option<SystemTrayRunner>,
 }
 
 impl PlatformService {
     pub fn start(state: Arc<SharedState>, enable_native_tray: bool) -> Self {
+        let clipboard_cache = ClipboardCacheRunner::start();
         let watcher = AppWatcherRunner::start(Arc::clone(&state));
         let hud = FloatingHudRunner::start(Arc::clone(&state));
         let hook = HookRunner::start(Arc::clone(&state));
@@ -60,6 +69,7 @@ impl PlatformService {
             state,
             hook,
             watcher,
+            clipboard_cache,
             hud,
             tray,
         }
@@ -70,11 +80,13 @@ impl PlatformService {
     }
 
     pub fn shutdown(&mut self) {
+        // Always unhook `WH_KEYBOARD_LL` FIRST so keyboard input is never held hostage if any UI thread takes time to exit!
+        self.hook.stop();
         if let Some(mut t) = self.tray.take() {
             t.stop();
         }
         self.hud.stop();
         self.watcher.stop();
-        self.hook.stop();
+        self.clipboard_cache.stop();
     }
 }

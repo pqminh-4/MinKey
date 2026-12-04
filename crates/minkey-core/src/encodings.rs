@@ -61,18 +61,24 @@ pub fn apply_case_transform(input: &str, mode: TextCaseTransform) -> String {
             let mut out = String::with_capacity(input.len());
             let mut capitalize_next = true;
             for ch in input.chars() {
-                if ch.is_whitespace() || matches!(ch, '-' | '/' | '(' | '[' | '"') {
+                if ch.is_whitespace()
+                    || matches!(ch, '-' | '/' | '(' | '[' | '{' | '"' | '“' | '‘' | '«')
+                {
                     capitalize_next = true;
                     out.push(ch);
-                } else if capitalize_next {
-                    for u in ch.to_uppercase() {
-                        out.push(u);
+                } else if ch.is_alphabetic() {
+                    if capitalize_next {
+                        for u in ch.to_uppercase() {
+                            out.push(u);
+                        }
+                        capitalize_next = false;
+                    } else {
+                        for l in ch.to_lowercase() {
+                            out.push(l);
+                        }
                     }
-                    capitalize_next = false;
                 } else {
-                    for l in ch.to_lowercase() {
-                        out.push(l);
-                    }
+                    out.push(ch);
                 }
             }
             out
@@ -558,6 +564,9 @@ fn encode_cp1258(input: &str) -> String {
                     }
                 }
             }
+        } else if ch == '\u{20AB}' {
+            // Windows-1258 Vietnamese Đồng sign (`₫` -> 0xFE)
+            out.push('\u{00FE}');
         } else {
             out.push(ch);
         }
@@ -579,6 +588,11 @@ fn decode_cp1258(input: &str) -> String {
         }
         if c == '\u{00D0}' {
             out.push('Đ');
+            i += 1;
+            continue;
+        }
+        if c == '\u{00FE}' {
+            out.push('\u{20AB}');
             i += 1;
             continue;
         }

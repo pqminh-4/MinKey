@@ -1,9 +1,15 @@
-use std::fs;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::Duration;
 
 use minkey_core::{EngineConfig, InputMethod, SnippetEntry, SnippetStore, ToneStyle};
 use minkey_platform_win::PlatformSettings;
 use serde::{Deserialize, Serialize};
+
+static SAVE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// AI Inline Assistant configuration stored inside each profile.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,7 +137,8 @@ impl Default for PersistentStore {
 
 impl PersistentStore {
     pub fn config_file_path() -> PathBuf {
-        let mut base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+        // Never fall back to `.` (which for elevated Task Scheduler processes is `C:\Windows\System32`!)
+        let mut base = dirs::config_dir().unwrap_or_else(std::env::temp_dir);
         base.push("MinKey");
         let _ = fs::create_dir_all(&base);
         base.push("minkey_profiles.json");
@@ -144,28 +151,43 @@ impl PersistentStore {
     }
 
     pub fn load_from_path(path: &Path) -> Self {
-        if let Ok(raw) = fs::read_to_string(path) {
-            if let Ok(mut parsed) = serde_json::from_str::<Self>(&raw)
-                && !parsed.profiles.is_empty()
-            {
-                if !parsed
-                    .profiles
-                    .iter()
-                    .any(|p| p.id == parsed.active_profile_id)
+        match fs::read_to_string(path) {
+            Ok(raw) => {
+                if let Ok(mut parsed) = serde_json::from_str::<Self>(&raw)
+                    && !parsed.profiles.is_empty()
                 {
-                    parsed.active_profile_id = parsed.profiles[0].id.clone();
+                    if !parsed
+                        .profiles
+                        .iter()
+                        .any(|p| p.id == parsed.active_profile_id)
+                    {
+                        parsed.active_profile_id = parsed.profiles[0].id.clone();
+                    }
+                    if parsed.ui_theme != "light" {
+                        parsed.ui_theme = "dark".to_string();
+                    }
+                    return parsed;
                 }
-                return parsed;
+                // Never silently wipe a corrupted/unparseable user config: preserve a `.bak` copy first!
+                let ts = chrono::Local::now().timestamp();
+                let backup_name = format!("minkey_profiles.corrupt.{ts}.bak");
+                let backup_path = path.with_file_name(backup_name);
+                let _ = fs::copy(path, backup_path);
+                let store = Self::default();
+                let _ = store.save_to_path(path);
+                store
             }
-            // Never silently wipe a corrupted/unparseable user config: preserve a `.bak` copy first!
-            let ts = chrono::Local::now().timestamp();
-            let backup_name = format!("minkey_profiles.corrupt.{ts}.bak");
-            let backup_path = path.with_file_name(backup_name);
-            let _ = fs::copy(path, backup_path);
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                let store = Self::default();
+                let _ = store.save_to_path(path);
+                store
+            }
+            Err(_) => {
+                // Transient read failure (e.g., Antivirus / OneDrive sharing violation / ACL error):
+                // return defaults in memory WITHOUT clobbering the user's existing file on disk!
+                Self::default()
+            }
         }
-        let store = Self::default();
-        let _ = store.save_to_path(path);
-        store
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -177,11 +199,43 @@ impl PersistentStore {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let tmp_path = path.with_extension("json.tmp");
+        let seq = SAVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(
+            "{}.{}.{}.tmp",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("minkey_profiles.json"),
+            std::process::id(),
+            seq
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(&tmp_path, json).map_err(|e| e.to_string())?;
-        fs::rename(&tmp_path, path).map_err(|e| e.to_string())?;
-        Ok(())
+        {
+            let mut file = File::create(&tmp_path).map_err(|e| e.to_string())?;
+            file.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
+            // Flush to disk before atomic rename so power loss / crash never truncates config
+            file.sync_all().map_err(|e| e.to_string())?;
+        }
+
+        // Retry briefly on Windows transient sharing violations (Antivirus / Explorer / Cloud sync)
+        let mut last_err = None;
+        for attempt in 0..4 {
+            match fs::rename(&tmp_path, path) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 3 {
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                }
+            }
+        }
+
+        let _ = fs::remove_file(&tmp_path);
+        Err(last_err
+            .map(|e| format!("Không thể lưu tệp cấu hình: {e}"))
+            .unwrap_or_else(|| "Không thể lưu tệp cấu hình.".to_string()))
     }
 
     pub fn active_profile(&self) -> &UserProfile {
@@ -207,10 +261,8 @@ mod tests {
 
     #[test]
     fn test_serde_default_forward_compat_and_corrupt_backup() {
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "minkey_cfg_test_{}",
-            std::process::id()
-        ));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("minkey_cfg_test_{}", std::process::id()));
         let _ = fs::create_dir_all(&tmp_dir);
 
         // 1. Minimal legacy JSON missing optional fields must deserialize cleanly via #[serde(default)]
@@ -249,6 +301,13 @@ mod tests {
                     .starts_with("minkey_profiles.corrupt.")
             });
         assert!(has_bak, "Corrupted config must produce a .bak backup");
+
+        // 3. Passing a directory path (non-NotFound read error) must NOT overwrite or corrupt it
+        let dir_path = tmp_dir.join("not_a_file");
+        fs::create_dir_all(&dir_path).unwrap();
+        let fallback = PersistentStore::load_from_path(&dir_path);
+        assert!(!fallback.profiles.is_empty());
+        assert!(dir_path.is_dir());
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

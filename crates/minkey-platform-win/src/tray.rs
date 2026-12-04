@@ -1,5 +1,6 @@
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::sync::{Arc, RwLock, mpsc};
+use std::sync::{Arc, OnceLock, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 
 use minkey_core::{InputMethod, ToneStyle};
@@ -8,10 +9,11 @@ use windows::Win32::Graphics::Gdi::{
     ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS, CreateBitmap,
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH,
     DIB_RGB_COLORS, DT_CENTER, DT_NOCLIP, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC,
-    DeleteObject, DrawTextW, FF_DONTCARE, FW_BOLD, GetDC, OUT_TT_PRECIS, ReleaseDC, SelectObject,
-    SetBkMode, SetTextColor, TRANSPARENT,
+    DeleteObject, DrawTextW, EnumFontFamiliesExW, FF_DONTCARE, FW_BOLD, GetDC, LOGFONTW,
+    OUT_TT_PRECIS, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
@@ -19,11 +21,11 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetMessageW, HICON, ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
-    MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu,
-    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_DESTROY, WM_LBUTTONDBLCLK,
-    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    GetMessageW, HICON, ICONINFO, KillTimer, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu,
+    TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CANCELMODE,
+    WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 use windows::core::PCWSTR;
 
@@ -37,6 +39,8 @@ const WM_TRAY_SHUTDOWN: u32 = WM_APP + 103;
 const WM_TRAY_REBUILD: u32 = WM_APP + 105;
 const WM_TRAY_BALLOON: u32 = WM_APP + 106;
 const TRAY_ICON_ID: u32 = 1;
+const TRAY_CLICK_TIMER_ID: usize = 10;
+const TRAY_RETRY_ADD_TIMER_ID: usize = 11;
 
 // Menu command IDs
 const CMD_TOGGLE_VI: usize = 1001;
@@ -56,6 +60,13 @@ const CMD_QUIT: usize = 1099;
 static GLOBAL_TRAY_STATE: RwLock<Option<Arc<SharedState>>> = RwLock::new(None);
 static PENDING_UPDATE_INFO: RwLock<Option<(String, String)>> = RwLock::new(None);
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static HAS_SEGOE_VARIABLE_DISPLAY: OnceLock<bool> = OnceLock::new();
+
+thread_local! {
+    static TRAY_CURRENT_ICON: RefCell<Option<HICON>> = const { RefCell::new(None) };
+    static TRAY_ICON_ADDED: RefCell<bool> = const { RefCell::new(false) };
+    static TRAY_SUPPRESS_NEXT_LUP: RefCell<bool> = const { RefCell::new(false) };
+}
 
 /// Runs the native Win32 System Tray icon (`V` / `E` Aurora badge) and right-click quick menu.
 pub struct SystemTrayRunner {
@@ -105,20 +116,31 @@ impl SystemTrayRunner {
                                 }
                             }
                         }
-                        PlatformEvent::UpdateAvailableNotification { version, summary } => {
+                        PlatformEvent::UpdateAvailableNotification {
+                            version,
+                            summary,
+                            silent,
+                        } => {
                             if let Ok(mut slot) = PENDING_UPDATE_INFO.write() {
                                 *slot = Some((version, summary));
                             }
-                            let raw = hwnd_for_events.load(Ordering::SeqCst);
-                            if raw != 0 {
-                                unsafe {
-                                    let _ = PostMessageW(
-                                        HWND(raw as *mut core::ffi::c_void),
-                                        WM_TRAY_BALLOON,
-                                        WPARAM(0),
-                                        LPARAM(0),
-                                    );
+                            if !silent {
+                                let raw = hwnd_for_events.load(Ordering::SeqCst);
+                                if raw != 0 {
+                                    unsafe {
+                                        let _ = PostMessageW(
+                                            HWND(raw as *mut core::ffi::c_void),
+                                            WM_TRAY_BALLOON,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                    }
                                 }
+                            }
+                        }
+                        PlatformEvent::UpdateNotificationCleared => {
+                            if let Ok(mut slot) = PENDING_UPDATE_INFO.write() {
+                                *slot = None;
                             }
                         }
                         _ => {}
@@ -169,43 +191,41 @@ impl SystemTrayRunner {
 
                 hwnd_clone.store(hwnd.0 as isize, Ordering::SeqCst);
 
-                // Allow standard-user Desktop shortcut clicks to wake up an elevated Admin MinKey Dashboard!
+                // Allow Medium-integrity processes (Desktop shortcut clicks AND Explorer `TaskbarCreated`
+                // broadcasts on boot/Explorer restart) to reach High-integrity elevated MinKey!
                 let _ = ChangeWindowMessageFilterEx(
                     hwnd,
                     WM_TRAY_OPEN_DASHBOARD_EXTERNAL,
                     MSGFLT_ALLOW,
                     None,
                 );
+                if taskbar_msg != 0 {
+                    let _ = ChangeWindowMessageFilterEx(hwnd, taskbar_msg, MSGFLT_ALLOW, None);
+                }
 
-                let mut current_icon = add_or_update_tray_icon(hwnd, &state, true, None);
+                // Initial add (with retry timer if Explorer's taskbar isn't ready yet during Admin logon!)
+                let added = refresh_tray_icon_in_tls(hwnd, &state, true);
+                if !added {
+                    let _ = SetTimer(hwnd, TRAY_RETRY_ADD_TIMER_ID, 1500, None);
+                }
                 let _ = ready_tx.send(());
 
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-                    if msg.message == WM_TRAY_REFRESH {
-                        current_icon = add_or_update_tray_icon(hwnd, &state, false, current_icon);
-                        continue;
-                    }
-                    if msg.message == WM_TRAY_REBUILD {
-                        current_icon = add_or_update_tray_icon(hwnd, &state, true, current_icon);
-                        continue;
-                    }
-                    if msg.message == WM_TRAY_BALLOON {
-                        show_update_balloon(hwnd);
-                        continue;
-                    }
-                    if msg.message == WM_TRAY_SHUTDOWN {
-                        break;
-                    }
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
 
+                let _ = KillTimer(hwnd, TRAY_CLICK_TIMER_ID);
+                let _ = KillTimer(hwnd, TRAY_RETRY_ADD_TIMER_ID);
                 remove_tray_icon(hwnd);
-                if let Some(ic) = current_icon {
-                    let _ = DestroyIcon(ic);
-                }
-                let _ = DestroyWindow(hwnd);
+                TRAY_CURRENT_ICON.with(|cell| {
+                    if let Some(ic) = cell.borrow_mut().take() {
+                        let _ = DestroyIcon(ic);
+                    }
+                });
+                TRAY_ICON_ADDED.with(|c| *c.borrow_mut() = false);
+                let _ = UnregisterClassW(PCWSTR(class_name.as_ptr()), hinstance);
                 stopped_clone.store(true, Ordering::SeqCst);
             })
             .expect("failed to spawn minkey-system-tray");
@@ -231,13 +251,11 @@ impl SystemTrayRunner {
         }
         let raw = self.hwnd_raw.swap(0, Ordering::SeqCst);
         if raw != 0 {
+            let hwnd = HWND(raw as *mut core::ffi::c_void);
             unsafe {
-                let _ = PostMessageW(
-                    HWND(raw as *mut core::ffi::c_void),
-                    WM_TRAY_SHUTDOWN,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
+                // Cancel any open `TrackPopupMenu` modal loop FIRST so `WM_TRAY_SHUTDOWN` never deadlocks!
+                let _ = PostMessageW(hwnd, WM_CANCELMODE, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(hwnd, WM_TRAY_SHUTDOWN, WPARAM(0), LPARAM(0));
             }
         }
         if let Some(h) = self.join_handle.take() {
@@ -245,6 +263,9 @@ impl SystemTrayRunner {
         }
         if let Ok(mut slot) = GLOBAL_TRAY_STATE.write() {
             *slot = None;
+        }
+        if let Ok(mut upd) = PENDING_UPDATE_INFO.write() {
+            *upd = None;
         }
     }
 }
@@ -255,12 +276,37 @@ impl Drop for SystemTrayRunner {
     }
 }
 
+fn truncate_utf16_no_split_surrogate(s: &str, max_units: usize) -> Vec<u16> {
+    let mut out = Vec::with_capacity(max_units.min(s.len()));
+    let mut buf = [0u16; 2];
+    for ch in s.chars() {
+        let encoded = ch.encode_utf16(&mut buf);
+        if out.len() + encoded.len() > max_units {
+            break;
+        }
+        out.extend_from_slice(encoded);
+    }
+    out
+}
+
+unsafe fn refresh_tray_icon_in_tls(hwnd: HWND, state: &SharedState, force_add: bool) -> bool {
+    let old_icon = TRAY_CURRENT_ICON.with(|cell| cell.borrow_mut().take());
+    let already_added = TRAY_ICON_ADDED.with(|c| *c.borrow());
+    let (new_icon, ok) =
+        unsafe { add_or_update_tray_icon(hwnd, state, force_add || !already_added, old_icon) };
+    TRAY_CURRENT_ICON.with(|cell| *cell.borrow_mut() = new_icon);
+    if ok {
+        TRAY_ICON_ADDED.with(|c| *c.borrow_mut() = true);
+    }
+    ok
+}
+
 unsafe fn add_or_update_tray_icon(
     hwnd: HWND,
     state: &SharedState,
     is_initial_add: bool,
     old_icon: Option<HICON>,
-) -> Option<HICON> {
+) -> (Option<HICON>, bool) {
     let cfg = state.engine_config();
     let new_icon = unsafe { create_badge_hicon(cfg.vietnamese_enabled) };
 
@@ -287,17 +333,24 @@ unsafe fn add_or_update_tray_icon(
         ..Default::default()
     };
 
-    let tip_utf16: Vec<u16> = mode_str.encode_utf16().take(127).collect();
+    let tip_utf16 = truncate_utf16_no_split_surrogate(&mode_str, 127);
     nid.szTip[..tip_utf16.len()].copy_from_slice(&tip_utf16);
 
-    unsafe {
-        let _ = Shell_NotifyIconW(if is_initial_add { NIM_ADD } else { NIM_MODIFY }, &nid);
+    let ok = unsafe {
+        let primary = Shell_NotifyIconW(if is_initial_add { NIM_ADD } else { NIM_MODIFY }, &nid).as_bool();
+        let final_ok = if !primary && !is_initial_add {
+            // If `NIM_MODIFY` failed (e.g. Explorer restarted or initial add missed), seamlessly fall back to `NIM_ADD`!
+            Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
+        } else {
+            primary
+        };
         if let Some(old) = old_icon {
             let _ = DestroyIcon(old);
         }
-    }
+        final_ok
+    };
 
-    new_icon
+    (new_icon, ok)
 }
 
 unsafe fn show_update_balloon(hwnd: HWND) {
@@ -325,10 +378,10 @@ unsafe fn show_update_balloon(hwnd: HWND) {
         ..Default::default()
     };
 
-    let title_u16: Vec<u16> = title.encode_utf16().take(63).collect();
+    let title_u16 = truncate_utf16_no_split_surrogate(&title, 63);
     nid.szInfoTitle[..title_u16.len()].copy_from_slice(&title_u16);
 
-    let body_u16: Vec<u16> = body.encode_utf16().take(255).collect();
+    let body_u16 = truncate_utf16_no_split_surrogate(&body, 255);
     nid.szInfo[..body_u16.len()].copy_from_slice(&body_u16);
 
     unsafe {
@@ -363,6 +416,61 @@ unsafe extern "system" fn tray_wnd_proc(
     }
 
     match msg {
+        WM_TRAY_REFRESH => {
+            if let Some(state) = GLOBAL_TRAY_STATE.read().ok().and_then(|g| g.as_ref().cloned()) {
+                let ok = unsafe { refresh_tray_icon_in_tls(hwnd, &state, false) };
+                if !ok {
+                    unsafe {
+                        let _ = SetTimer(hwnd, TRAY_RETRY_ADD_TIMER_ID, 1500, None);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TRAY_REBUILD => {
+            if let Some(state) = GLOBAL_TRAY_STATE.read().ok().and_then(|g| g.as_ref().cloned()) {
+                let ok = unsafe { refresh_tray_icon_in_tls(hwnd, &state, true) };
+                if ok {
+                    unsafe {
+                        let _ = KillTimer(hwnd, TRAY_RETRY_ADD_TIMER_ID);
+                    }
+                } else {
+                    unsafe {
+                        let _ = SetTimer(hwnd, TRAY_RETRY_ADD_TIMER_ID, 1500, None);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TRAY_BALLOON => {
+            unsafe { show_update_balloon(hwnd) };
+            LRESULT(0)
+        }
+        WM_TRAY_SHUTDOWN => {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TRAY_CLICK_TIMER_ID {
+                unsafe {
+                    let _ = KillTimer(hwnd, TRAY_CLICK_TIMER_ID);
+                }
+                if let Some(state) = GLOBAL_TRAY_STATE.read().ok().and_then(|g| g.as_ref().cloned())
+                {
+                    state.toggle_vietnamese_mode();
+                }
+            } else if wparam.0 == TRAY_RETRY_ADD_TIMER_ID
+                && let Some(state) = GLOBAL_TRAY_STATE.read().ok().and_then(|g| g.as_ref().cloned())
+                && unsafe { refresh_tray_icon_in_tls(hwnd, &state, true) }
+            {
+                unsafe {
+                    let _ = KillTimer(hwnd, TRAY_RETRY_ADD_TIMER_ID);
+                }
+            }
+            LRESULT(0)
+        }
         WM_TRAY_OPEN_DASHBOARD_EXTERNAL => {
             if let Ok(guard) = GLOBAL_TRAY_STATE.read()
                 && let Some(state) = guard.as_ref()
@@ -381,10 +489,26 @@ unsafe extern "system" fn tray_wnd_proc(
             if let Some(state) = state_opt {
                 match mouse_msg {
                     WM_LBUTTONUP => {
-                        // Single left click toggles VI <-> EN immediately!
-                        state.toggle_vietnamese_mode();
+                        // Suppress the trailing `WM_LBUTTONUP` right after `WM_LBUTTONDBLCLK`, and
+                        // debounce single-click toggle by `GetDoubleClickTime()` so double-clicking
+                        // to open Dashboard never toggles VI/EN twice!
+                        let suppressed = TRAY_SUPPRESS_NEXT_LUP.with(|c| {
+                            let v = *c.borrow();
+                            *c.borrow_mut() = false;
+                            v
+                        });
+                        if !suppressed {
+                            let dbl_ms = unsafe { GetDoubleClickTime() }.clamp(180, 400);
+                            unsafe {
+                                let _ = SetTimer(hwnd, TRAY_CLICK_TIMER_ID, dbl_ms, None);
+                            }
+                        }
                     }
                     WM_LBUTTONDBLCLK => {
+                        unsafe {
+                            let _ = KillTimer(hwnd, TRAY_CLICK_TIMER_ID);
+                        }
+                        TRAY_SUPPRESS_NEXT_LUP.with(|c| *c.borrow_mut() = true);
                         state.emit(PlatformEvent::RequestOpenDashboard);
                     }
                     WM_RBUTTONUP => {
@@ -787,9 +911,14 @@ unsafe fn rasterize_tray_glyph_alpha(text: &str, hi_size: i32) -> Vec<f32> {
 
     let old_bm = unsafe { SelectObject(mem_dc, hbm) };
     let font_h = -((hi_size as f32 * 0.62).round() as i32);
-    let mut face_wide: Vec<u16> = "Segoe UI Variable Display\0".encode_utf16().collect();
+    let face_name = if is_segoe_variable_installed() {
+        "Segoe UI Variable Display\0"
+    } else {
+        "Segoe UI\0"
+    };
+    let face_wide: Vec<u16> = face_name.encode_utf16().collect();
     let hfont = unsafe {
-        let f = CreateFontW(
+        CreateFontW(
             font_h,
             0,
             0,
@@ -804,28 +933,7 @@ unsafe fn rasterize_tray_glyph_alpha(text: &str, hi_size: i32) -> Vec<f32> {
             ANTIALIASED_QUALITY.0 as u32,
             (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
             PCWSTR(face_wide.as_ptr()),
-        );
-        if f.is_invalid() {
-            face_wide = "Segoe UI\0".encode_utf16().collect();
-            CreateFontW(
-                font_h,
-                0,
-                0,
-                0,
-                FW_BOLD.0 as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET.0 as u32,
-                OUT_TT_PRECIS.0 as u32,
-                CLIP_DEFAULT_PRECIS.0 as u32,
-                ANTIALIASED_QUALITY.0 as u32,
-                (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-                PCWSTR(face_wide.as_ptr()),
-            )
-        } else {
-            f
-        }
+        )
     };
 
     let old_font = unsafe { SelectObject(mem_dc, hfont) };
@@ -925,4 +1033,43 @@ unsafe fn create_badge_hicon(vietnamese: bool) -> Option<HICON> {
         }
     }
     hicon
+}
+
+pub(crate) fn is_segoe_variable_installed() -> bool {
+    *HAS_SEGOE_VARIABLE_DISPLAY.get_or_init(|| unsafe {
+        extern "system" fn enum_cb(
+            _lf: *const LOGFONTW,
+            _tm: *const TEXTMETRICW,
+            _font_type: u32,
+            lparam: LPARAM,
+        ) -> i32 {
+            let found = lparam.0 as *mut bool;
+            if !found.is_null() {
+                unsafe {
+                    *found = true;
+                }
+            }
+            0 // stop enumeration on first match
+        }
+
+        let mut lf = LOGFONTW {
+            lfCharSet: DEFAULT_CHARSET,
+            ..Default::default()
+        };
+        let face: Vec<u16> = "Segoe UI Variable Display\0".encode_utf16().collect();
+        let copy_len = face.len().min(lf.lfFaceName.len());
+        lf.lfFaceName[..copy_len].copy_from_slice(&face[..copy_len]);
+
+        let mut found = false;
+        let hdc = GetDC(None);
+        let _ = EnumFontFamiliesExW(
+            hdc,
+            &lf,
+            Some(enum_cb),
+            LPARAM((&mut found as *mut bool) as isize),
+            0,
+        );
+        let _ = ReleaseDC(None, hdc);
+        found
+    })
 }

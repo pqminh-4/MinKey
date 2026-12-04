@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Bot,
   Check,
@@ -30,7 +30,7 @@ import type {
 
 interface AiAssistantPageProps {
   ai: AiAssistantConfig;
-  onUpdateAi: (ai: AiAssistantConfig) => void;
+  onUpdateAi: (ai: AiAssistantConfig) => Promise<void>;
   onSnapshotUpdated: (snap: AppSnapshot) => void;
 }
 
@@ -133,39 +133,91 @@ export function AiAssistantPage({
     ok: boolean;
     text: string;
   } | null>(null);
+
   const debounceTimerRef = useRef<number | null>(null);
+  const aiRef = useRef(ai);
+  const modelDraftRef = useRef(modelDraft);
+  const endpointDraftRef = useRef(endpointDraft);
+  const dirtyRef = useRef(false);
+
+  aiRef.current = ai;
+  modelDraftRef.current = modelDraft;
+  endpointDraftRef.current = endpointDraft;
 
   useEffect(() => {
     setModelDraft(ai.model);
     setEndpointDraft(ai.endpoint_url);
+    dirtyRef.current = false;
   }, [ai.provider, ai.model, ai.endpoint_url]);
+
+  const persistAi = useCallback(
+    async (nextCfg: AiAssistantConfig) => {
+      try {
+        await onUpdateAi(nextCfg);
+      } catch (err) {
+        setStatusBanner({ ok: false, text: String(err) });
+      }
+    },
+    [onUpdateAi]
+  );
+
+  const flushAiFieldSave = useCallback(async () => {
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    const latestAi = aiRef.current;
+    const nextModel = modelDraftRef.current;
+    const nextEndpoint = endpointDraftRef.current;
+    if (
+      dirtyRef.current &&
+      (nextModel !== latestAi.model || nextEndpoint !== latestAi.endpoint_url)
+    ) {
+      dirtyRef.current = false;
+      await persistAi({
+        ...latestAi,
+        model: nextModel,
+        endpoint_url: nextEndpoint,
+      });
+    }
+  }, [persistAi]);
 
   useEffect(() => {
     return () => {
       if (debounceTimerRef.current !== null) {
         window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      if (dirtyRef.current) {
+        const latestAi = aiRef.current;
+        const nextModel = modelDraftRef.current;
+        const nextEndpoint = endpointDraftRef.current;
+        if (
+          nextModel !== latestAi.model ||
+          nextEndpoint !== latestAi.endpoint_url
+        ) {
+          dirtyRef.current = false;
+          void onUpdateAi({
+            ...latestAi,
+            model: nextModel,
+            endpoint_url: nextEndpoint,
+          }).catch(() => {});
+        }
       }
     };
-  }, []);
+  }, [onUpdateAi]);
 
   const scheduleAiFieldSave = (nextModel: string, nextEndpoint: string) => {
+    dirtyRef.current = true;
+    modelDraftRef.current = nextModel;
+    endpointDraftRef.current = nextEndpoint;
     if (debounceTimerRef.current !== null) {
       window.clearTimeout(debounceTimerRef.current);
     }
     debounceTimerRef.current = window.setTimeout(() => {
       debounceTimerRef.current = null;
-      onUpdateAi({ ...ai, model: nextModel, endpoint_url: nextEndpoint });
+      void flushAiFieldSave();
     }, 400);
-  };
-
-  const flushAiFieldSave = () => {
-    if (debounceTimerRef.current !== null) {
-      window.clearTimeout(debounceTimerRef.current);
-      debounceTimerRef.current = null;
-    }
-    if (modelDraft !== ai.model || endpointDraft !== ai.endpoint_url) {
-      onUpdateAi({ ...ai, model: modelDraft, endpoint_url: endpointDraft });
-    }
   };
 
   const selectProvider = (
@@ -177,13 +229,14 @@ export function AiAssistantPage({
       window.clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
     }
+    dirtyRef.current = false;
     setStatusBanner(null);
     setApiKeyDraft("");
     setModelDraft(modelDefault);
-    const nextEndpoint = endpointDefault ?? ai.endpoint_url;
+    const nextEndpoint = endpointDefault ?? aiRef.current.endpoint_url;
     setEndpointDraft(nextEndpoint);
-    onUpdateAi({
-      ...ai,
+    void persistAi({
+      ...aiRef.current,
       provider: providerId,
       model: modelDefault,
       endpoint_url: nextEndpoint,
@@ -191,8 +244,12 @@ export function AiAssistantPage({
   };
 
   const refreshCliStatus = async () => {
-    const st = await minkeyApi.getCliLoginStatus();
-    setCliStatus(st);
+    try {
+      const st = await minkeyApi.getCliLoginStatus();
+      setCliStatus(st);
+    } catch {
+      // Ignore transient CLI detection error
+    }
   };
 
   useEffect(() => {
@@ -235,6 +292,7 @@ export function AiAssistantPage({
     setTesting(true);
     setStatusBanner(null);
     try {
+      await flushAiFieldSave();
       const res = await minkeyApi.testAiConnection();
       setStatusBanner({
         ok: true,
@@ -265,11 +323,15 @@ export function AiAssistantPage({
           <button
             type="button"
             onClick={() =>
-              void minkeyApi.openAiCommandBar(
-                "hom nay chung ta ra mat bo go tieng viet MinKey the he moi cuc ky muot ma"
-              )
+              void minkeyApi
+                .openAiCommandBar(
+                  "hom nay chung ta ra mat bo go tieng viet MinKey the he moi cuc ky muot ma"
+                )
+                .catch((err) =>
+                  setStatusBanner({ ok: false, text: String(err) })
+                )
             }
-            className="flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-indigo-500 to-cyan-500 px-3.5 py-1.5 text-xs font-semibold text-white shadow-[0_0_16px_rgba(6,182,212,0.3)] hover:opacity-95 cursor-pointer"
+            className="btn-cta-primary flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-indigo-500 to-cyan-500 px-3.5 py-1.5 text-xs font-semibold text-white shadow-[0_0_16px_rgba(6,182,212,0.3)] hover:opacity-95 cursor-pointer"
           >
             <Play className="h-3.5 w-3.5" />
             <span>Mở thử AI Command Bar</span>
@@ -293,7 +355,14 @@ export function AiAssistantPage({
       <GlassCard className="space-y-4">
         <GlassToggle
           checked={ai.enabled}
-          onChange={(next) => onUpdateAi({ ...ai, enabled: next })}
+          onChange={(next) =>
+            void persistAi({
+              ...aiRef.current,
+              model: modelDraftRef.current,
+              endpoint_url: endpointDraftRef.current,
+              enabled: next,
+            })
+          }
           label={`Kích hoạt Phím tắt AI Toàn cục (${ai.hotkey_label})`}
           description="Bôi đen bất kỳ đoạn văn bản nào và bấm Ctrl + Shift + Space để gọi trợ lý AI tức thì."
           badge="Live"
@@ -374,7 +443,7 @@ export function AiAssistantPage({
                       setStatusBanner({ ok: false, text: String(err) });
                     }
                   }}
-                  className="flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-indigo-500 to-cyan-500 px-4 py-2 text-xs font-semibold text-white shadow-[0_0_16px_rgba(6,182,212,0.3)] hover:opacity-95 cursor-pointer"
+                  className="btn-cta-primary flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-indigo-500 to-cyan-500 px-4 py-2 text-xs font-semibold text-white shadow-[0_0_16px_rgba(6,182,212,0.3)] hover:opacity-95 cursor-pointer"
                 >
                   <ExternalLink className="h-3.5 w-3.5" />
                   <span>
@@ -447,13 +516,13 @@ export function AiAssistantPage({
                     await minkeyApi.launchCliLogin(ai.provider);
                     setStatusBanner({
                       ok: true,
-                      text: "Đã mở cửa sổ PowerShell đăng nhập. Sau khi đăng nhập xong trên trình duyệt, hãy bấm 'Kiểm tra kết nối'!",
+                      text: "Đã mở cửa sổ PowerShell đăng nhập (Standard User). Sau khi đăng nhập xong trên trình duyệt, hãy bấm 'Kiểm tra kết nối'!",
                     });
                   } catch (err) {
                     setStatusBanner({ ok: false, text: String(err) });
                   }
                 }}
-                className="flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-indigo-500 to-cyan-500 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
+                className="btn-cta-primary flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-indigo-500 to-cyan-500 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
               >
                 <LogIn className="h-3.5 w-3.5" />
                 <span>
@@ -541,7 +610,7 @@ export function AiAssistantPage({
                       setModelDraft(val);
                       scheduleAiFieldSave(val, endpointDraft);
                     }}
-                    onBlur={flushAiFieldSave}
+                    onBlur={() => void flushAiFieldSave()}
                     className="w-full rounded-xl border border-white/12 bg-black/35 pl-9 pr-3 py-2 font-mono text-xs text-white focus:border-cyan-400 focus:outline-none"
                   />
                 </div>
@@ -549,7 +618,7 @@ export function AiAssistantPage({
 
               <div>
                 <label className="block text-[11px] text-slate-400 mb-1">
-                  Endpoint URL (Ollama / Custom Proxy)
+                  Endpoint URL (Ollama / Custom HTTPS Proxy)
                 </label>
                 <div className="relative">
                   <Globe className="absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-400" />
@@ -561,7 +630,7 @@ export function AiAssistantPage({
                       setEndpointDraft(val);
                       scheduleAiFieldSave(modelDraft, val);
                     }}
-                    onBlur={flushAiFieldSave}
+                    onBlur={() => void flushAiFieldSave()}
                     placeholder="Để trống dùng Endpoint chính thức"
                     className="w-full rounded-xl border border-white/12 bg-black/35 pl-9 pr-3 py-2 font-mono text-xs text-white placeholder-slate-500 focus:border-cyan-400 focus:outline-none"
                   />

@@ -9,6 +9,7 @@ Generates:
   5. WiX MSI 24-bit BMP branding (`wix-dialog.bmp` 493x312, `wix-banner.bmp` 493x58)
 """
 
+import json
 import struct
 from io import BytesIO
 from pathlib import Path
@@ -17,6 +18,15 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 ROOT = Path(__file__).resolve().parent.parent
 SRC_MASTER = ROOT / "scripts" / "minkey-master-source.png"
 ICONS_DIR = ROOT / "src-tauri" / "icons"
+TAURI_CONF = ROOT / "src-tauri" / "tauri.conf.json"
+
+
+def read_app_version() -> str:
+    data = json.loads(TAURI_CONF.read_text(encoding="utf-8"))
+    ver = str(data.get("version", "")).strip()
+    if not ver:
+        raise ValueError(f"Missing 'version' in {TAURI_CONF}")
+    return ver
 
 
 def build_squircle_mask(size: int, pad_ratio: float = 0.055, exponent: float = 4.6) -> Image.Image:
@@ -139,7 +149,7 @@ def make_aurora_backdrop(w: int, h: int) -> Image.Image:
     return img
 
 
-def generate_installer_bmps(master_icon: Image.Image) -> None:
+def generate_installer_bmps(master_icon: Image.Image, app_version: str) -> None:
     f_title = load_font(True, 20)
     f_sub = load_font(False, 11)
     f_small_bold = load_font(True, 11)
@@ -161,7 +171,7 @@ def generate_installer_bmps(master_icon: Image.Image) -> None:
     author = "by Quốc Minh"
     au_w = d.textlength(author, font=f_small_bold)
     d.text(((164 - au_w) / 2, 262), author, fill=(224, 231, 255, 255), font=f_small_bold)
-    ver = "v0.2.0 · Rust + Tauri v2"
+    ver = f"v{app_version} · Rust + Tauri v2"
     v_w = d.textlength(ver, font=f_tiny)
     d.text(((164 - v_w) / 2, 282), ver, fill=(148, 163, 184, 220), font=f_tiny)
     # Subtle right accent hairline
@@ -195,8 +205,10 @@ def generate_installer_bmps(master_icon: Image.Image) -> None:
 
 
 def main() -> None:
-    assert SRC_MASTER.is_file(), f"Missing master source image: {SRC_MASTER}"
+    if not SRC_MASTER.is_file():
+        raise FileNotFoundError(f"Missing master source image: {SRC_MASTER}")
     ICONS_DIR.mkdir(parents=True, exist_ok=True)
+    app_version = read_app_version()
 
     master = render_master_squircle(SRC_MASTER, size=1024)
     master.save(ICONS_DIR / "app-icon-master.png", format="PNG", optimize=True)
@@ -206,8 +218,8 @@ def main() -> None:
     master.resize((32, 32), Image.Resampling.LANCZOS).save(ICONS_DIR / "32x32.png", format="PNG", optimize=True)
 
     save_multi_size_ico(master, ICONS_DIR / "icon.ico")
-    generate_installer_bmps(master)
-    print("Generated all MinKey icon & installer assets successfully!")
+    generate_installer_bmps(master, app_version)
+    print(f"Generated all MinKey v{app_version} icon & installer assets successfully!")
 
 
 if __name__ == "__main__":

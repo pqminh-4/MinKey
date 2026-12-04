@@ -2,20 +2,16 @@ pub mod config_store;
 pub mod updater;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
 use std::thread;
 
 use config_store::{AiAssistantConfig, PersistentStore, UserProfile};
-use updater::{
-    GITHUB_RELEASES_URL, UpdateInfo, UpdaterState, check_for_update_core,
-    install_pending_update_core, normalize_version_tag, spawn_background_update_scheduler,
-};
 use minkey_ai::{
     AiExecutionResult, AiQuickAction, AiRuntimeConfig, CliLoginStatus,
     build_web_companion_prompt, build_web_companion_url, delete_api_key, detect_cli_status,
     has_api_key, launch_cli_login_terminal, run_inline_action, save_api_key,
-    test_provider_connection,
+    test_provider_connection, validate_ai_endpoint_url,
 };
 use minkey_core::{
     Charset, Engine, EngineConfig, SnippetEntry, SnippetStore, SyllableBreakdown,
@@ -23,21 +19,32 @@ use minkey_core::{
 };
 use minkey_platform_win::{
     AutoStartStatus, CapturedSelection, ForegroundAppInfo, PlatformEvent, PlatformService,
-    PlatformSettings, SharedState, SingleInstanceGuard, capture_inline_selection,
-    clamp_hud_to_monitor_sized, commit_inline_replacement, get_app_icon_data_url,
-    get_monitor_dpi_at_point, is_running_as_admin, query_auto_start_status,
-    query_caret_or_cursor_point, read_clipboard_text, refocus_window, request_relaunch_as_admin,
-    request_relaunch_as_admin_with_args, set_auto_start_configured,
-    signal_existing_instance_open_dashboard, write_clipboard_text,
+    PlatformSettings, SharedState, SingleInstanceGuard, can_use_elevated_auto_start,
+    capture_inline_selection, clamp_hud_to_monitor_sized, commit_inline_replacement,
+    get_app_icon_data_url, get_monitor_dpi_at_point, is_running_as_admin, open_url_unelevated,
+    query_auto_start_status, query_caret_or_cursor_point, read_clipboard_text, refocus_window,
+    request_relaunch_as_admin, request_relaunch_as_admin_with_args, set_auto_start_configured,
+    signal_existing_instance_open_dashboard, try_handle_autostart_helper_cli, write_clipboard_text,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, RunEvent, State, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder, WindowEvent,
 };
+use updater::{
+    GITHUB_RELEASES_URL, UpdateInfo, UpdaterState, check_for_update_core,
+    cleanup_old_portable_exe, install_pending_update_core, is_portable_runtime,
+    normalize_version_tag, spawn_background_update_scheduler,
+};
 
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static AI_CAPTURE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static WEB_AI_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static CACHED_IS_ADMIN: OnceLock<bool> = OnceLock::new();
+static PROFILE_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const MAX_PROFILES: usize = 32;
+const MAX_PROFILE_NAME_CHARS: usize = 64;
 
 fn cached_is_admin() -> bool {
     *CACHED_IS_ADMIN.get_or_init(is_running_as_admin)
@@ -48,21 +55,52 @@ pub struct AppManagedState {
     pub store: Mutex<PersistentStore>,
     pub pending_ai_capture: Mutex<CapturedSelection>,
     pub auto_start_cache: Mutex<AutoStartStatus>,
+    pub api_key_cache: Mutex<HashMap<String, bool>>,
     pub updater: UpdaterState,
     pub single_instance: Mutex<Option<SingleInstanceGuard>>,
-    pub service: Mutex<PlatformService>,
+    pub service: Mutex<Option<PlatformService>>,
 }
 
 /// Cleanly stops keyboard hooks, HUD, System Tray, and releases the single-instance mutex
-/// right before the signed NSIS/MSI updater installer overwrites `minkey-app.exe`.
+/// ONLY AFTER Ed25519 signature verification passes (right before installer/portable handoff or relaunch).
 pub fn prepare_for_installer_exit(app: &AppHandle) {
     QUIT_REQUESTED.store(true, Ordering::SeqCst);
     if let Some(st) = app.try_state::<AppManagedState>() {
-        if let Ok(mut svc) = st.service.lock() {
+        if let Some(mut svc) = st
+            .service
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
             svc.shutdown();
         }
-        if let Ok(mut guard) = st.single_instance.lock() {
-            let _ = guard.take();
+        let _ = st
+            .single_instance
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+    }
+}
+
+/// Restores the IME daemon (`PlatformService` + `SingleInstanceGuard`) if `update.install()` or
+/// Portable handoff failed (e.g., user declined UAC prompt on MSI/NSIS) so MinKey never bricks!
+pub fn recover_after_failed_install(app: &AppHandle) {
+    QUIT_REQUESTED.store(false, Ordering::SeqCst);
+    if let Some(st) = app.try_state::<AppManagedState>() {
+        {
+            let mut si = st
+                .single_instance
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if si.is_none() {
+                *si = SingleInstanceGuard::try_acquire_with_signal(false, false);
+            }
+        }
+        {
+            let mut svc_slot = st.service.lock().unwrap_or_else(|p| p.into_inner());
+            if svc_slot.is_none() {
+                *svc_slot = Some(PlatformService::start(Arc::clone(&st.shared), true));
+            }
         }
     }
 }
@@ -72,6 +110,30 @@ fn lock_store(managed: &AppManagedState) -> MutexGuard<'_, PersistentStore> {
         .store
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn cached_has_api_key(managed: &AppManagedState, provider: &str) -> bool {
+    if !matches!(provider, "gemini" | "openai" | "ollama") {
+        return false;
+    }
+    let mut cache = managed
+        .api_key_cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(&val) = cache.get(provider) {
+        return val;
+    }
+    let present = has_api_key(provider);
+    cache.insert(provider.to_string(), present);
+    present
+}
+
+fn set_cached_api_key(managed: &AppManagedState, provider: &str, present: bool) {
+    let mut cache = managed
+        .api_key_cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    cache.insert(provider.trim().to_ascii_lowercase(), present);
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,12 +150,15 @@ pub struct AppSnapshot {
     pub eco_ram_mode: bool,
     pub ui_theme: String,
     pub is_admin: bool,
+    pub is_portable: bool,
+    pub can_use_elevated_auto_start: bool,
     pub auto_start_enabled: bool,
     pub auto_start_elevated: bool,
     pub start_minimized_to_tray: bool,
     pub auto_elevate_admin: bool,
     pub auto_check_updates: bool,
     pub pending_update: Option<UpdateInfo>,
+    pub open_update_modal_requested: bool,
     pub engine: EngineConfig,
     pub platform: PlatformSettings,
     pub snippets: Vec<SnippetEntry>,
@@ -109,7 +174,13 @@ pub struct SandboxInspection {
     pub last_word_breakdown: Option<SyllableBreakdown>,
 }
 
-fn build_snapshot(managed: &AppManagedState) -> AppSnapshot {
+fn is_self_exe_name(exe: &str) -> bool {
+    let lower = exe.to_ascii_lowercase();
+    matches!(lower.as_str(), "minkey-app.exe" | "minkey.exe")
+        || (lower.starts_with("minkey_") && lower.ends_with("_portable.exe"))
+}
+
+fn build_snapshot(managed: &AppManagedState, consume_open_modal: bool) -> AppSnapshot {
     let (
         active_profile_id,
         profiles,
@@ -147,17 +218,13 @@ fn build_snapshot(managed: &AppManagedState) -> AppSnapshot {
         .unwrap_or_else(|p| p.into_inner())
         .clone();
 
-    ai.has_api_key = if matches!(ai.provider.as_str(), "gemini" | "openai" | "ollama") {
-        has_api_key(&ai.provider)
-    } else {
-        false
-    };
+    ai.has_api_key = cached_has_api_key(managed, &ai.provider);
 
     let recent_apps: Vec<ForegroundAppInfo> = managed
         .shared
         .recent_apps()
         .into_iter()
-        .filter(|a| !matches!(a.exe_name.as_str(), "minkey-app.exe" | "minkey.exe"))
+        .filter(|a| a.pid != std::process::id() && !is_self_exe_name(&a.exe_name))
         .collect();
 
     let mut app_icons = HashMap::new();
@@ -167,6 +234,12 @@ fn build_snapshot(managed: &AppManagedState) -> AppSnapshot {
         }
     }
 
+    let open_update_modal_requested = if consume_open_modal {
+        managed.updater.take_open_modal_request()
+    } else {
+        false
+    };
+
     AppSnapshot {
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         active_profile_id,
@@ -174,12 +247,15 @@ fn build_snapshot(managed: &AppManagedState) -> AppSnapshot {
         eco_ram_mode,
         ui_theme,
         is_admin: cached_is_admin(),
+        is_portable: is_portable_runtime(),
+        can_use_elevated_auto_start: can_use_elevated_auto_start(),
         auto_start_enabled: auto_start_status.enabled,
         auto_start_elevated: auto_start_status.elevated_task,
         start_minimized_to_tray,
         auto_elevate_admin,
         auto_check_updates,
         pending_update: managed.updater.current_info(),
+        open_update_modal_requested,
         engine: managed.shared.engine_config(),
         platform: managed.shared.platform_settings(),
         snippets: managed.shared.snippets(),
@@ -192,29 +268,33 @@ fn build_snapshot(managed: &AppManagedState) -> AppSnapshot {
 
 #[tauri::command]
 fn get_app_snapshot(state: State<'_, AppManagedState>) -> AppSnapshot {
-    build_snapshot(&state)
+    build_snapshot(&state, true)
 }
 
 #[tauri::command]
 fn set_vietnamese_enabled(enabled: bool, state: State<'_, AppManagedState>) -> AppSnapshot {
-    state.shared.set_vietnamese_mode(enabled);
     {
         let mut store = lock_store(&state);
         store.active_profile_mut().engine.vietnamese_enabled = enabled;
-        let _ = store.save();
+        if let Err(err) = store.save() {
+            eprintln!("[MinKey] save error in set_vietnamese_enabled: {err}");
+        }
     }
-    build_snapshot(&state)
+    state.shared.set_vietnamese_mode(enabled);
+    build_snapshot(&state, false)
 }
 
 #[tauri::command]
 fn update_engine_config(config: EngineConfig, state: State<'_, AppManagedState>) -> AppSnapshot {
-    state.shared.update_engine_config(config.clone());
     {
         let mut store = lock_store(&state);
-        store.active_profile_mut().engine = config;
-        let _ = store.save();
+        store.active_profile_mut().engine = config.clone();
+        if let Err(err) = store.save() {
+            eprintln!("[MinKey] save error in update_engine_config: {err}");
+        }
     }
-    build_snapshot(&state)
+    state.shared.update_engine_config(config);
+    build_snapshot(&state, false)
 }
 
 #[tauri::command]
@@ -222,24 +302,33 @@ fn update_platform_settings(
     settings: PlatformSettings,
     state: State<'_, AppManagedState>,
 ) -> AppSnapshot {
-    state.shared.update_platform_settings(settings.clone());
     {
         let mut store = lock_store(&state);
-        store.active_profile_mut().platform = settings;
-        let _ = store.save();
+        store.active_profile_mut().platform = settings.clone();
+        if let Err(err) = store.save() {
+            eprintln!("[MinKey] save error in update_platform_settings: {err}");
+        }
     }
-    build_snapshot(&state)
+    state.shared.update_platform_settings(settings);
+    build_snapshot(&state, false)
 }
 
 #[tauri::command]
-fn update_ai_settings(ai: AiAssistantConfig, state: State<'_, AppManagedState>) -> AppSnapshot {
-    state.shared.set_ai_hotkey_enabled(ai.enabled);
+fn update_ai_settings(
+    ai: AiAssistantConfig,
+    state: State<'_, AppManagedState>,
+) -> Result<AppSnapshot, String> {
+    if matches!(ai.provider.as_str(), "openai" | "ollama") && !ai.endpoint_url.trim().is_empty() {
+        validate_ai_endpoint_url(&ai.endpoint_url, true).map_err(|e| e.to_string())?;
+    }
+    let enabled = ai.enabled;
     {
         let mut store = lock_store(&state);
         store.active_profile_mut().ai = ai;
-        let _ = store.save();
+        store.save()?;
     }
-    build_snapshot(&state)
+    state.shared.set_ai_hotkey_enabled(enabled);
+    Ok(build_snapshot(&state, false))
 }
 
 #[tauri::command]
@@ -258,7 +347,9 @@ fn set_app_preferences(
         let mut store = lock_store(&state);
         store.eco_ram_mode = eco_ram_mode;
         store.ui_theme = normalized_theme.clone();
-        let _ = store.save();
+        if let Err(err) = store.save() {
+            eprintln!("[MinKey] save error in set_app_preferences: {err}");
+        }
     }
     if let Some(win) = app.get_webview_window("dashboard") {
         apply_glass_vibrancy(&win, &normalized_theme);
@@ -266,7 +357,9 @@ fn set_app_preferences(
     if let Some(win) = app.get_webview_window("ai-bar") {
         apply_glass_vibrancy(&win, &normalized_theme);
     }
-    build_snapshot(&state)
+    // Notify any open secondary windows (e.g. `ai-bar`) so their DOM theme syncs instantaneously!
+    let _ = app.emit("minkey://theme-changed", &normalized_theme);
+    build_snapshot(&state, false)
 }
 
 #[tauri::command]
@@ -276,32 +369,38 @@ fn read_system_clipboard() -> String {
 
 #[tauri::command]
 fn upsert_snippet(entry: SnippetEntry, state: State<'_, AppManagedState>) -> AppSnapshot {
-    let mut store_snippets = SnippetStore::new();
-    store_snippets.set_entries(state.shared.snippets());
-    store_snippets.upsert(entry);
-    let updated = store_snippets.entries().to_vec();
-    state.shared.set_snippets(updated.clone());
-
-    if let Ok(mut store) = state.store.lock() {
-        store.active_profile_mut().snippets = updated;
-        let _ = store.save();
-    }
-    build_snapshot(&state)
+    let updated = {
+        let mut store = lock_store(&state);
+        let mut store_snippets = SnippetStore::new();
+        store_snippets.set_entries(store.active_profile().snippets.clone());
+        store_snippets.upsert(entry);
+        let entries = store_snippets.entries().to_vec();
+        store.active_profile_mut().snippets = entries.clone();
+        if let Err(err) = store.save() {
+            eprintln!("[MinKey] save error in upsert_snippet: {err}");
+        }
+        entries
+    };
+    state.shared.set_snippets(updated);
+    build_snapshot(&state, false)
 }
 
 #[tauri::command]
 fn delete_snippet(trigger: String, state: State<'_, AppManagedState>) -> AppSnapshot {
-    let mut store_snippets = SnippetStore::new();
-    store_snippets.set_entries(state.shared.snippets());
-    store_snippets.remove(&trigger);
-    let updated = store_snippets.entries().to_vec();
-    state.shared.set_snippets(updated.clone());
-
-    if let Ok(mut store) = state.store.lock() {
-        store.active_profile_mut().snippets = updated;
-        let _ = store.save();
-    }
-    build_snapshot(&state)
+    let updated = {
+        let mut store = lock_store(&state);
+        let mut store_snippets = SnippetStore::new();
+        store_snippets.set_entries(store.active_profile().snippets.clone());
+        store_snippets.remove(&trigger);
+        let entries = store_snippets.entries().to_vec();
+        store.active_profile_mut().snippets = entries.clone();
+        if let Err(err) = store.save() {
+            eprintln!("[MinKey] save error in delete_snippet: {err}");
+        }
+        entries
+    };
+    state.shared.set_snippets(updated);
+    build_snapshot(&state, false)
 }
 
 #[tauri::command]
@@ -309,17 +408,18 @@ fn import_unikey_macros(
     content: String,
     state: State<'_, AppManagedState>,
 ) -> Result<(usize, AppSnapshot), String> {
-    let mut store_snippets = SnippetStore::new();
-    store_snippets.set_entries(state.shared.snippets());
-    let imported_count = store_snippets.import_unikey_format(&content);
-    let updated = store_snippets.entries().to_vec();
-    state.shared.set_snippets(updated.clone());
-
-    if let Ok(mut store) = state.store.lock() {
-        store.active_profile_mut().snippets = updated;
+    let (imported_count, updated) = {
+        let mut store = lock_store(&state);
+        let mut store_snippets = SnippetStore::new();
+        store_snippets.set_entries(store.active_profile().snippets.clone());
+        let count = store_snippets.import_unikey_format(&content);
+        let entries = store_snippets.entries().to_vec();
+        store.active_profile_mut().snippets = entries.clone();
         store.save()?;
-    }
-    Ok((imported_count, build_snapshot(&state)))
+        (count, entries)
+    };
+    state.shared.set_snippets(updated);
+    Ok((imported_count, build_snapshot(&state, false)))
 }
 
 #[tauri::command]
@@ -349,7 +449,6 @@ fn inspect_sandbox_word(word: String, state: State<'_, AppManagedState>) -> Sand
     let mut feed_engine = Engine::new(cfg.clone());
     let rendered = feed_engine.feed_str(&word);
 
-    // Inspect the last active word (empty if user just typed trailing whitespace)
     let last_word_breakdown = if word.chars().last().is_none_or(char::is_whitespace) {
         None
     } else if let Some(last_tok) = word.split_whitespace().last() {
@@ -376,32 +475,40 @@ fn switch_profile(profile_id: String, state: State<'_, AppManagedState>) -> AppS
         let mut store = lock_store(&state);
         if let Some(profile) = store.profiles.iter().find(|p| p.id == profile_id).cloned() {
             store.active_profile_id = profile_id;
-            let _ = store.save();
+            if let Err(err) = store.save() {
+                eprintln!("[MinKey] save error in switch_profile: {err}");
+            }
             Some(profile)
         } else {
             None
         }
     };
-    // Update `shared` AFTER releasing `store` lock to maintain strict lock ordering!
     if let Some(profile) = switched {
         state.shared.update_engine_config(profile.engine);
         state.shared.update_platform_settings(profile.platform);
         state.shared.set_snippets(profile.snippets);
         state.shared.set_ai_hotkey_enabled(profile.ai.enabled);
     }
-    build_snapshot(&state)
+    build_snapshot(&state, false)
 }
 
 #[tauri::command]
-fn create_profile(name: String, state: State<'_, AppManagedState>) -> AppSnapshot {
-    let trimmed = name.trim();
-    if !trimmed.is_empty() {
+fn create_profile(name: String, state: State<'_, AppManagedState>) -> Result<AppSnapshot, String> {
+    let trimmed: String = name.trim().chars().take(MAX_PROFILE_NAME_CHARS).collect();
+    if trimmed.is_empty() {
+        return Err("Tên hồ sơ không được để trống.".to_string());
+    }
+    {
         let mut store = lock_store(&state);
-        let id = format!("profile_{}", chrono::Local::now().timestamp_millis());
+        if store.profiles.len() >= MAX_PROFILES {
+            return Err(format!("Đã đạt giới hạn tối đa {MAX_PROFILES} hồ sơ."));
+        }
+        let seq = PROFILE_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+        let id = format!("profile_{}_{}", chrono::Local::now().timestamp_millis(), seq);
         let current = store.active_profile().clone();
         let new_profile = UserProfile {
             id: id.clone(),
-            name: trimmed.to_string(),
+            name: trimmed,
             engine: current.engine.clone(),
             platform: current.platform.clone(),
             snippets: current.snippets.clone(),
@@ -409,9 +516,9 @@ fn create_profile(name: String, state: State<'_, AppManagedState>) -> AppSnapsho
         };
         store.profiles.push(new_profile);
         store.active_profile_id = id;
-        let _ = store.save();
+        store.save()?;
     }
-    build_snapshot(&state)
+    Ok(build_snapshot(&state, false))
 }
 
 #[tauri::command]
@@ -427,7 +534,9 @@ fn delete_profile(profile_id: String, state: State<'_, AppManagedState>) -> AppS
             } else {
                 None
             };
-            let _ = store.save();
+            if let Err(err) = store.save() {
+                eprintln!("[MinKey] save error in delete_profile: {err}");
+            }
             next_active
         } else {
             None
@@ -439,7 +548,7 @@ fn delete_profile(profile_id: String, state: State<'_, AppManagedState>) -> AppS
         state.shared.set_snippets(fallback.snippets);
         state.shared.set_ai_hotkey_enabled(fallback.ai.enabled);
     }
-    build_snapshot(&state)
+    build_snapshot(&state, false)
 }
 
 #[tauri::command]
@@ -450,6 +559,7 @@ fn export_backup_json(state: State<'_, AppManagedState>) -> Result<String, Strin
 
 #[tauri::command]
 fn import_backup_json(
+    app: AppHandle,
     json_content: String,
     state: State<'_, AppManagedState>,
 ) -> Result<AppSnapshot, String> {
@@ -458,6 +568,42 @@ fn import_backup_json(
     if parsed.profiles.is_empty() {
         return Err("File cấu hình không chứa hồ sơ nào.".to_string());
     }
+    parsed.profiles.truncate(MAX_PROFILES);
+
+    // Security & integrity sanitization on imported backups:
+    // 1. Strip custom `endpoint_url` on `openai` profiles to prevent silent OpenAI API Key exfiltration
+    //    when importing a community-shared JSON backup!
+    // 2. Validate any `ollama` endpoint URL (must be https:// or loopback http://).
+    // 3. Sanitize profile IDs, names, and theme value.
+    let mut seen_ids = std::collections::HashSet::new();
+    for (idx, profile) in parsed.profiles.iter_mut().enumerate() {
+        profile.name = profile
+            .name
+            .trim()
+            .chars()
+            .take(MAX_PROFILE_NAME_CHARS)
+            .collect();
+        if profile.name.is_empty() {
+            profile.name = format!("Hồ sơ {}", idx + 1);
+        }
+        if profile.id.trim().is_empty() || !seen_ids.insert(profile.id.clone()) {
+            profile.id = format!("imported_profile_{}", idx + 1);
+            seen_ids.insert(profile.id.clone());
+        }
+        if profile.ai.provider.eq_ignore_ascii_case("openai")
+            || (!profile.ai.endpoint_url.trim().is_empty()
+                && validate_ai_endpoint_url(&profile.ai.endpoint_url, true).is_err())
+        {
+            profile.ai.endpoint_url.clear();
+        }
+    }
+
+    parsed.ui_theme = if parsed.ui_theme == "light" {
+        "light".to_string()
+    } else {
+        "dark".to_string()
+    };
+
     if !parsed
         .profiles
         .iter()
@@ -466,11 +612,14 @@ fn import_backup_json(
         parsed.active_profile_id = parsed.profiles[0].id.clone();
     }
 
-    let active = {
+    let (active, imported_theme) = {
         let mut store = lock_store(&state);
+        // Preserve local OS privilege/auto-start preferences rather than letting an untrusted backup flip them
+        parsed.auto_elevate_admin = store.auto_elevate_admin;
+        parsed.start_minimized_to_tray = store.start_minimized_to_tray;
         *store = parsed;
         store.save()?;
-        store.active_profile().clone()
+        (store.active_profile().clone(), store.ui_theme.clone())
     };
 
     state.shared.update_engine_config(active.engine);
@@ -478,7 +627,15 @@ fn import_backup_json(
     state.shared.set_snippets(active.snippets);
     state.shared.set_ai_hotkey_enabled(active.ai.enabled);
 
-    Ok(build_snapshot(&state))
+    if let Some(win) = app.get_webview_window("dashboard") {
+        apply_glass_vibrancy(&win, &imported_theme);
+    }
+    if let Some(win) = app.get_webview_window("ai-bar") {
+        apply_glass_vibrancy(&win, &imported_theme);
+    }
+    let _ = app.emit("minkey://theme-changed", &imported_theme);
+
+    Ok(build_snapshot(&state, false))
 }
 
 #[tauri::command]
@@ -500,7 +657,9 @@ async fn set_auto_start(
 ) -> Result<AppSnapshot, String> {
     let (auto_elevate, start_minimized) = {
         let store = lock_store(&state);
-        (store.auto_elevate_admin, store.start_minimized_to_tray)
+        // Only try elevated Task Scheduler if binary is in an Admin-protected directory (Program Files)
+        let effective_elevate = store.auto_elevate_admin && can_use_elevated_auto_start();
+        (effective_elevate, store.start_minimized_to_tray)
     };
 
     let status = tauri::async_runtime::spawn_blocking(move || {
@@ -514,7 +673,7 @@ async fn set_auto_start(
         .lock()
         .unwrap_or_else(|p| p.into_inner()) = status;
 
-    Ok(build_snapshot(&state))
+    Ok(build_snapshot(&state, false))
 }
 
 #[tauri::command]
@@ -523,15 +682,12 @@ async fn set_startup_preferences(
     auto_elevate_admin: bool,
     state: State<'_, AppManagedState>,
 ) -> Result<AppSnapshot, String> {
-    let was_auto_start = state
-        .auto_start_cache
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .enabled;
+    // Query LIVE OS auto-start status (not stale boot-time cache!)
+    let live_status = tauri::async_runtime::spawn_blocking(query_auto_start_status)
+        .await
+        .map_err(|e| format!("Lỗi kiểm tra trạng thái tự khởi động: {e}"))?;
 
-    // If auto-start is already active, immediately re-sync Windows Task Scheduler / Registry first
-    // so if the user cancels UAC while toggling Admin auto-start, we report the error cleanly.
-    if was_auto_start {
+    if live_status.enabled {
         let updated_status = tauri::async_runtime::spawn_blocking(move || {
             set_auto_start_configured(true, auto_elevate_admin, start_minimized_to_tray)
         })
@@ -542,16 +698,21 @@ async fn set_startup_preferences(
             .auto_start_cache
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = updated_status;
+    } else {
+        *state
+            .auto_start_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = live_status;
     }
 
     {
         let mut store = lock_store(&state);
         store.start_minimized_to_tray = start_minimized_to_tray;
         store.auto_elevate_admin = auto_elevate_admin;
-        let _ = store.save();
+        store.save()?;
     }
 
-    Ok(build_snapshot(&state))
+    Ok(build_snapshot(&state, false))
 }
 
 #[tauri::command]
@@ -573,10 +734,14 @@ fn skip_update_version(version: String, state: State<'_, AppManagedState>) -> Ap
     if !norm.is_empty() {
         let mut store = lock_store(&state);
         store.skipped_update_version = Some(norm);
-        let _ = store.save();
+        if let Err(err) = store.save() {
+            eprintln!("[MinKey] save error in skip_update_version: {err}");
+        }
     }
     state.updater.clear_pending();
-    build_snapshot(&state)
+    // Remove the stale "Cập nhật lên MinKey v..." item from the native Windows System Tray menu!
+    state.shared.emit(PlatformEvent::UpdateNotificationCleared);
+    build_snapshot(&state, false)
 }
 
 #[tauri::command]
@@ -584,36 +749,23 @@ fn set_auto_check_updates(enabled: bool, state: State<'_, AppManagedState>) -> A
     {
         let mut store = lock_store(&state);
         store.auto_check_updates = enabled;
-        let _ = store.save();
+        if let Err(err) = store.save() {
+            eprintln!("[MinKey] save error in set_auto_check_updates: {err}");
+        }
     }
-    build_snapshot(&state)
+    build_snapshot(&state, false)
 }
 
 #[tauri::command]
 fn open_releases_page() -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        std::process::Command::new("cmd.exe")
-            .args(["/C", "start", "", GITHUB_RELEASES_URL])
-            .creation_flags(0x0800_0000)
-            .spawn()
-            .map_err(|e| format!("Không thể mở trình duyệt tới GitHub Releases: {e}"))?;
-        Ok(())
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Err("Chỉ hỗ trợ mở trình duyệt tự động trên Windows.".to_string())
-    }
+    open_url_unelevated(GITHUB_RELEASES_URL)
 }
 
 #[tauri::command]
-fn relaunch_admin(app: AppHandle, state: State<'_, AppManagedState>) -> Result<(), String> {
+fn relaunch_admin(app: AppHandle) -> Result<(), String> {
     request_relaunch_as_admin()?;
-    QUIT_REQUESTED.store(true, Ordering::SeqCst);
-    if let Ok(mut svc) = state.service.lock() {
-        svc.shutdown();
-    }
+    // Release SingleInstanceGuard, hook, HUD, and Tray cleanly BEFORE exiting so the elevated child acquires immediately!
+    prepare_for_installer_exit(&app);
     app.exit(0);
     Ok(())
 }
@@ -625,16 +777,12 @@ fn preview_floating_hud(state: State<'_, AppManagedState>) {
     state.shared.emit(PlatformEvent::ModeChanged {
         vietnamese_enabled: vi,
         app_exe: "preview".to_string(),
-        hud_point: pt,
+        hud_point: Some(pt),
     });
 }
 
 fn current_ai_runtime_config(state: &AppManagedState) -> AiRuntimeConfig {
-    let ai = state
-        .store
-        .lock()
-        .map(|s| s.active_profile().ai.clone())
-        .unwrap_or_default();
+    let ai = lock_store(state).active_profile().ai.clone();
     AiRuntimeConfig {
         provider: ai.provider,
         model: ai.model,
@@ -649,7 +797,8 @@ fn save_ai_api_key(
     state: State<'_, AppManagedState>,
 ) -> Result<AppSnapshot, String> {
     save_api_key(&provider, &api_key).map_err(|e| e.to_string())?;
-    Ok(build_snapshot(&state))
+    set_cached_api_key(&state, &provider, !api_key.trim().is_empty());
+    Ok(build_snapshot(&state, false))
 }
 
 #[tauri::command]
@@ -658,7 +807,8 @@ fn delete_ai_api_key(
     state: State<'_, AppManagedState>,
 ) -> Result<AppSnapshot, String> {
     delete_api_key(&provider).map_err(|e| e.to_string())?;
-    Ok(build_snapshot(&state))
+    set_cached_api_key(&state, &provider, false);
+    Ok(build_snapshot(&state, false))
 }
 
 #[tauri::command]
@@ -733,8 +883,6 @@ async fn dispatch_web_ai_action(
     input_text: String,
 ) -> Result<String, String> {
     let prompt = build_web_companion_prompt(&action, &input_text);
-    // Always place the ready-to-paste prompt on Clipboard so Gemini Web is 1-step `Ctrl + V` + `Enter`,
-    // while ChatGPT Web also auto-fills directly via official `?q=` query parameter!
     let _ = write_clipboard_text(&prompt);
     let url_str = build_web_companion_url(&provider, &prompt);
     let title = if provider == "chatgpt_web" {
@@ -744,8 +892,6 @@ async fn dispatch_web_ai_action(
     };
     let title = title.to_string();
     let prompt_out = prompt.clone();
-    // For ChatGPT Web we navigate to `?q=...` to pre-fill the prompt; for Gemini Web avoid reloading
-    // an already-open Gemini session so the user can press Ctrl+V instantaneously!
     let force_navigate = provider == "chatgpt_web";
     tauri::async_runtime::spawn_blocking(move || {
         open_or_navigate_web_companion(&app, &url_str, &title, force_navigate)
@@ -756,16 +902,22 @@ async fn dispatch_web_ai_action(
 }
 
 #[tauri::command]
-fn apply_clipboard_to_target(app: AppHandle, state: State<'_, AppManagedState>) -> Result<(), String> {
+fn apply_clipboard_to_target(
+    app: AppHandle,
+    state: State<'_, AppManagedState>,
+) -> Result<(), String> {
     let text = read_clipboard_text()
         .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| "Clipboard hiện đang trống. Hãy sao chép câu trả lời từ Gemini/ChatGPT trước nhé!".to_string())?;
+        .ok_or_else(|| {
+            "Clipboard hiện đang trống. Hãy sao chép câu trả lời từ Gemini/ChatGPT trước nhé!"
+                .to_string()
+        })?;
 
     let target_hwnd = state
         .pending_ai_capture
         .lock()
-        .map(|g| g.target_hwnd)
-        .unwrap_or(0);
+        .unwrap_or_else(|p| p.into_inner())
+        .target_hwnd;
 
     if let Some(win) = app.get_webview_window("ai-bar") {
         let _ = win.hide();
@@ -788,6 +940,11 @@ fn open_or_navigate_web_companion(
     title: &str,
     force_navigate: bool,
 ) -> Result<(), String> {
+    let _guard = WEB_AI_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+
     let parsed_url = tauri::Url::parse(url_str).map_err(|e| format!("URL không hợp lệ: {e}"))?;
 
     if let Some(win) = app.get_webview_window("web-ai") {
@@ -826,8 +983,8 @@ fn get_ai_session(state: State<'_, AppManagedState>) -> CapturedSelection {
     state
         .pending_ai_capture
         .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
 }
 
 #[tauri::command]
@@ -841,9 +998,10 @@ async fn open_ai_command_bar(
         selected_text: initial_text.unwrap_or_default(),
         anchor_point: query_caret_or_cursor_point(),
     };
-    if let Ok(mut guard) = state.pending_ai_capture.lock() {
-        *guard = capture.clone();
-    }
+    *state
+        .pending_ai_capture
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = capture.clone();
     tauri::async_runtime::spawn_blocking(move || {
         show_or_create_ai_bar(&app, &capture);
     })
@@ -861,8 +1019,8 @@ fn apply_ai_replacement(
     let target_hwnd = state
         .pending_ai_capture
         .lock()
-        .map(|g| g.target_hwnd)
-        .unwrap_or(0);
+        .unwrap_or_else(|p| p.into_inner())
+        .target_hwnd;
 
     if let Some(win) = app.get_webview_window("ai-bar") {
         let _ = win.hide();
@@ -880,8 +1038,8 @@ fn dismiss_ai_bar(app: AppHandle, state: State<'_, AppManagedState>) {
     let target_hwnd = state
         .pending_ai_capture
         .lock()
-        .map(|g| g.target_hwnd)
-        .unwrap_or(0);
+        .unwrap_or_else(|p| p.into_inner())
+        .target_hwnd;
 
     if let Some(win) = app.get_webview_window("ai-bar") {
         let _ = win.hide();
@@ -920,40 +1078,36 @@ pub fn show_or_create_ai_bar(app: &AppHandle, capture: &CapturedSelection) {
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
+        let _ = app.emit("minkey://theme-changed", &theme);
         let _ = app.emit("minkey://ai-session", capture);
         return;
     }
 
-    if let Ok(win) = WebviewWindowBuilder::new(
-        app,
-        "ai-bar",
-        WebviewUrl::App("index.html".into()),
-    )
-    .title("MinKey AI Inline Assistant")
-    .inner_size(620.0, 460.0)
-    .background_color(tauri::window::Color(10, 14, 24, 0))
-    .resizable(false)
-    .decorations(false)
-    .transparent(true)
-    .shadow(true)
-    .always_on_top(true)
-    .skip_taskbar(true)
-    .center()
-    .build()
+    if let Ok(win) = WebviewWindowBuilder::new(app, "ai-bar", WebviewUrl::App("index.html".into()))
+        .title("MinKey AI Inline Assistant")
+        .inner_size(620.0, 460.0)
+        .background_color(tauri::window::Color(10, 14, 24, 0))
+        .resizable(false)
+        .decorations(false)
+        .transparent(true)
+        .shadow(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .visible(false)
+        .build()
     {
         position_ai_bar_near_anchor(&win, capture.anchor_point);
         apply_glass_vibrancy(&win, &theme);
+        let _ = win.show();
         let _ = win.set_focus();
+        let _ = app.emit("minkey://theme-changed", &theme);
         let _ = app.emit("minkey://ai-session", capture);
     }
 }
 
 #[tauri::command]
-fn quit_application(app: AppHandle, state: State<'_, AppManagedState>) {
-    QUIT_REQUESTED.store(true, Ordering::SeqCst);
-    if let Ok(mut svc) = state.service.lock() {
-        svc.shutdown();
-    }
+fn quit_application(app: AppHandle) {
+    prepare_for_installer_exit(&app);
     app.exit(0);
 }
 
@@ -966,7 +1120,6 @@ fn apply_glass_vibrancy(win: &WebviewWindow, theme: &str) {
         } else {
             Some((10, 14, 24, 200))
         };
-        // Prefer rich Acrylic glass tinted to match Dark/Light theme, gracefully fallback to Mica
         if window_vibrancy::apply_acrylic(win, tint).is_err() {
             let _ = window_vibrancy::apply_mica(win, Some(!is_light));
         }
@@ -983,34 +1136,47 @@ pub fn open_or_focus_dashboard(app: &AppHandle) {
         return;
     }
 
-    if let Ok(win) = WebviewWindowBuilder::new(
-        app,
-        "dashboard",
-        WebviewUrl::App("index.html".into()),
-    )
-    .title("MinKey — Next-Gen Vietnamese IME")
-    .inner_size(1080.0, 720.0)
-    .min_inner_size(900.0, 600.0)
-    .decorations(false)
-    .transparent(true)
-    .shadow(true)
-    .center()
-    .build()
+    if let Ok(win) =
+        WebviewWindowBuilder::new(app, "dashboard", WebviewUrl::App("index.html".into()))
+            .title("MinKey — Next-Gen Vietnamese IME")
+            .inner_size(1080.0, 720.0)
+            .min_inner_size(900.0, 600.0)
+            .decorations(false)
+            .transparent(true)
+            .shadow(true)
+            .center()
+            .visible(false)
+            .build()
     {
         apply_glass_vibrancy(&win, &theme);
+        let _ = win.show();
         let _ = win.set_focus();
     }
 }
 
+fn extract_arg_value(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2)
+        .find(|pair| pair[0] == flag)
+        .map(|pair| pair[1].clone())
+}
+
 pub fn run() {
     let args: Vec<String> = std::env::args().collect();
+
+    // 0. Elevated self-helper mode (`--apply-autostart-task` / `--remove-autostart-task`):
+    // executes Task Scheduler COM registration in-memory inside the elevated binary and exits immediately!
+    if let Some(exit_code) = try_handle_autostart_helper_cli(&args) {
+        std::process::exit(exit_code);
+    }
+
     let wait_relaunch = args.iter().any(|a| a == "--relaunch");
     let cli_minimized = args.iter().any(|a| a == "--minimized");
     let no_elevate = args.iter().any(|a| a == "--no-elevate");
+    let portable_cleanup_old = extract_arg_value(&args, "--portable-cleanup-old");
+    let portable_old_pid =
+        extract_arg_value(&args, "--portable-old-pid").and_then(|s| s.parse::<u32>().ok());
 
     // 1. Fast-path single-instance check BEFORE triggering any UAC dialog!
-    // If an elevated MinKey is already running silently in System Tray, clicking the Desktop/Start
-    // shortcut wakes its Dashboard immediately via UIPI-allowed message with ZERO UAC prompts.
     if !wait_relaunch && SingleInstanceGuard::is_another_instance_running() {
         if !cli_minimized {
             signal_existing_instance_open_dashboard();
@@ -1021,17 +1187,19 @@ pub fn run() {
     let store = PersistentStore::load_or_default();
 
     // 2. Auto-elevate on cold manual launch when `auto_elevate_admin` is enabled and not yet Admin.
-    // On Windows boot via Task Scheduler (`/RL HIGHEST`), we are ALREADY Admin so zero UAC fires!
-    if store.auto_elevate_admin && !cached_is_admin() && !no_elevate {
-        let extra: Vec<&str> = if cli_minimized {
-            vec!["--minimized"]
-        } else {
-            vec![]
-        };
+    // Skip auto-elevation if running Portable from a user-writable folder (or `--no-elevate`).
+    if store.auto_elevate_admin
+        && can_use_elevated_auto_start()
+        && !cached_is_admin()
+        && !no_elevate
+    {
+        let mut extra: Vec<&str> = Vec::new();
+        if cli_minimized {
+            extra.push("--minimized");
+        }
         if request_relaunch_as_admin_with_args(&extra).is_ok() {
             return;
         }
-        // User declined UAC — continue gracefully in standard-user mode instead of exiting silently.
     }
 
     let Some(single_instance_guard) =
@@ -1040,8 +1208,13 @@ pub fn run() {
         return;
     };
 
-    let initial_theme = store.ui_theme.clone();
-    let initial_eco_ram = store.eco_ram_mode;
+    // Clean up replaced old Portable `.exe` in the background once we hold SingleInstanceGuard!
+    if let Some(old_path) = portable_cleanup_old {
+        thread::spawn(move || {
+            cleanup_old_portable_exe(&old_path, portable_old_pid);
+        });
+    }
+
     let start_hidden = cli_minimized;
     let initial_profile = store.active_profile().clone();
     let initial_auto_start = query_auto_start_status();
@@ -1063,27 +1236,20 @@ pub fn run() {
         store: Mutex::new(store),
         pending_ai_capture: Mutex::new(CapturedSelection::default()),
         auto_start_cache: Mutex::new(initial_auto_start),
+        api_key_cache: Mutex::new(HashMap::new()),
         updater: UpdaterState::default(),
         single_instance: Mutex::new(Some(single_instance_guard)),
-        service: Mutex::new(service),
+        service: Mutex::new(Some(service)),
     };
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(managed)
         .setup(move |app| {
-            if let Some(win) = app.get_webview_window("dashboard") {
-                if start_hidden {
-                    // Stay completely hidden in System Tray (zero window flash!).
-                    // If Eco RAM mode is active, release WebView2 immediately until user opens Dashboard.
-                    if initial_eco_ram {
-                        let _ = win.destroy();
-                    }
-                } else {
-                    apply_glass_vibrancy(&win, &initial_theme);
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
+            // Lazy Dashboard creation: when `--minimized`, NEVER spawn WebView2 (~100MB RAM saved on logon!)
+            // until the user explicitly clicks Tray or Desktop shortcut!
+            if !start_hidden {
+                open_or_focus_dashboard(app.handle());
             }
 
             // Launch quiet background update scheduler (works even when hidden in tray / Eco RAM!).
@@ -1100,22 +1266,26 @@ pub fn run() {
                                 open_or_focus_dashboard(&app_handle);
                             }
                             PlatformEvent::RequestOpenUpdateDialog => {
+                                // Set persistent atomic flag so even a cold-booting Eco-RAM Dashboard
+                                // automatically opens UpdateModal when `get_app_snapshot()` resolves,
+                                // AND emit immediately if Dashboard is already mounted!
+                                if let Some(st) = app_handle.try_state::<AppManagedState>() {
+                                    st.updater
+                                        .pending_open_modal
+                                        .store(true, Ordering::SeqCst);
+                                }
                                 open_or_focus_dashboard(&app_handle);
-                                // Give Dashboard WebView a brief beat to mount if woken from Eco RAM!
-                                let ah = app_handle.clone();
-                                thread::spawn(move || {
-                                    thread::sleep(std::time::Duration::from_millis(250));
-                                    let _ = ah.emit("minkey://open-update-modal", ());
-                                });
+                                let _ = app_handle.emit("minkey://open-update-modal", ());
                             }
                             PlatformEvent::TrayConfigUpdated { engine, platform } => {
-                                // Persist System Tray changes immediately so settings survive restart!
                                 if let Some(st) = app_handle.try_state::<AppManagedState>() {
                                     let mut store = lock_store(&st);
                                     let prof = store.active_profile_mut();
                                     prof.engine = engine.clone();
                                     prof.platform = platform.clone();
-                                    let _ = store.save();
+                                    if let Err(err) = store.save() {
+                                        eprintln!("[MinKey] save error in TrayConfigUpdated: {err}");
+                                    }
                                 }
                                 let _ = app_handle.emit("minkey://platform-event", &ev);
                             }
@@ -1124,27 +1294,32 @@ pub fn run() {
                                     .try_state::<AppManagedState>()
                                     .map(|s| lock_store(&s).active_profile().ai.enabled)
                                     .unwrap_or(true);
-                                if enabled {
+                                if enabled
+                                    && AI_CAPTURE_IN_FLIGHT
+                                        .compare_exchange(
+                                            false,
+                                            true,
+                                            Ordering::SeqCst,
+                                            Ordering::SeqCst,
+                                        )
+                                        .is_ok()
+                                {
                                     let ah = app_handle.clone();
                                     thread::spawn(move || {
                                         let capture = capture_inline_selection();
-                                        if let Some(st) = ah.try_state::<AppManagedState>()
-                                            && let Ok(mut guard) = st.pending_ai_capture.lock()
-                                        {
-                                            *guard = capture.clone();
+                                        if let Some(st) = ah.try_state::<AppManagedState>() {
+                                            *st.pending_ai_capture
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner()) =
+                                                capture.clone();
                                         }
                                         show_or_create_ai_bar(&ah, &capture);
+                                        AI_CAPTURE_IN_FLIGHT.store(false, Ordering::SeqCst);
                                     });
                                 }
                             }
                             PlatformEvent::RequestQuit => {
-                                QUIT_REQUESTED.store(true, Ordering::SeqCst);
-                                // Cleanly unhook WH_KEYBOARD_LL, stop watcher/HUD/tray BEFORE exiting!
-                                if let Some(st) = app_handle.try_state::<AppManagedState>()
-                                    && let Ok(mut svc) = st.service.lock()
-                                {
-                                    svc.shutdown();
-                                }
+                                prepare_for_installer_exit(&app_handle);
                                 app_handle.exit(0);
                                 break;
                             }
@@ -1159,8 +1334,6 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Note: `web-ai` is intentionally allowed to close normally when clicking X so it
-            // frees RAM immediately while WebView2 persists Google/ChatGPT cookies on disk.
             if window.label() == "ai-bar"
                 && let WindowEvent::CloseRequested { api, .. } = event
                 && !QUIT_REQUESTED.load(Ordering::SeqCst)
@@ -1171,17 +1344,17 @@ pub fn run() {
                 && let WindowEvent::CloseRequested { api, .. } = event
                 && !QUIT_REQUESTED.load(Ordering::SeqCst)
             {
-                api.prevent_close();
                 let app = window.app_handle();
                 let eco = app
                     .try_state::<AppManagedState>()
                     .map(|s| lock_store(&s).eco_ram_mode)
                     .unwrap_or(false);
-                if eco {
-                    let _ = window.destroy();
-                } else {
+                if !eco {
+                    api.prevent_close();
                     let _ = window.hide();
                 }
+                // When `eco == true`, simply allow the close to destroy WebView2 cleanly while
+                // `RunEvent::ExitRequested` keeps the background Rust IME daemon alive!
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -1236,7 +1409,6 @@ pub fn run() {
         if let RunEvent::ExitRequested { api, .. } = event
             && !QUIT_REQUESTED.load(Ordering::SeqCst)
         {
-            // Keep background Rust IME daemon alive even when WebView2 is destroyed in Eco RAM Mode!
             api.prevent_exit();
         }
     });

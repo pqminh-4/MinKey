@@ -10,6 +10,16 @@
     color-scheme: light;
   }
 
+  ::selection {
+    background-color: rgba(99, 102, 241, 0.35);
+    color: rgb(165, 243, 252);
+  }
+
+  :root[data-theme="light"] ::selection {
+    background-color: rgba(79, 70, 229, 0.22);
+    color: rgb(15, 23, 42);
+  }
+
   code,
   kbd,
   pre,
@@ -20,6 +30,10 @@
   * {
     scrollbar-width: thin;
     scrollbar-color: rgba(148, 163, 184, 0.22) transparent;
+  }
+
+  :root[data-theme="light"] * {
+    scrollbar-color: rgba(100, 116, 139, 0.32) transparent;
   }
 
   *::-webkit-scrollbar {
@@ -39,6 +53,14 @@
   *::-webkit-scrollbar-thumb:hover {
     background: rgba(148, 163, 184, 0.38);
   }
+
+  :root[data-theme="light"] *::-webkit-scrollbar-thumb {
+    background: rgba(100, 116, 139, 0.28);
+  }
+
+  :root[data-theme="light"] *::-webkit-scrollbar-thumb:hover {
+    background: rgba(71, 85, 105, 0.48);
+  }
 }
 
 /* Subtle futuristic Aurora & Glass utility surfaces */
@@ -52,17 +74,6 @@
   box-shadow:
     inset 0 1px 0 0 rgba(255, 255, 255, 0.12),
     0 24px 64px -12px rgba(0, 0, 0, 0.65);
-}
-
-.glass-shell-light {
-  background: linear-gradient(
-    145deg,
-    rgba(248, 250, 252, 0.86) 0%,
-    rgba(241, 245, 249, 0.92) 100%
-  );
-  box-shadow:
-    inset 0 1px 0 0 rgba(255, 255, 255, 0.8),
-    0 20px 50px -12px rgba(15, 23, 42, 0.18);
 }
 
 .glass-card {
@@ -88,15 +99,6 @@
   border-color: rgba(99, 102, 241, 0.35);
 }
 
-.aurora-glow-vi {
-  background: radial-gradient(
-    circle at 50% 50%,
-    rgba(99, 102, 241, 0.32) 0%,
-    rgba(6, 182, 212, 0.18) 42%,
-    transparent 72%
-  );
-}
-
 .kbd-cap {
   display: inline-flex;
   align-items: center;
@@ -112,8 +114,56 @@
   color: rgb(226, 232, 240);
 }
 
+.toggle-track-off {
+  background-color: rgba(30, 41, 59, 0.92);
+  border-color: rgba(255, 255, 255, 0.12);
+}
+
+.badge-en-neutral {
+  background-color: rgb(51, 65, 85);
+  color: rgb(226, 232, 240);
+}
+
+.author-card-surface {
+  background: linear-gradient(
+    135deg,
+    rgba(99, 102, 241, 0.09) 0%,
+    rgba(15, 23, 42, 0.45) 50%,
+    rgba(6, 182, 212, 0.08) 100%
+  );
+  border-color: rgba(129, 140, 248, 0.22);
+}
+
+.author-gradient-text {
+  background-image: linear-gradient(90deg, rgb(165, 180, 252), rgb(165, 243, 252), rgb(167, 243, 208));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.btn-cta-primary,
+.btn-cta-primary * {
+  color: #ffffff;
+}
+
+@keyframes minkey-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+.progress-indeterminate {
+  width: 40%;
+  animation: minkey-indeterminate 1.25s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
 /* ============================================================================
    Frosted Pearl Light Glassmorphism Theme (`data-theme="light"`)
+   All color/surface remappings use clean specificity so primary CTAs, hover
+   states, toggles, badges, and translucent active cards stay WCAG AA+ legible.
    ============================================================================ */
 :root[data-theme="light"] body {
   color: rgb(15, 23, 42);
@@ -122,13 +172,13 @@
 :root[data-theme="light"] .glass-shell {
   background: linear-gradient(
     145deg,
-    rgba(248, 250, 252, 0.92) 0%,
-    rgba(241, 245, 249, 0.95) 55%,
-    rgba(238, 244, 255, 0.92) 100%
+    rgba(248, 250, 252, 0.93) 0%,
+    rgba(241, 245, 249, 0.96) 55%,
+    rgba(238, 244, 255, 0.93) 100%
   );
   border-color: rgba(15, 23, 42, 0.12) !important;
   box-shadow:
-    inset 0 1px 0 0 rgba(255, 255, 255, 0.92),
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.94),
     0 20px 50px -12px rgba(15, 23, 42, 0.18);
   color: rgb(15, 23, 42);
 }
@@ -136,43 +186,61 @@
 :root[data-theme="light"] .glass-card {
   background: linear-gradient(
     180deg,
-    rgba(255, 255, 255, 0.84) 0%,
-    rgba(248, 250, 252, 0.72) 100%
+    rgba(255, 255, 255, 0.88) 0%,
+    rgba(248, 250, 252, 0.78) 100%
   );
   border: 1px solid rgba(15, 23, 42, 0.09);
   box-shadow:
-    inset 0 1px 0 0 rgba(255, 255, 255, 0.95),
-    0 2px 10px -2px rgba(15, 23, 42, 0.05);
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.96),
+    0 2px 10px -2px rgba(15, 23, 42, 0.06);
 }
 
 :root[data-theme="light"] .glass-card-hover:hover {
-  background: rgba(255, 255, 255, 0.95);
+  background: rgba(255, 255, 255, 0.96);
   border-color: rgba(79, 70, 229, 0.35);
 }
 
 :root[data-theme="light"] .kbd-cap {
-  background: rgba(255, 255, 255, 0.85);
+  background: rgba(255, 255, 255, 0.9);
   border: 1px solid rgba(15, 23, 42, 0.16);
   box-shadow: 0 1px 0 rgba(15, 23, 42, 0.12);
   color: rgb(30, 41, 59);
 }
 
+:root[data-theme="light"] .toggle-track-off {
+  background-color: rgba(148, 163, 184, 0.56);
+  border-color: rgba(100, 116, 139, 0.42);
+}
+
+:root[data-theme="light"] .badge-en-neutral {
+  background-color: rgba(226, 232, 240, 0.96);
+  color: rgb(30, 41, 59);
+  border: 1px solid rgba(100, 116, 139, 0.25);
+}
+
+:root[data-theme="light"] .author-card-surface {
+  background: linear-gradient(
+    135deg,
+    rgba(238, 242, 255, 0.92) 0%,
+    rgba(255, 255, 255, 0.9) 52%,
+    rgba(236, 254, 255, 0.9) 100%
+  );
+  border-color: rgba(79, 70, 229, 0.2);
+}
+
+:root[data-theme="light"] .author-gradient-text {
+  background-image: linear-gradient(90deg, rgb(67, 56, 202), rgb(14, 116, 144), rgb(4, 120, 87));
+}
+
 :root[data-theme="light"] .glass-shell header,
 :root[data-theme="light"] .glass-shell aside {
-  background-color: rgba(255, 255, 255, 0.55) !important;
+  background-color: rgba(255, 255, 255, 0.62) !important;
   border-color: rgba(15, 23, 42, 0.09) !important;
 }
 
-/* Text contrast adaptation in Light mode (preserving crisp white inside vibrant gradient CTAs / orbs) */
+/* Text contrast adaptation in Light mode */
 :root[data-theme="light"] .text-white:not(.preserve-white) {
   color: rgb(15, 23, 42);
-}
-
-:root[data-theme="light"] button[class*="from-indigo-500"],
-:root[data-theme="light"] button[class*="from-indigo-600"],
-:root[data-theme="light"] button[class*="from-indigo-500"] .text-white,
-:root[data-theme="light"] button[class*="from-indigo-600"] .text-white {
-  color: #ffffff;
 }
 
 :root[data-theme="light"] .text-slate-100,
@@ -188,10 +256,23 @@
   color: rgb(71, 85, 105);
 }
 
+:root[data-theme="light"] .text-slate-500 {
+  color: rgb(100, 116, 139);
+}
+
 :root[data-theme="light"] .text-cyan-100,
 :root[data-theme="light"] .text-cyan-200,
+:root[data-theme="light"] .text-cyan-200\/90,
 :root[data-theme="light"] .text-cyan-300 {
+  color: rgb(14, 116, 144);
+}
+
+:root[data-theme="light"] .text-cyan-400 {
   color: rgb(8, 145, 178);
+}
+
+:root[data-theme="light"] .text-sky-300 {
+  color: rgb(3, 105, 161);
 }
 
 :root[data-theme="light"] .text-indigo-200,
@@ -199,12 +280,18 @@
   color: rgb(67, 56, 202);
 }
 
+:root[data-theme="light"] .text-violet-300 {
+  color: rgb(109, 40, 217);
+}
+
 :root[data-theme="light"] .text-emerald-200,
-:root[data-theme="light"] .text-emerald-300 {
+:root[data-theme="light"] .text-emerald-300,
+:root[data-theme="light"] .text-emerald-400 {
   color: rgb(4, 120, 87);
 }
 
-:root[data-theme="light"] .text-amber-200 {
+:root[data-theme="light"] .text-amber-200,
+:root[data-theme="light"] .text-amber-300 {
   color: rgb(180, 83, 9);
 }
 
@@ -213,19 +300,28 @@
   color: rgb(190, 18, 60);
 }
 
+/* Primary gradient CTAs & explicit white-preserving badges ALWAYS stay crisp white */
+:root[data-theme="light"] .btn-cta-primary,
+:root[data-theme="light"] .btn-cta-primary .text-white,
+:root[data-theme="light"] .btn-cta-primary svg,
+:root[data-theme="light"] .preserve-white {
+  color: #ffffff;
+}
+
+/* Surface adaptation in Light mode */
 :root[data-theme="light"] .bg-black\/25,
 :root[data-theme="light"] .bg-black\/30,
 :root[data-theme="light"] .bg-black\/35,
 :root[data-theme="light"] .bg-black\/40,
 :root[data-theme="light"] .bg-black\/45 {
-  background-color: rgba(255, 255, 255, 0.78);
+  background-color: rgba(255, 255, 255, 0.84);
 }
 
 :root[data-theme="light"] .bg-slate-900,
 :root[data-theme="light"] .bg-slate-900\/80,
 :root[data-theme="light"] .bg-slate-900\/90,
 :root[data-theme="light"] .bg-slate-800\/90 {
-  background-color: rgba(255, 255, 255, 0.92);
+  background-color: rgba(255, 255, 255, 0.94);
   color: rgb(15, 23, 42);
 }
 
@@ -237,8 +333,13 @@
 :root[data-theme="light"] .bg-white\/\[0\.02\],
 :root[data-theme="light"] .bg-white\/\[0\.03\],
 :root[data-theme="light"] .bg-white\/\[0\.04\],
-:root[data-theme="light"] .bg-white\/\[0\.05\] {
-  background-color: rgba(15, 23, 42, 0.03);
+:root[data-theme="light"] .bg-white\/\[0\.05\],
+:root[data-theme="light"] .bg-white\/\[0\.06\] {
+  background-color: rgba(15, 23, 42, 0.035);
+}
+
+:root[data-theme="light"] .bg-white\/10 {
+  background-color: rgba(15, 23, 42, 0.08);
 }
 
 :root[data-theme="light"] .border-white\/\[0\.06\],
@@ -247,19 +348,48 @@
 :root[data-theme="light"] .border-white\/10,
 :root[data-theme="light"] .border-white\/12,
 :root[data-theme="light"] .border-white\/15 {
-  border-color: rgba(15, 23, 42, 0.12);
+  border-color: rgba(15, 23, 42, 0.13);
 }
 
 :root[data-theme="light"] .bg-\[\#0d1322\]\/95 {
-  background-color: rgba(255, 255, 255, 0.97);
+  background-color: rgba(255, 255, 255, 0.98);
 }
 
 :root[data-theme="light"] .bg-indigo-950\/20,
-:root[data-theme="light"] .bg-indigo-950\/25 {
-  background-color: rgba(238, 242, 255, 0.85);
+:root[data-theme="light"] .bg-indigo-950\/25,
+:root[data-theme="light"] .bg-indigo-950\/30 {
+  background-color: rgba(238, 242, 255, 0.88);
 }
 
 :root[data-theme="light"] .bg-cyan-950\/20,
 :root[data-theme="light"] .bg-cyan-950\/25 {
-  background-color: rgba(236, 254, 255, 0.88);
+  background-color: rgba(236, 254, 255, 0.9);
+}
+
+/* Interactive hover contrast in Light mode */
+:root[data-theme="light"] .hover\:bg-white\/5:hover,
+:root[data-theme="light"] .hover\:bg-white\/\[0\.04\]:hover,
+:root[data-theme="light"] .hover\:bg-white\/\[0\.06\]:hover,
+:root[data-theme="light"] .hover\:bg-white\/\[0\.07\]:hover {
+  background-color: rgba(15, 23, 42, 0.06);
+}
+
+:root[data-theme="light"] .hover\:bg-white\/10:hover,
+:root[data-theme="light"] .hover\:bg-white\/20:hover {
+  background-color: rgba(15, 23, 42, 0.1);
+}
+
+:root[data-theme="light"] .hover\:border-white\/20:hover {
+  border-color: rgba(15, 23, 42, 0.26);
+}
+
+:root[data-theme="light"] .hover\:text-white:hover,
+:root[data-theme="light"] .hover\:text-slate-200:hover,
+:root[data-theme="light"] .group:hover .group-hover\:text-white {
+  color: rgb(15, 23, 42);
+}
+
+:root[data-theme="light"] .btn-close-window:hover {
+  background-color: rgba(244, 63, 94, 0.88);
+  color: #ffffff;
 }

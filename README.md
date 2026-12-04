@@ -34,7 +34,7 @@
 
 ### 2. Tầng Hệ thống Windows Tốc độ Micro-giây (`minkey-platform-win`)
 - **Độ trễ Hook `< 25 µs`**: `WH_KEYBOARD_LL` + `WH_MOUSE_LL` chạy trên luồng ưu tiên cao, hỗ trợ chuyển nhanh `Ctrl + Shift` thông minh (chỉ chuyển khi nhả phím, không xung đột `Ctrl+Shift+P/T`), `Alt + Z` và `Ctrl + Shift + Space`.
-- **Khử lỗi lặp chữ trên Trình duyệt & Excel**: Tự động xử lý vùng bôi đen gợi ý trên Chrome, Edge, Brave, Cốc Cốc, Firefox và Excel.
+- **Khử lỗi lặp chữ chính xác trên Trình duyệt & Excel**: Sử dụng MSAA Focus (`EVENT_OBJECT_FOCUS`) để tự động áp dụng khử gợi ý trên thanh địa chỉ/tìm kiếm trình duyệt (Chrome, Edge, Brave, Cốc Cốc, Firefox) & Excel, đồng thời giữ `SendInput` thuần siêu mượt trong Google Docs, Notion và các ô nhập chuẩn.
 - **Smart Per-App & Game Fullscreen Bypass**: Tự ghi nhớ trạng thái Việt/Anh riêng từng ứng dụng, hiển thị icon `.exe` thật và tự nhả hook khi chơi game toàn màn hình.
 - **Spatial Glass Floating Caret HUD & System Tray 4× SSAA TrueType**: Huy hiệu kính mờ 60fps không chiếm tiêu điểm hiển thị cạnh con trỏ soạn thảo cùng biểu tượng khay hệ thống `V` / `E` siêu nét.
 
@@ -53,10 +53,10 @@ Nhấn **`Ctrl + Shift + Space`** ở bất kỳ ứng dụng nào để thêm d
   <img src="docs/assets/ai-command-bar-preview.png" alt="MinKey AI Command Bar" width="580" />
 </p>
 
-### 4. Khởi động Ẩn Quyền Administrator & Tự động Cập nhật Ed25519 (Mới ở `v0.3.0`)
-- **Tự khởi động ẩn dưới khay hệ thống (`--minimized`)**: Mở máy tính tự chạy sẵn biểu tượng `V`/`E` dưới System Tray mà không bật hay nháy cửa sổ Dashboard (giải phóng luôn WebView2 nếu bật Eco RAM).
-- **Tự động chạy quyền Administrator không hỏi UAC khi mở máy**: Đăng ký tác vụ Windows Task Scheduler quyền cao nhất (`RunLevel = HighestAvailable`) cho phép gõ tiếng Việt mượt trong Terminal/Regedit/Game Admin, đồng thời vượt bộ lọc UIPI để bấm shortcut Desktop mở lại Dashboard tức thì không hỏi UAC.
-- **Tự động thông báo & cập nhật OTA chính chủ (Tauri v2 + Ed25519)**: Kiểm tra ngầm từ GitHub Releases (`latest.json`) kể cả khi chạy ẩn, bắn thông báo Windows Tray Balloon kèm hộp thoại cập nhật kính mờ hiển thị tiến trình tải và xác thực chữ ký số mật mã Ed25519 trước khi cài đè.
+### 4. Khởi động Ẩn Quyền Administrator & Tự động Cập nhật Ed25519 (Hoàn thiện ở `v0.3.1`)
+- **Tự khởi động ẩn dưới khay hệ thống (`--minimized`)**: Mở máy tính tự chạy sẵn biểu tượng `V`/`E` dưới System Tray mà không khởi tạo hay nháy cửa sổ WebView2 Dashboard (`lazy creation`), tiết kiệm RAM tối đa ngay từ giây đầu.
+- **Tự động chạy quyền Administrator chuẩn bảo mật Windows (Task Scheduler 2.0 COM)**: Cài đặt NSIS `perMachine` vào `C:\Program Files\MinKey` kèm hook gỡ cài đặt tự dọn Task & Registry; đăng ký tác vụ qua **ITaskService COM API + SID từ Token** (không tạo file tạm XML, hỗ trợ tên người dùng tiếng Việt), đồng thời tự **hạ quyền Standard User** khi mở trình duyệt hoặc PowerShell đăng nhập CLI.
+- **Tự động thông báo & cập nhật OTA chính chủ cho CẢ Bản Cài đặt lẫn Portable (Ed25519 + `requireSignedVersion`)**: Kiểm tra ngầm từ GitHub Releases (`latest.json`) kể cả khi chạy ẩn; xác thực chữ ký Ed25519 gắn phiên bản trước khi cài đè NSIS/MSI hoặc **tự tải bản Portable mới vào cùng thư mục, thoát, xoá bản cũ và tự khởi chạy bản mới**.
 
 ---
 
@@ -66,9 +66,9 @@ Tải trực tiếp bản phát hành mới nhất tại trang **[GitHub Release
 
 | Phiên bản | Mô tả | Khuyên dùng |
 | :--- | :--- | :--- |
-| **`MinKey_0.3.0_x64-setup.exe`** | Bộ cài đặt nhanh NSIS hỗ trợ **tự động cập nhật OTA** (tự tạo shortcut Start Menu / Desktop & gỡ cài đặt chuẩn Windows) | **Khuyên dùng nhất** |
-| **`MinKey_0.3.0_x64_en-US.msi`** | Gói cài đặt Windows Installer (MSI) hỗ trợ tự động cập nhật OTA | Doanh nghiệp / triển khai hàng loạt |
-| **`MinKey_0.3.0_x64_portable.exe`** | Bản chạy độc lập 1 file duy nhất, không cần cài đặt | Mang theo USB / chạy thử nhanh |
+| **`MinKey_0.3.1_x64-setup.exe`** | Bộ cài đặt nhanh NSIS (`perMachine` vào `Program Files`) hỗ trợ **tự động cập nhật OTA** & gỡ cài đặt dọn sạch Task/Registry | **Khuyên dùng nhất** |
+| **`MinKey_0.3.1_x64_en-US.msi`** | Gói cài đặt Windows Installer (MSI) hỗ trợ tự động cập nhật OTA | Doanh nghiệp / triển khai hàng loạt |
+| **`MinKey_0.3.1_x64_portable.exe`** | Bản chạy độc lập 1 file duy nhất (hỗ trợ tự cập nhật Portable có xác thực Ed25519 `.sig`) | Mang theo USB / chạy thử nhanh |
 
 ---
 
@@ -103,7 +103,7 @@ pnpm install
 # 2. Chạy môi trường phát triển (Hot Reload)
 pnpm tauri dev
 
-# 3. Kiểm tra tĩnh & chạy toàn bộ bộ kiểm thử tự động (28/28 tests)
+# 3. Kiểm tra tĩnh & chạy toàn bộ bộ kiểm thử tự động (35/35 tests)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 pnpm run typecheck

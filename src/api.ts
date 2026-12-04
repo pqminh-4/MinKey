@@ -23,7 +23,7 @@ const isTauri = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 const FALLBACK_SNAPSHOT: AppSnapshot = {
-  app_version: "0.3.0",
+  app_version: "0.3.1",
   active_profile_id: "default",
   profiles: [
     { id: "default", name: "Mặc định (Đa năng)" },
@@ -32,12 +32,15 @@ const FALLBACK_SNAPSHOT: AppSnapshot = {
   eco_ram_mode: false,
   ui_theme: "dark",
   is_admin: false,
+  is_portable: false,
+  can_use_elevated_auto_start: true,
   auto_start_enabled: false,
   auto_start_elevated: false,
   start_minimized_to_tray: true,
   auto_elevate_admin: true,
   auto_check_updates: true,
   pending_update: null,
+  open_update_modal_requested: false,
   engine: {
     vietnamese_enabled: true,
     input_method: "telex",
@@ -87,6 +90,13 @@ const FALLBACK_SNAPSHOT: AppSnapshot = {
     {
       trigger: "ko",
       expansion: "không",
+      category: "Thông dụng",
+      enabled: true,
+      case_sensitive: false,
+    },
+    {
+      trigger: "dc",
+      expansion: "được",
       category: "Thông dụng",
       enabled: true,
       case_sensitive: false,
@@ -169,8 +179,10 @@ export const minkeyApi = {
 
   async upsertSnippet(entry: SnippetEntry): Promise<AppSnapshot> {
     if (!isTauri()) {
-      const idx = mockState.snippets.findIndex(
-        (s) => s.trigger.toLowerCase() === entry.trigger.toLowerCase()
+      const idx = mockState.snippets.findIndex((s) =>
+        entry.case_sensitive || s.case_sensitive
+          ? s.trigger === entry.trigger
+          : s.trigger.toLowerCase() === entry.trigger.toLowerCase()
       );
       if (idx >= 0) mockState.snippets[idx] = entry;
       else mockState.snippets.push(entry);
@@ -181,9 +193,16 @@ export const minkeyApi = {
 
   async deleteSnippet(trigger: string): Promise<AppSnapshot> {
     if (!isTauri()) {
-      mockState.snippets = mockState.snippets.filter(
-        (s) => s.trigger.toLowerCase() !== trigger.toLowerCase()
+      const exactIdx = mockState.snippets.findIndex(
+        (s) => s.trigger === trigger
       );
+      if (exactIdx >= 0) {
+        mockState.snippets.splice(exactIdx, 1);
+      } else {
+        mockState.snippets = mockState.snippets.filter(
+          (s) => s.trigger.toLowerCase() !== trigger.toLowerCase()
+        );
+      }
       return structuredClone(mockState);
     }
     return invoke<AppSnapshot>("delete_snippet", { trigger });
@@ -232,12 +251,30 @@ export const minkeyApi = {
   },
 
   async createProfile(name: string): Promise<AppSnapshot> {
-    if (!isTauri()) return structuredClone(mockState);
+    if (!isTauri()) {
+      const trimmed = name.trim();
+      if (trimmed) {
+        const id = `profile_${Date.now()}`;
+        mockState.profiles.push({ id, name: trimmed });
+        mockState.active_profile_id = id;
+      }
+      return structuredClone(mockState);
+    }
     return invoke<AppSnapshot>("create_profile", { name });
   },
 
   async deleteProfile(profileId: string): Promise<AppSnapshot> {
-    if (!isTauri()) return structuredClone(mockState);
+    if (!isTauri()) {
+      if (mockState.profiles.length > 1) {
+        mockState.profiles = mockState.profiles.filter(
+          (p) => p.id !== profileId
+        );
+        if (mockState.active_profile_id === profileId) {
+          mockState.active_profile_id = mockState.profiles[0].id;
+        }
+      }
+      return structuredClone(mockState);
+    }
     return invoke<AppSnapshot>("delete_profile", { profileId });
   },
 
@@ -247,7 +284,13 @@ export const minkeyApi = {
   },
 
   async importBackupJson(jsonContent: string): Promise<AppSnapshot> {
-    if (!isTauri()) return structuredClone(mockState);
+    if (!isTauri()) {
+      const parsed = JSON.parse(jsonContent) as Partial<AppSnapshot>;
+      if (parsed && typeof parsed === "object") {
+        mockState = { ...mockState, ...parsed };
+      }
+      return structuredClone(mockState);
+    }
     return invoke<AppSnapshot>("import_backup_json", { jsonContent });
   },
 
@@ -284,9 +327,12 @@ export const minkeyApi = {
   },
 
   async installAvailableUpdate(): Promise<void> {
-    if (isTauri()) {
-      await invoke<void>("install_available_update");
+    if (!isTauri()) {
+      throw new Error(
+        "Chế độ xem trước trình duyệt không hỗ trợ cài đặt bản cập nhật."
+      );
     }
+    await invoke<void>("install_available_update");
   },
 
   async skipUpdateVersion(version: string): Promise<AppSnapshot> {
@@ -498,6 +544,29 @@ export const minkeyApi = {
     if (!isTauri()) return () => {};
     return listen<PlatformEventPayload>("minkey://platform-event", (event) => {
       handler(event.payload);
+    });
+  },
+
+  async onThemeChanged(handler: (theme: string) => void): Promise<UnlistenFn> {
+    if (!isTauri()) return () => {};
+    return listen<string>("minkey://theme-changed", (event) => {
+      handler(event.payload);
+    });
+  },
+
+  async isWindowMaximized(): Promise<boolean> {
+    if (!isTauri()) return false;
+    try {
+      return await getCurrentWindow().isMaximized();
+    } catch {
+      return false;
+    }
+  },
+
+  async onWindowResized(handler: () => void): Promise<UnlistenFn> {
+    if (!isTauri()) return () => {};
+    return getCurrentWindow().onResized(() => {
+      handler();
     });
   },
 

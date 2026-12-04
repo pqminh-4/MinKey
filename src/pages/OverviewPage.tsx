@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { minkeyApi } from "../api";
 import { GlassCard } from "../components/ui/GlassPrimitives";
+import { useLiveTelemetry } from "../stores/liveTelemetry";
 import type {
   AppSnapshot,
   Charset,
@@ -22,9 +23,6 @@ import type {
 
 interface OverviewPageProps {
   snapshot: AppSnapshot;
-  liveLatencyUs: number;
-  liveBreakdown: SyllableBreakdown | null;
-  liveWord: string;
   onToggleVi: () => void;
   onUpdateEngine: (cfg: EngineConfig) => void;
 }
@@ -57,38 +55,44 @@ const TONE_LABELS: Record<string, string> = {
 
 export function OverviewPage({
   snapshot,
-  liveLatencyUs,
-  liveBreakdown,
-  liveWord,
   onToggleVi,
   onUpdateEngine,
 }: OverviewPageProps) {
+  const live = useLiveTelemetry();
   const [sandboxText, setSandboxText] = useState("");
   const [inspected, setInspected] = useState<SyllableBreakdown | null>(null);
+  const [clearedAtRevision, setClearedAtRevision] = useState(-1);
   const sandboxSeqRef = useRef(0);
   const isVi = snapshot.engine.vietnamese_enabled;
-  const measuredLatency = liveLatencyUs || snapshot.last_latency_us;
+  const measuredLatency = live.latencyUs || snapshot.last_latency_us;
 
   useEffect(() => {
-    if (liveBreakdown) {
-      setInspected(liveBreakdown);
+    if (live.revision > clearedAtRevision && live.breakdown) {
+      setInspected(live.breakdown);
     }
-  }, [liveBreakdown]);
+  }, [live.breakdown, live.revision, clearedAtRevision]);
 
   const handleSandboxChange = async (val: string) => {
     setSandboxText(val);
     const seq = ++sandboxSeqRef.current;
     if (!val.trim() || /\s$/.test(val)) {
+      setClearedAtRevision(live.revision);
       setInspected(null);
       return;
     }
-    const res = await minkeyApi.inspectSandboxWord(val);
-    if (seq === sandboxSeqRef.current) {
-      setInspected(res.last_word_breakdown);
+    try {
+      const res = await minkeyApi.inspectSandboxWord(val);
+      if (seq === sandboxSeqRef.current) {
+        setInspected(res.last_word_breakdown);
+      }
+    } catch {
+      // Ignore transient inspection errors while typing
     }
   };
 
-  const activeAst = inspected ?? liveBreakdown;
+  const liveVisible = live.revision > clearedAtRevision;
+  const activeAst = inspected ?? (liveVisible ? live.breakdown : null);
+  const activeLiveWord = liveVisible ? live.word : "";
 
   return (
     <div className="space-y-5">
@@ -109,13 +113,13 @@ export function OverviewPage({
               onClick={onToggleVi}
               className={`relative flex h-20 w-20 shrink-0 items-center justify-center rounded-2xl border transition-all cursor-pointer ${
                 isVi
-                  ? "border-cyan-300/40 bg-gradient-to-br from-indigo-600 via-indigo-500 to-cyan-400 shadow-[0_0_36px_rgba(6,182,212,0.4)]"
+                  ? "btn-cta-primary border-cyan-300/40 bg-gradient-to-br from-indigo-600 via-indigo-500 to-cyan-400 shadow-[0_0_36px_rgba(6,182,212,0.4)]"
                   : "border-white/15 bg-slate-800/90 shadow-inner"
               }`}
             >
               <span
                 className={`font-mono text-3xl font-bold ${
-                  isVi ? "text-white preserve-white" : "text-white"
+                  isVi ? "preserve-white text-white" : "text-white"
                 }`}
               >
                 {isVi ? "VI" : "EN"}
@@ -124,7 +128,7 @@ export function OverviewPage({
                 className={`absolute -bottom-1.5 rounded-full px-2 py-0.5 text-[9px] font-semibold uppercase tracking-wider ${
                   isVi
                     ? "bg-emerald-400 text-slate-950"
-                    : "bg-slate-600 text-slate-200"
+                    : "badge-en-neutral"
                 }`}
               >
                 {isVi ? "Active" : "Bypass"}
@@ -292,12 +296,14 @@ export function OverviewPage({
             </div>
           </div>
 
-          {sandboxText && (
+          {(sandboxText || activeAst) && (
             <button
               type="button"
               onClick={() => {
+                sandboxSeqRef.current += 1;
                 setSandboxText("");
                 setInspected(null);
+                setClearedAtRevision(live.revision);
               }}
               className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] text-slate-300 hover:bg-white/10 transition-colors cursor-pointer"
             >
@@ -322,9 +328,9 @@ export function OverviewPage({
               <Sparkles className="h-3.5 w-3.5 text-indigo-400" />
               <span>Phân tích cấu trúc âm tiết (Phonological AST)</span>
             </div>
-            {liveWord && (
+            {activeLiveWord && (
               <span className="rounded-md bg-indigo-500/20 border border-indigo-400/30 px-2 py-0.5 font-mono text-[11px] text-indigo-200">
-                Đang gõ: {liveWord}
+                Đang gõ: {activeLiveWord}
               </span>
             )}
           </div>
@@ -378,10 +384,11 @@ export function OverviewPage({
             <span>
               Gợi ý thử nghiệm nhanh:{" "}
               <code className="text-slate-200">nghieeng</code>,{" "}
+              <code className="text-slate-200">luwu</code>,{" "}
               <code className="text-slate-200">thuowr</code> vs{" "}
               <code className="text-slate-200">thuowngr</code>,{" "}
               <code className="text-slate-200">la2 + Backspace + f</code>,{" "}
-              <code className="text-slate-200">window / raw / function</code>,{" "}
+              <code className="text-slate-200">window / worry / issue</code>,{" "}
               <code className="text-slate-200">vn / ko / hnay + Space</code>.
             </span>
           </div>

@@ -1,7 +1,8 @@
-import type { ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { motion } from "framer-motion";
 import {
   Activity,
+  AlertTriangle,
   AppWindow,
   ArrowUpCircle,
   Code2,
@@ -18,14 +19,16 @@ import {
   X,
 } from "lucide-react";
 import { minkeyApi } from "../../api";
+import { useLiveTelemetry } from "../../stores/liveTelemetry";
 import { MinKeyLogo } from "../ui/MinKeyLogo";
 import type { AppSnapshot, NavTabId, UpdateInfo } from "../../types";
 
 interface AppShellProps {
   snapshot: AppSnapshot;
-  liveLatencyUs: number;
   pendingUpdate: UpdateInfo | null;
   activeTab: NavTabId;
+  errorBanner: string | null;
+  onDismissError: () => void;
   onSelectTab: (tab: NavTabId) => void;
   onOpenPalette: () => void;
   onOpenUpdateModal: () => void;
@@ -79,11 +82,24 @@ const NAV_ITEMS: Array<{
   },
 ];
 
+/** Isolated subscriber so high-frequency keystroke latency never re-renders AppShell or tabs! */
+function HeaderLatencyBadge({ fallbackUs }: { fallbackUs: number }) {
+  const { latencyUs } = useLiveTelemetry();
+  const measured = latencyUs || fallbackUs;
+  return (
+    <div className="hidden md:flex items-center gap-1.5 rounded-full border border-emerald-400/20 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] text-emerald-300">
+      <Activity className="h-3 w-3" />
+      <span className="font-mono">{measured > 0 ? `${measured} µs` : "—"}</span>
+    </div>
+  );
+}
+
 export function AppShell({
   snapshot,
-  liveLatencyUs,
   pendingUpdate,
   activeTab,
+  errorBanner,
+  onDismissError,
   onSelectTab,
   onOpenPalette,
   onOpenUpdateModal,
@@ -92,12 +108,43 @@ export function AppShell({
   onSwitchProfile,
   children,
 }: AppShellProps) {
+  const [isMaximized, setIsMaximized] = useState(false);
   const isVi = snapshot.engine.vietnamese_enabled;
   const isLight = snapshot.ui_theme === "light";
-  const measuredLatency = liveLatencyUs || snapshot.last_latency_us;
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+
+    const syncMaximized = () => {
+      void minkeyApi.isWindowMaximized().then((m) => {
+        if (!disposed) setIsMaximized(m);
+      });
+    };
+    syncMaximized();
+    void minkeyApi.onWindowResized(syncMaximized).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  const quickToggleKeycap = snapshot.platform.alt_z_toggle
+    ? "Alt Z"
+    : snapshot.platform.ctrl_shift_toggle
+      ? "Ctrl ⇧"
+      : "Tray";
 
   return (
-    <div className="relative flex h-screen w-screen flex-col overflow-hidden rounded-2xl border border-white/[0.12] glass-shell select-none">
+    <div
+      className={`relative flex h-screen w-screen flex-col overflow-hidden border border-white/[0.12] glass-shell select-none ${
+        isMaximized ? "rounded-none" : "rounded-2xl"
+      }`}
+    >
       {/* Ambient Aurora background glows */}
       <div className="pointer-events-none absolute -top-28 -left-24 h-72 w-72 rounded-full bg-indigo-600/20 blur-[95px]" />
       <div className="pointer-events-none absolute -bottom-32 right-12 h-80 w-80 rounded-full bg-cyan-500/15 blur-[105px]" />
@@ -131,18 +178,13 @@ export function AppShell({
             <button
               type="button"
               onClick={onOpenUpdateModal}
-              className="flex items-center gap-1.5 rounded-full border border-cyan-400/45 bg-gradient-to-r from-indigo-500/30 to-cyan-500/25 px-2.5 py-0.5 text-[11px] font-semibold text-cyan-200 shadow-[0_0_16px_rgba(6,182,212,0.28)] hover:brightness-110 transition-all cursor-pointer"
+              className="flex items-center gap-1.5 rounded-full border border-cyan-400/45 bg-gradient-to-r from-indigo-500/25 to-cyan-500/20 px-2.5 py-0.5 text-[11px] font-semibold text-cyan-200 shadow-[0_0_16px_rgba(6,182,212,0.22)] hover:brightness-110 transition-all cursor-pointer"
             >
               <ArrowUpCircle className="h-3.5 w-3.5 text-cyan-300" />
               <span>Bản mới v{pendingUpdate.latest_version}</span>
             </button>
           ) : (
-            <div className="hidden md:flex items-center gap-1.5 rounded-full border border-emerald-400/20 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] text-emerald-300">
-              <Activity className="h-3 w-3" />
-              <span className="font-mono">
-                {measuredLatency > 0 ? `${measuredLatency} µs` : "—"}
-              </span>
-            </div>
+            <HeaderLatencyBadge fallbackUs={snapshot.last_latency_us} />
           )}
         </div>
 
@@ -195,7 +237,8 @@ export function AppShell({
               type="button"
               onClick={() => minkeyApi.minimizeWindow()}
               title="Thu nhỏ"
-              className="flex h-7 w-8 items-center justify-center rounded-lg text-slate-400 hover:bg-white/10 hover:text-white transition-colors"
+              aria-label="Thu nhỏ cửa sổ"
+              className="flex h-7 w-8 items-center justify-center rounded-lg text-slate-400 hover:bg-white/10 hover:text-white transition-colors cursor-pointer"
             >
               <Minus className="h-3.5 w-3.5" />
             </button>
@@ -203,7 +246,8 @@ export function AppShell({
               type="button"
               onClick={() => minkeyApi.toggleMaximizeWindow()}
               title="Phóng to / Khôi phục"
-              className="flex h-7 w-8 items-center justify-center rounded-lg text-slate-400 hover:bg-white/10 hover:text-white transition-colors"
+              aria-label="Phóng to hoặc khôi phục cửa sổ"
+              className="flex h-7 w-8 items-center justify-center rounded-lg text-slate-400 hover:bg-white/10 hover:text-white transition-colors cursor-pointer"
             >
               <Square className="h-3 w-3" />
             </button>
@@ -211,7 +255,8 @@ export function AppShell({
               type="button"
               onClick={() => minkeyApi.closeToTray()}
               title="Ẩn xuống khay hệ thống (MinKey vẫn tiếp tục gõ)"
-              className="flex h-7 w-8 items-center justify-center rounded-lg text-slate-400 hover:bg-rose-500/80 hover:text-white transition-colors"
+              aria-label="Ẩn xuống khay hệ thống"
+              className="btn-close-window flex h-7 w-8 items-center justify-center rounded-lg text-slate-400 hover:bg-rose-500/80 hover:text-white transition-colors cursor-pointer"
             >
               <X className="h-4 w-4" />
             </button>
@@ -274,7 +319,7 @@ export function AppShell({
               onClick={onToggleVi}
               className={`flex w-full items-center justify-between rounded-xl border px-3.5 py-2.5 transition-all cursor-pointer ${
                 isVi
-                  ? "border-cyan-400/35 bg-gradient-to-r from-indigo-600/30 to-cyan-500/20 text-white shadow-[0_0_24px_rgba(6,182,212,0.18)]"
+                  ? "border-cyan-400/35 bg-gradient-to-r from-indigo-600/25 to-cyan-500/20 text-white shadow-[0_0_24px_rgba(6,182,212,0.14)]"
                   : "border-white/10 bg-white/[0.03] text-slate-300 hover:bg-white/[0.06]"
               }`}
             >
@@ -283,7 +328,7 @@ export function AppShell({
                   className={`flex h-6 w-6 items-center justify-center rounded-md font-mono text-xs font-bold ${
                     isVi
                       ? "bg-cyan-400 text-slate-950"
-                      : "bg-slate-700 text-slate-200"
+                      : "badge-en-neutral"
                   }`}
                 >
                   {isVi ? "V" : "E"}
@@ -297,7 +342,7 @@ export function AppShell({
                   </div>
                 </div>
               </div>
-              <kbd className="kbd-cap">Alt Z</kbd>
+              <kbd className="kbd-cap">{quickToggleKeycap}</kbd>
             </button>
 
             <button
@@ -311,7 +356,7 @@ export function AppShell({
 
             <div className="flex items-center justify-between px-1 pt-1 text-[10px] text-slate-500">
               <span>Tác giả</span>
-              <span className="bg-gradient-to-r from-indigo-300 to-cyan-300 bg-clip-text font-semibold text-transparent">
+              <span className="author-gradient-text font-semibold">
                 Quốc Minh
               </span>
             </div>
@@ -320,15 +365,33 @@ export function AppShell({
 
         {/* Main Content Viewport */}
         <main className="flex-1 overflow-y-auto p-6 select-text">
-          <motion.div
-            key={activeTab}
-            initial={{ opacity: 0, y: 6 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.18, ease: "easeOut" }}
-            className="mx-auto max-w-4xl"
-          >
-            {children}
-          </motion.div>
+          <div className="mx-auto max-w-4xl">
+            {errorBanner && (
+              <div className="mb-4 flex items-start justify-between gap-3 rounded-xl border border-rose-400/35 bg-rose-500/15 px-4 py-2.5 text-xs text-rose-200 leading-relaxed">
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-300" />
+                  <span>{errorBanner}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={onDismissError}
+                  aria-label="Đóng thông báo lỗi"
+                  className="shrink-0 rounded-md p-0.5 text-rose-300 hover:bg-rose-500/20 cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+
+            <motion.div
+              key={activeTab}
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.18, ease: "easeOut" }}
+            >
+              {children}
+            </motion.div>
+          </div>
         </main>
       </div>
     </div>

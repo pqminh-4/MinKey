@@ -57,8 +57,15 @@ fn main() {
             PlatformEvent::RequestOpenDashboard => {
                 println!("  🎛️ Yêu cầu mở Bảng điều khiển MinKey (sẽ tích hợp UI kính mờ ở Giai đoạn 3)!");
             }
-            PlatformEvent::HookError(err) => {
-                eprintln!("  ❌ Lỗi Hook: {err}");
+            PlatformEvent::HookError { message } => {
+                eprintln!("  ❌ Lỗi Hook: {message}");
+            }
+            PlatformEvent::UpdateAvailableNotification { version, summary, .. } => {
+                println!("  ✨ Có bản cập nhật mới v{version}: {summary}");
+            }
+            PlatformEvent::UpdateNotificationCleared => {}
+            PlatformEvent::RequestOpenUpdateDialog => {
+                println!("  ⬆️ Yêu cầu mở hộp thoại cập nhật MinKey!");
             }
             PlatformEvent::RequestQuit => {
                 println!("\n👋 Đang gỡ Hook an toàn và thoát MinKey...");

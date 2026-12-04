@@ -32,6 +32,7 @@ interface ToolkitProfilesPageProps {
   snapshot: AppSnapshot;
   onSnapshotUpdated: (snap: AppSnapshot) => void;
   onUpdateFound: (info: UpdateInfo) => void;
+  onClearPendingUpdate: () => void;
 }
 
 const CHARSETS: Array<{ id: Charset; label: string }> = [
@@ -54,6 +55,7 @@ export function ToolkitProfilesPage({
   snapshot,
   onSnapshotUpdated,
   onUpdateFound,
+  onClearPendingUpdate,
 }: ToolkitProfilesPageProps) {
   const [srcCharset, setSrcCharset] = useState<Charset>("unicode");
   const [dstCharset, setDstCharset] = useState<Charset>("unicode");
@@ -86,19 +88,23 @@ export function ToolkitProfilesPage({
     toastTimerRef.current = window.setTimeout(() => {
       setToast(null);
       toastTimerRef.current = null;
-    }, 3200);
+    }, 3600);
   };
 
   const runConversion = async (textOverride?: string) => {
     const src = textOverride ?? inputText;
-    const res = await minkeyApi.convertCharsetText(
-      src,
-      srcCharset,
-      dstCharset,
-      stripAccents,
-      caseMode
-    );
-    setOutputText(res);
+    try {
+      const res = await minkeyApi.convertCharsetText(
+        src,
+        srcCharset,
+        dstCharset,
+        stripAccents,
+        caseMode
+      );
+      setOutputText(res);
+    } catch (err) {
+      notify(`Lỗi chuyển mã: ${String(err)}`);
+    }
   };
 
   const handlePasteAndConvert = async () => {
@@ -127,10 +133,14 @@ export function ToolkitProfilesPage({
 
   const handleCreateProfile = async () => {
     if (!newProfileName.trim()) return;
-    const snap = await minkeyApi.createProfile(newProfileName);
-    onSnapshotUpdated(snap);
-    setNewProfileName("");
-    notify("Đã tạo hồ sơ cấu hình mới!");
+    try {
+      const snap = await minkeyApi.createProfile(newProfileName);
+      onSnapshotUpdated(snap);
+      setNewProfileName("");
+      notify("Đã tạo hồ sơ cấu hình mới!");
+    } catch (err) {
+      notify(`Lỗi tạo hồ sơ: ${String(err)}`);
+    }
   };
 
   const handleExportProfileFile = async () => {
@@ -142,7 +152,7 @@ export function ToolkitProfilesPage({
       a.href = url;
       a.download = "minkey-profiles.minkey.json";
       a.click();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 
       let copied = false;
       try {
@@ -193,7 +203,7 @@ export function ToolkitProfilesPage({
       />
 
       {toast && (
-        <div className="rounded-xl border border-cyan-400/30 bg-cyan-500/15 px-4 py-2.5 text-xs font-medium text-cyan-200">
+        <div className="rounded-xl border border-cyan-400/30 bg-cyan-500/15 px-4 py-2.5 text-xs font-medium text-cyan-200 leading-relaxed">
           {toast}
         </div>
       )}
@@ -240,7 +250,7 @@ export function ToolkitProfilesPage({
               if (next) {
                 notify(
                   snap.auto_start_elevated
-                    ? "Đã bật tự khởi động cùng Windows với quyền Administrator (Windows Task Scheduler · không hiện UAC khi bật máy)!"
+                    ? "Đã bật tự khởi động cùng Windows với quyền Administrator (Task Scheduler COM · không hiện UAC khi bật máy)!"
                     : "Đã bật tự động khởi động MinKey cùng Windows!"
                 );
               } else {
@@ -251,7 +261,7 @@ export function ToolkitProfilesPage({
             }
           }}
           label="Khởi động MinKey tự động cùng Windows"
-          description="Tự khởi chạy sẵn sàng ngay khi bạn đăng nhập máy tính (tự dùng Task Scheduler quyền cao nhất khi bật quyền Admin)."
+          description="Tự khởi chạy sẵn sàng ngay khi bạn đăng nhập máy tính (tự dùng Task Scheduler 2.0 COM khi bật quyền Admin trong Program Files)."
           badge={
             snapshot.auto_start_enabled
               ? snapshot.auto_start_elevated
@@ -295,7 +305,9 @@ export function ToolkitProfilesPage({
               onSnapshotUpdated(snap);
               notify(
                 next
-                  ? "Đã bật tự động quyền Administrator (Task Scheduler không UAC lúc mở máy & tự nâng quyền khi mở thủ công)."
+                  ? snap.can_use_elevated_auto_start
+                    ? "Đã bật tự động quyền Administrator (Task Scheduler không UAC lúc mở máy & tự nâng quyền khi mở thủ công)."
+                    : "Đã bật tự nâng quyền khi mở thủ công. Lưu ý: Task Scheduler quyền Admin lúc khởi động chỉ kích hoạt khi cài MinKey vào C:\\Program Files để chống leo thang đặc quyền."
                   : "Đã tắt tự động nâng quyền Administrator."
               );
             } catch (err) {
@@ -303,34 +315,50 @@ export function ToolkitProfilesPage({
             }
           }}
           label="Tự động chạy với quyền Administrator"
-          description="Gõ tiếng Việt mượt trong mọi cửa sổ quyền Admin (Terminal, Regedit, Game). Khi bật cùng Tự khởi động sẽ đăng ký Task Scheduler không hỏi UAC mỗi lần bật máy."
-          badge="Admin"
+          description={
+            snapshot.can_use_elevated_auto_start
+              ? "Gõ tiếng Việt mượt trong mọi cửa sổ quyền Admin (Terminal, Regedit, Game). Khi bật cùng Tự khởi động sẽ đăng ký Task Scheduler không hỏi UAC mỗi lần bật máy."
+              : "Đang chạy từ thư mục người dùng (Portable): để đảm bảo bảo mật Windows, Task Scheduler tự khởi động quyền Admin chỉ cho phép khi cài vào C:\\Program Files (bộ cài NSIS/MSI)."
+          }
+          badge={snapshot.can_use_elevated_auto_start ? "Admin" : "Portable"}
         />
 
         <GlassToggle
           checked={snapshot.auto_check_updates}
           onChange={async (next) => {
-            const snap = await minkeyApi.setAutoCheckUpdates(next);
-            onSnapshotUpdated(snap);
-            notify(
-              next
-                ? "Đã bật tự động kiểm tra bản cập nhật mới ở tầng nền!"
-                : "Đã tắt tự động kiểm tra cập nhật nền."
-            );
+            try {
+              const snap = await minkeyApi.setAutoCheckUpdates(next);
+              onSnapshotUpdated(snap);
+              notify(
+                next
+                  ? "Đã bật tự động kiểm tra bản cập nhật mới ở tầng nền!"
+                  : "Đã tắt tự động kiểm tra cập nhật nền."
+              );
+            } catch (err) {
+              notify(String(err));
+            }
           }}
           label="Tự động kiểm tra & thông báo phiên bản mới"
-          description="Kiểm tra định kỳ từ GitHub Releases (kể cả khi đang chạy ẩn dưới khay hệ thống) và xác thực chữ ký số Ed25519 trước khi cập nhật."
+          description={
+            snapshot.is_portable
+              ? "Kiểm tra từ GitHub Releases và tự tải bản Portable mới vào cùng thư mục sau khi xác thực chữ ký Ed25519."
+              : "Kiểm tra định kỳ từ GitHub Releases (kể cả khi đang chạy ẩn dưới khay hệ thống) và xác thực chữ ký số Ed25519 trước khi cập nhật."
+          }
           badge="Auto-Update"
         />
 
         <GlassToggle
           checked={snapshot.eco_ram_mode}
           onChange={async (next) => {
-            const snap = await minkeyApi.setAppPreferences(
-              next,
-              snapshot.ui_theme
-            );
-            onSnapshotUpdated(snap);
+            try {
+              const snap = await minkeyApi.setAppPreferences(
+                next,
+                snapshot.ui_theme
+              );
+              onSnapshotUpdated(snap);
+            } catch (err) {
+              notify(String(err));
+            }
           }}
           label="Chế độ Eco RAM (Giải phóng WebView khi đóng bảng điều khiển)"
           description="Khi bật, nhấn dấu X sẽ giải phóng hoàn toàn bộ nhớ giao diện, chỉ giữ lại nhân bắt phím & Floating HUD siêu nhẹ (~8–12MB) dưới System Tray."
@@ -341,11 +369,15 @@ export function ToolkitProfilesPage({
           checked={snapshot.ui_theme === "light"}
           onChange={async (nextLight) => {
             const nextTheme = nextLight ? "light" : "dark";
-            const snap = await minkeyApi.setAppPreferences(
-              snapshot.eco_ram_mode,
-              nextTheme
-            );
-            onSnapshotUpdated(snap);
+            try {
+              const snap = await minkeyApi.setAppPreferences(
+                snapshot.eco_ram_mode,
+                nextTheme
+              );
+              onSnapshotUpdated(snap);
+            } catch (err) {
+              notify(String(err));
+            }
           }}
           label="Giao diện Sáng (Frosted Pearl Light Glass)"
           description="Chuyển đổi giữa nền kính mờ tối Obsidian Aurora và nền kính mờ sáng hài hoà cùng hiệu ứng Acrylic/Mica của Windows 11."
@@ -438,7 +470,7 @@ export function ToolkitProfilesPage({
           </div>
         </div>
 
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
             <input
               type="checkbox"
@@ -452,7 +484,7 @@ export function ToolkitProfilesPage({
           <button
             type="button"
             onClick={() => void runConversion()}
-            className="rounded-xl bg-gradient-to-r from-indigo-500 to-cyan-500 px-4 py-1.5 text-xs font-semibold text-white cursor-pointer"
+            className="btn-cta-primary rounded-xl bg-gradient-to-r from-indigo-500 to-cyan-500 px-4 py-1.5 text-xs font-semibold text-white cursor-pointer"
           >
             Thực hiện Chuyển đổi
           </button>
@@ -537,8 +569,12 @@ export function ToolkitProfilesPage({
                 <button
                   type="button"
                   onClick={async () => {
-                    const snap = await minkeyApi.switchProfile(prof.id);
-                    onSnapshotUpdated(snap);
+                    try {
+                      const snap = await minkeyApi.switchProfile(prof.id);
+                      onSnapshotUpdated(snap);
+                    } catch (err) {
+                      notify(`Lỗi chuyển hồ sơ: ${String(err)}`);
+                    }
                   }}
                   className="text-left cursor-pointer"
                 >
@@ -557,9 +593,13 @@ export function ToolkitProfilesPage({
                         type="button"
                         onClick={async () => {
                           setConfirmDeleteId(null);
-                          const snap = await minkeyApi.deleteProfile(prof.id);
-                          onSnapshotUpdated(snap);
-                          notify(`Đã xoá hồ sơ "${prof.name}".`);
+                          try {
+                            const snap = await minkeyApi.deleteProfile(prof.id);
+                            onSnapshotUpdated(snap);
+                            notify(`Đã xoá hồ sơ "${prof.name}".`);
+                          } catch (err) {
+                            notify(`Lỗi xoá hồ sơ: ${String(err)}`);
+                          }
                         }}
                         className="rounded-lg border border-rose-400/45 bg-rose-500/20 px-2 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/35 cursor-pointer"
                       >
@@ -590,7 +630,7 @@ export function ToolkitProfilesPage({
       </GlassCard>
 
       {/* Author & Software Attribution Card */}
-      <GlassCard className="relative overflow-hidden border-indigo-400/20 bg-gradient-to-br from-indigo-500/[0.08] via-slate-900/40 to-cyan-500/[0.06]">
+      <GlassCard className="author-card-surface relative overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-3.5">
             <MinKeyLogo
@@ -609,7 +649,7 @@ export function ToolkitProfilesPage({
               <p className="mt-1 flex items-center gap-1.5 text-xs text-slate-300">
                 <Sparkles className="h-3.5 w-3.5 text-cyan-300" />
                 <span>Thiết kế & Phát triển bởi</span>
-                <strong className="bg-gradient-to-r from-indigo-300 via-cyan-200 to-emerald-200 bg-clip-text font-semibold text-transparent">
+                <strong className="author-gradient-text font-semibold">
                   Quốc Minh
                 </strong>
               </p>
@@ -626,9 +666,12 @@ export function ToolkitProfilesPage({
                 try {
                   const found = await minkeyApi.checkForUpdates(true);
                   if (found) {
-                    setUpdateCheckNote(`Đã phát hiện phiên bản mới v${found.latest_version}!`);
+                    setUpdateCheckNote(
+                      `Đã phát hiện phiên bản mới v${found.latest_version}!`
+                    );
                     onUpdateFound(found);
                   } else {
+                    onClearPendingUpdate();
                     const msg = `Bạn đang dùng phiên bản mới nhất (v${snapshot.app_version})!`;
                     setUpdateCheckNote(msg);
                     notify(msg);

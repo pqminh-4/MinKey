@@ -7,7 +7,9 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::Threading::{
     CreateMutexW, OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS,
 };
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, PostMessageW, WM_APP,
+};
 use windows::core::PCWSTR;
 
 const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\MinKey_Desktop_SingleInstance_v1\0";
@@ -100,16 +102,31 @@ impl Drop for SingleInstanceGuard {
 
 pub fn signal_existing_instance_open_dashboard() {
     let class_w: Vec<u16> = TRAY_WND_CLASS.encode_utf16().collect();
-    unsafe {
-        if let Ok(hwnd) = FindWindowW(PCWSTR(class_w.as_ptr()), PCWSTR::null())
-            && !hwnd.0.is_null()
-        {
-            let _ = PostMessageW(
-                hwnd,
-                WM_TRAY_OPEN_DASHBOARD_EXTERNAL,
-                WPARAM(0),
-                LPARAM(0),
-            );
+    // Retry briefly in case the primary instance acquired the mutex and is still creating its tray window.
+    for attempt in 0..20 {
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(PCWSTR(class_w.as_ptr()), PCWSTR::null())
+                && !hwnd.0.is_null()
+            {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid != 0 {
+                    let _ = AllowSetForegroundWindow(pid);
+                }
+                if PostMessageW(
+                    hwnd,
+                    WM_TRAY_OPEN_DASHBOARD_EXTERNAL,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+                .is_ok()
+                {
+                    return;
+                }
+            }
+        }
+        if attempt < 19 {
+            thread::sleep(Duration::from_millis(40));
         }
     }
 }

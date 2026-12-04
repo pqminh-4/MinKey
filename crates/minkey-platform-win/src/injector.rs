@@ -35,9 +35,33 @@ impl InjectionMode {
             explicit => explicit,
         }
     }
+
+    /// Narrowed smart `Auto` resolution:
+    /// - `excel.exe` always uses `AutocompleteSafe` (formula/cell suggestions).
+    /// - Browsers (`chrome.exe`, `msedge.exe`, `brave.exe`, `firefox.exe`, etc.) use `AutocompleteSafe`
+    ///   ONLY when the focused control is detected as an address bar / search combobox (`browser_autocomplete_focused`),
+    ///   avoiding `\u{00A0}` + Backspace issues in Google Docs, Notion, Messenger, and `<input maxlength>`!
+    pub fn resolve_for_context(
+        self,
+        exe_name_lower: &str,
+        browser_autocomplete_focused: bool,
+    ) -> Self {
+        match self {
+            Self::Auto => {
+                if exe_name_lower == "excel.exe"
+                    || (is_browser_app(exe_name_lower) && browser_autocomplete_focused)
+                {
+                    Self::AutocompleteSafe
+                } else {
+                    Self::FastAtomic
+                }
+            }
+            explicit => explicit,
+        }
+    }
 }
 
-pub fn is_autocomplete_heavy_app(exe_lower: &str) -> bool {
+pub fn is_browser_app(exe_lower: &str) -> bool {
     matches!(
         exe_lower,
         "chrome.exe"
@@ -49,30 +73,67 @@ pub fn is_autocomplete_heavy_app(exe_lower: &str) -> bool {
             | "vivaldi.exe"
             | "arc.exe"
             | "zen.exe"
-            | "excel.exe"
     )
 }
 
+pub fn is_autocomplete_heavy_app(exe_lower: &str) -> bool {
+    exe_lower == "excel.exe" || is_browser_app(exe_lower)
+}
+
+const MAX_INJECT_CHARS: usize = 4096;
+const SEND_INPUT_CHUNK_SIZE: usize = 200;
+
 /// Injects `backspace_count` deletions followed by `insert_text` and `cursor_move_left` left-arrow steps
-/// in a single atomic Win32 `SendInput` batch.
+/// via Win32 `SendInput`. Returns `true` if input events were accepted by Windows (or nothing needed sending).
 pub fn inject_replacement(
     backspace_count: usize,
     insert_text: &str,
     cursor_move_left: usize,
     mode: InjectionMode,
     foreground_exe_lower: &str,
-) {
-    let resolved_mode = mode.resolve_for_process(foreground_exe_lower);
+) -> bool {
+    inject_replacement_with_context(
+        backspace_count,
+        insert_text,
+        cursor_move_left,
+        mode,
+        foreground_exe_lower,
+        is_browser_app(foreground_exe_lower),
+    )
+}
+
+/// Context-aware injection supporting narrowed browser autocomplete detection, Shift anti-sticky guard,
+/// chunked `SendInput` batching, and UIPI failure reporting.
+pub fn inject_replacement_with_context(
+    backspace_count: usize,
+    insert_text: &str,
+    cursor_move_left: usize,
+    mode: InjectionMode,
+    foreground_exe_lower: &str,
+    browser_autocomplete_focused: bool,
+) -> bool {
+    let resolved_mode = mode.resolve_for_context(foreground_exe_lower, browser_autocomplete_focused);
     let use_autocomplete_fix =
         backspace_count > 0 && resolved_mode == InjectionMode::AutocompleteSafe;
 
-    let estimated_events =
-        (backspace_count + insert_text.len() + cursor_move_left + 8) * 2;
-    let mut inputs: Vec<INPUT> = Vec::with_capacity(estimated_events);
+    // Cap overly huge expansions (e.g., giant `{{clipboard}}` snippets) to protect the OS input queue
+    let safe_insert: String;
+    let text_to_emit: &str = if insert_text.chars().count() > MAX_INJECT_CHARS {
+        safe_insert = insert_text.chars().take(MAX_INJECT_CHARS).collect();
+        &safe_insert
+    } else {
+        insert_text
+    };
 
-    // Release physically held Shift before `VK_BACK` / `VK_LEFT` so apps/terminals don't interpret
-    // `Shift+Backspace` or select text with `Shift+Left`, then re-press Shift at the end of the batch!
-    let needs_unshifted_nav = backspace_count > 0 || cursor_move_left > 0;
+    let estimated_events =
+        (backspace_count + text_to_emit.len() + cursor_move_left + 8) * 2;
+    let mut inputs: Vec<INPUT> = Vec::with_capacity(estimated_events.min(8192));
+
+    // Release physically held Shift before `VK_BACK` / `VK_LEFT` / `VK_RETURN` / `VK_TAB`
+    // so apps/terminals don't interpret `Shift+Backspace`, `Shift+Left`, `Shift+Enter`, or `Shift+Tab`.
+    let needs_unshifted_nav = backspace_count > 0
+        || cursor_move_left > 0
+        || text_to_emit.contains(['\n', '\t']);
     let lshift_down =
         needs_unshifted_nav && unsafe { GetAsyncKeyState(i32::from(VK_LSHIFT.0)) } < 0;
     let rshift_down =
@@ -84,8 +145,8 @@ pub fn inject_replacement(
         push_vk_event(&mut inputs, VK_RSHIFT, KEYEVENTF_KEYUP);
     }
 
-    // 1. Browser / Excel inline autocomplete fix:
-    // Inject a harmless non-breaking space `\u{00A0}` to overwrite any highlighted suggestion suffix,
+    // 1. Browser Omnibox / Excel inline autocomplete fix:
+    // Inject a harmless non-breaking space `\u{00A0}` to dismiss highlighted suggestion suffix,
     // then immediately delete that `\u{00A0}` before deleting the target characters!
     if use_autocomplete_fix {
         push_unicode_unit(&mut inputs, 0x00A0);
@@ -98,7 +159,7 @@ pub fn inject_replacement(
     }
 
     // 3. Emit replacement text (`\n` -> VK_RETURN, `\t` -> VK_TAB, everything else -> UTF-16 Unicode)
-    for ch in insert_text.chars() {
+    for ch in text_to_emit.chars() {
         match ch {
             '\n' => push_vk_tap(&mut inputs, VK_RETURN, false),
             '\r' => {}
@@ -118,19 +179,40 @@ pub fn inject_replacement(
         push_vk_tap(&mut inputs, VK_LEFT, true);
     }
 
-    // 5. Restore physically held Shift keys so continuous uppercase typing stays unbroken
-    if lshift_down {
-        push_vk_event(&mut inputs, VK_LSHIFT, KEYBD_EVENT_FLAGS(0));
-    }
-    if rshift_down {
-        push_vk_event(&mut inputs, VK_RSHIFT, KEYBD_EVENT_FLAGS(0));
+    if inputs.is_empty() {
+        return true;
     }
 
-    if !inputs.is_empty() {
-        unsafe {
-            let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    let mut all_sent = true;
+    for chunk in inputs.chunks(SEND_INPUT_CHUNK_SIZE) {
+        let sent = unsafe { SendInput(chunk, std::mem::size_of::<INPUT>() as i32) };
+        if sent == 0 {
+            all_sent = false;
+            break;
         }
     }
+
+    // 5. Anti-Sticky-Shift restore: only re-press Shift if the physical Shift key is STILL held down!
+    let mut restore_shift: Vec<INPUT> = Vec::with_capacity(2);
+    if lshift_down && unsafe { GetAsyncKeyState(i32::from(VK_LSHIFT.0)) } < 0 {
+        push_vk_event(&mut restore_shift, VK_LSHIFT, KEYBD_EVENT_FLAGS(0));
+    }
+    if rshift_down && unsafe { GetAsyncKeyState(i32::from(VK_RSHIFT.0)) } < 0 {
+        push_vk_event(&mut restore_shift, VK_RSHIFT, KEYBD_EVENT_FLAGS(0));
+    }
+    if !restore_shift.is_empty() {
+        unsafe {
+            let _ = SendInput(&restore_shift, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    all_sent
+}
+
+/// Directly injects plain Unicode text via `SendInput` (without touching the Windows Clipboard).
+/// Useful for short inline replacements when preserving rich/image clipboard contents!
+pub fn inject_unicode_text_direct(text: &str) -> bool {
+    inject_replacement_with_context(0, text, 0, InjectionMode::FastAtomic, "", false)
 }
 
 fn push_vk_tap(inputs: &mut Vec<INPUT>, vk: VIRTUAL_KEY, extended: bool) {

@@ -77,6 +77,11 @@ function applyAiWindowTheme(theme: string) {
   root.dataset.theme = normalized;
   root.classList.toggle("dark", normalized === "dark");
   root.classList.toggle("light", normalized === "light");
+  try {
+    window.localStorage.setItem("minkey-theme", normalized);
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 export function AiCommandBarWindow() {
@@ -92,56 +97,83 @@ export function AiCommandBarWindow() {
   );
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
-  const requestSeqRef = useRef(0);
 
-  const loadSnapshotAndSession = useCallback(async () => {
-    const [snap, sess] = await Promise.all([
-      minkeyApi.getSnapshot(),
-      minkeyApi.getAiSession(),
-    ]);
-    applyAiWindowTheme(snap.ui_theme);
-    setAiCfg(snap.ai);
-    setTargetHwnd(sess.target_hwnd);
-    if (sess.selected_text) setInputText(sess.selected_text);
+  const requestSeqRef = useRef(0);
+  const copiedTimerRef = useRef<number | null>(null);
+  const dismissTimerRef = useRef<number | null>(null);
+  const customInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingProviderSwitchRef = useRef<Promise<void>>(Promise.resolve());
+
+  const clearPendingTimers = useCallback(() => {
+    if (copiedTimerRef.current !== null) {
+      window.clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = null;
+    }
+    if (dismissTimerRef.current !== null) {
+      window.clearTimeout(dismissTimerRef.current);
+      dismissTimerRef.current = null;
+    }
   }, []);
 
   useEffect(() => {
-    void loadSnapshotAndSession();
-
     let disposed = false;
-    let unlisten: (() => void) | undefined;
-    void minkeyApi
-      .onAiSession((sess) => {
+    const unlisteners: Array<() => void> = [];
+
+    void Promise.all([minkeyApi.getSnapshot(), minkeyApi.getAiSession()])
+      .then(([snap, sess]) => {
         if (disposed) return;
+        applyAiWindowTheme(snap.ui_theme);
+        setAiCfg(snap.ai);
+        setTargetHwnd(sess.target_hwnd);
+        if (sess.selected_text) setInputText(sess.selected_text);
+      })
+      .catch((err) => {
+        if (!disposed) setErrorMsg(String(err));
+      });
+
+    void Promise.all([
+      minkeyApi.onAiSession((sess) => {
+        if (disposed) return;
+        clearPendingTimers();
         // Invalidate any in-flight AI response from a previous session!
         requestSeqRef.current += 1;
-        void minkeyApi.getSnapshot().then((snap) => {
-          if (disposed) return;
-          applyAiWindowTheme(snap.ui_theme);
-          setAiCfg(snap.ai);
-        });
+        void minkeyApi
+          .getSnapshot()
+          .then((snap) => {
+            if (disposed) return;
+            applyAiWindowTheme(snap.ui_theme);
+            setAiCfg(snap.ai);
+          })
+          .catch(() => {});
         setTargetHwnd(sess.target_hwnd);
         setInputText(sess.selected_text || "");
         setCustomPrompt("");
         setResult(null);
         setWebDispatchedPrompt(null);
         setErrorMsg(null);
+        setCopied(false);
         setLoading(false);
         setDispatchingWeb(false);
-      })
-      .then((fn) => {
-        if (disposed) {
-          fn();
-        } else {
-          unlisten = fn;
+      }),
+      minkeyApi.onThemeChanged((theme) => {
+        if (!disposed) {
+          applyAiWindowTheme(theme);
         }
-      });
+      }),
+    ]).then((fns) => {
+      if (disposed) {
+        fns.forEach((fn) => fn());
+      } else {
+        unlisteners.push(...fns);
+      }
+    });
 
     return () => {
       disposed = true;
-      if (unlisten) unlisten();
+      clearPendingTimers();
+      unlisteners.forEach((fn) => fn());
     };
-  }, [loadSnapshotAndSession]);
+  }, [clearPendingTimers]);
 
   const activeProvider = aiCfg?.provider ?? "gemini_web";
   const isWebCompanion =
@@ -150,6 +182,14 @@ export function AiCommandBarWindow() {
 
   const switchProvider = async (nextProvider: string) => {
     if (!aiCfg) return;
+    requestSeqRef.current += 1;
+    setLoading(false);
+    setDispatchingWeb(false);
+    setResult(null);
+    setWebDispatchedPrompt(null);
+    setErrorMsg(null);
+
+    const prevCfg = aiCfg;
     const updated: AiAssistantConfig = {
       ...aiCfg,
       provider: nextProvider,
@@ -162,9 +202,18 @@ export function AiCommandBarWindow() {
           : aiCfg.model,
     };
     setAiCfg(updated);
-    setWebDispatchedPrompt(null);
-    setErrorMsg(null);
-    await minkeyApi.updateAiSettings(updated);
+
+    const promise = minkeyApi
+      .updateAiSettings(updated)
+      .then((snap) => {
+        setAiCfg(snap.ai);
+      })
+      .catch((err) => {
+        setAiCfg(prevCfg);
+        setErrorMsg(String(err));
+      });
+    pendingProviderSwitchRef.current = promise;
+    await promise;
   };
 
   const runAction = useCallback(
@@ -177,6 +226,10 @@ export function AiCommandBarWindow() {
 
       setErrorMsg(null);
       const reqSeq = ++requestSeqRef.current;
+
+      // Ensure any just-clicked provider switch has persisted to Rust before running!
+      await pendingProviderSwitchRef.current;
+      if (reqSeq !== requestSeqRef.current) return;
 
       // Web Companion Mode (Direct Google / ChatGPT login — zero API key!)
       if (isWebCompanion) {
@@ -223,6 +276,14 @@ export function AiCommandBarWindow() {
     [activeProvider, dispatchingWeb, inputText, isWebCompanion, loading]
   );
 
+  const submitCustomPrompt = () => {
+    const trimmed = customPrompt.trim();
+    if (!trimmed || loading || dispatchingWeb) return;
+    setCustomPrompt("");
+    customInputRef.current?.blur();
+    void runAction({ kind: "custom", instruction: trimmed });
+  };
+
   const handleApply = useCallback(async () => {
     if (webDispatchedPrompt) {
       try {
@@ -235,12 +296,18 @@ export function AiCommandBarWindow() {
 
     if (!result?.output_text) return;
     if (targetHwnd !== 0) {
-      await minkeyApi.applyAiReplacement(result.output_text);
+      try {
+        await minkeyApi.applyAiReplacement(result.output_text);
+      } catch (err) {
+        setErrorMsg(String(err));
+      }
     } else {
       try {
         await navigator.clipboard.writeText(result.output_text);
         setCopied(true);
-        setTimeout(() => {
+        clearPendingTimers();
+        dismissTimerRef.current = window.setTimeout(() => {
+          dismissTimerRef.current = null;
           setCopied(false);
           void minkeyApi.dismissAiBar();
         }, 650);
@@ -248,7 +315,7 @@ export function AiCommandBarWindow() {
         setErrorMsg(`Không thể sao chép kết quả: ${String(err)}`);
       }
     }
-  }, [result, targetHwnd, webDispatchedPrompt]);
+  }, [clearPendingTimers, result, targetHwnd, webDispatchedPrompt]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -340,6 +407,7 @@ export function AiCommandBarWindow() {
         <button
           type="button"
           onClick={() => void minkeyApi.dismissAiBar()}
+          aria-label="Đóng thanh AI"
           className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-white/10 hover:text-white cursor-pointer"
         >
           <X className="h-3.5 w-3.5" />
@@ -368,16 +436,14 @@ export function AiCommandBarWindow() {
         {/* Custom Instruction Bar */}
         <div className="flex items-center gap-2">
           <input
+            ref={customInputRef}
             type="text"
             value={customPrompt}
             onChange={(e) => setCustomPrompt(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter" && customPrompt.trim()) {
                 e.preventDefault();
-                void runAction({
-                  kind: "custom",
-                  instruction: customPrompt.trim(),
-                });
+                submitCustomPrompt();
               }
             }}
             placeholder="Hoặc gõ yêu cầu tuỳ chỉnh (vd: Dịch sang tiếng Nhật, viết thành 3 ý)..."
@@ -386,13 +452,8 @@ export function AiCommandBarWindow() {
           <button
             type="button"
             disabled={loading || dispatchingWeb || !customPrompt.trim()}
-            onClick={() =>
-              void runAction({
-                kind: "custom",
-                instruction: customPrompt.trim(),
-              })
-            }
-            className="flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-indigo-500 to-cyan-500 px-3.5 py-2 text-xs font-semibold text-white disabled:opacity-40 cursor-pointer"
+            onClick={submitCustomPrompt}
+            className="btn-cta-primary flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-indigo-500 to-cyan-500 px-3.5 py-2 text-xs font-semibold text-white disabled:opacity-40 cursor-pointer"
           >
             <Send className="h-3.5 w-3.5" />
             <span>Gửi</span>
@@ -448,7 +509,7 @@ export function AiCommandBarWindow() {
               </button>
             </div>
 
-            <p className="text-[11px] text-slate-300 leading-relaxed">
+            <p className="whitespace-pre-line text-[11px] text-slate-300 leading-relaxed">
               {activeProvider === "chatgpt_web"
                 ? "1. Xem câu trả lời trong cửa sổ ChatGPT vừa mở và bấm nút Copy.\n2. Bấm nút bên dưới (hoặc nhấn Enter) để MinKey tự dán ngược vào đúng vị trí bạn đang gõ!"
                 : "1. Trong cửa sổ Gemini vừa mở, nhấn Ctrl + V rồi Enter.\n2. Bấm Copy câu trả lời từ Gemini, sau đó bấm nút bên dưới để MinKey dán thẳng vào ứng dụng gốc!"}
@@ -466,7 +527,7 @@ export function AiCommandBarWindow() {
               <button
                 type="button"
                 onClick={() => void handleApply()}
-                className="flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-indigo-500 to-cyan-500 px-3.5 py-1.5 text-xs font-semibold text-white shadow-[0_0_16px_rgba(6,182,212,0.3)] cursor-pointer"
+                className="btn-cta-primary flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-indigo-500 to-cyan-500 px-3.5 py-1.5 text-xs font-semibold text-white shadow-[0_0_16px_rgba(6,182,212,0.3)] cursor-pointer"
               >
                 <ClipboardPaste className="h-3.5 w-3.5" />
                 <span>Dán kết quả vừa Copy vào ứng dụng gốc (Enter)</span>
@@ -524,7 +585,13 @@ export function AiCommandBarWindow() {
                     try {
                       await navigator.clipboard.writeText(result.output_text);
                       setCopied(true);
-                      setTimeout(() => setCopied(false), 1500);
+                      if (copiedTimerRef.current !== null) {
+                        window.clearTimeout(copiedTimerRef.current);
+                      }
+                      copiedTimerRef.current = window.setTimeout(() => {
+                        copiedTimerRef.current = null;
+                        setCopied(false);
+                      }, 1500);
                     } catch (err) {
                       setErrorMsg(`Không thể sao chép: ${String(err)}`);
                     }
@@ -542,7 +609,7 @@ export function AiCommandBarWindow() {
                 <button
                   type="button"
                   onClick={() => void handleApply()}
-                  className="flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-indigo-500 to-cyan-500 px-3.5 py-1.5 text-xs font-semibold text-white shadow-[0_0_16px_rgba(6,182,212,0.3)] cursor-pointer"
+                  className="btn-cta-primary flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-indigo-500 to-cyan-500 px-3.5 py-1.5 text-xs font-semibold text-white shadow-[0_0_16px_rgba(6,182,212,0.3)] cursor-pointer"
                 >
                   <CornerDownLeft className="h-3.5 w-3.5" />
                   <span>

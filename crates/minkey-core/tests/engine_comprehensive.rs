@@ -635,3 +635,233 @@ fn test_snippet_safety_clipboard_casing_and_raw_fallback() {
     // Snippet trigger colliding with Telex tone key (`as` -> `á` before fallback) still expands!
     assert_eq!(engine.feed_str("as "), "Anh Sơn ");
 }
+
+#[test]
+fn test_v031_english_backspace_uu_diphthong_and_multibyte_backspace() {
+    // 1. P0: English mode (`snippets_in_english_mode = true`) Backspace must NOT wipe whole word
+    let en_cfg = EngineConfig {
+        vietnamese_enabled: false,
+        snippets_enabled: true,
+        snippets_in_english_mode: true,
+        ..Default::default()
+    };
+    let mut en = Engine::new(en_cfg.clone());
+    assert_eq!(en.feed_str("hello \u{0008}\u{0008}"), "hell");
+    let mut en2 = Engine::new(en_cfg.clone());
+    assert_eq!(en2.feed_str("kox\u{0008} "), "không ");
+    let mut en3 = Engine::new(en_cfg);
+    assert_eq!(en3.feed_str("foo cd\u{0008}\u{0008}\u{0008}"), "foo");
+
+    // 2. P1: `ưu` diphthong (`lưu`, `cứu`, `hữu`, `mưu`, `bưu`, `sưu`, `tựu`) across Telex/VNI/VIQR
+    assert_eq!(
+        telex_modern("luuw cuuws huuwx muuw buuw suuw tuuwj "),
+        "lưu cứu hữu mưu bưu sưu tựu "
+    );
+    let mut vni = Engine::new(EngineConfig {
+        input_method: InputMethod::Vni,
+        snippets_enabled: false,
+        ..Default::default()
+    });
+    assert_eq!(vni.feed_str("luu7 cuu71 huu74 "), "lưu cứu hữu ");
+    let mut viqr = Engine::new(EngineConfig {
+        input_method: InputMethod::Viqr,
+        snippets_enabled: false,
+        ..Default::default()
+    });
+    assert_eq!(viqr.feed_str("luu+ cuu+' "), "lưu cứu ");
+
+    // 3. P1: Backspacing last letter in multi-codepoint charsets leaves ZERO zombie chars
+    for charset in [Charset::VniWindows, Charset::Cp1258, Charset::UnicodeComposite] {
+        let mut e = Engine::new(EngineConfig {
+            charset,
+            snippets_enabled: false,
+            ..Default::default()
+        });
+        assert_eq!(e.feed_str("as\u{0008}"), "", "Failed for {charset:?}");
+        assert_eq!(e.feed_str("aas\u{0008}"), "", "Failed for {charset:?}");
+        assert_eq!(e.feed_str("as\u{0008}b"), "b", "Failed for {charset:?}");
+    }
+
+    // 4. P1: `{{cursor}}` measures target charset length (VniWindows / NFD)
+    let mut vni_snip = Engine::new(EngineConfig {
+        charset: Charset::VniWindows,
+        snippets_enabled: true,
+        ..Default::default()
+    });
+    vni_snip.snippets_mut().upsert(SnippetEntry {
+        trigger: "mail".to_string(),
+        expansion: "Kính gửi {{cursor}}, trân trọng!".to_string(),
+        category: "Email".to_string(),
+        enabled: true,
+        case_sensitive: false,
+    });
+    let expected_vni = convert_text(
+        "Kính gửi Anh Minh, trân trọng! ",
+        Charset::Unicode,
+        Charset::VniWindows,
+        false,
+        TextCaseTransform::Keep,
+    );
+    assert_eq!(vni_snip.feed_str("mail Anh Minh"), expected_vni);
+}
+
+#[test]
+fn test_v031_viqr_simpletelex_custom_and_english_double_tone() {
+    // 1. P1: VIQR sentence punctuation (`.` / `?`), `\` escape, and locked-word boundary
+    let mut viqr = Engine::new(EngineConfig {
+        input_method: InputMethod::Viqr,
+        snippets_enabled: false,
+        ..Default::default()
+    });
+    assert_eq!(viqr.feed_str("tie^'ng. "), "tiếng. ");
+    assert_eq!(viqr.feed_str("xin cha`o. "), "xin chào. ");
+    assert_eq!(viqr.feed_str("To^i ddi\\. "), "Tôi đi. ");
+    assert_eq!(viqr.feed_str("hello.to^i "), "hello.tôi ");
+
+    // 2. P1: SimpleTelex must NOT convert `[` `]` `{` `}` into `ơ` `ư`
+    let mut simple = Engine::new(EngineConfig {
+        input_method: InputMethod::SimpleTelex,
+        snippets_enabled: false,
+        ..Default::default()
+    });
+    assert_eq!(
+        simple.feed_str("[1, 2] {tieengs} w "),
+        "[1, 2] {tiếng} w "
+    );
+
+    // 3. P1: CustomKeymap with 2 shared circumflex keys & custom circumflex_o double undo
+    use minkey_core::CustomKeymap;
+    let mut c1 = Engine::new(EngineConfig {
+        input_method: InputMethod::Custom,
+        snippets_enabled: false,
+        custom_keymap: CustomKeymap {
+            circumflex_a: '^',
+            circumflex_e: '^',
+            circumflex_o: '6',
+            ..CustomKeymap::default()
+        },
+        ..Default::default()
+    });
+    assert_eq!(c1.feed_str("ta^ te^ co66 "), "tâ tê co6 ");
+
+    // 4. P1: Double-tone English words & Backspace on `pass` / `off` / `err`
+    for w in [
+        "worry ",
+        "warranty ",
+        "session ",
+        "issue ",
+        "assert ",
+        "assign ",
+        "sorry ",
+        "coffee ",
+        "dessert ",
+        "guess ",
+    ] {
+        assert_eq!(telex_modern(w), w, "Corrupted English word: {w:?}");
+    }
+    assert_eq!(telex_modern("pass\u{0008}"), "pas");
+    assert_eq!(telex_modern("pass\u{0008}\u{0008}"), "pa");
+    assert_eq!(telex_modern("off\u{0008}"), "of");
+    assert_eq!(telex_modern("err\u{0008}"), "er");
+
+    // 5. P2: Phonotactics, standalone `w` undo, `dinhdd`, `quick_end_consonants` & `ooo` Backspace
+    assert_eq!(
+        telex_modern("nginx giis quus worm worn AWS laws dud "),
+        "nginx giis quus worm worn AWS laws dud "
+    );
+    assert_eq!(telex_modern("waw giwaw wiw twnw Ww "), "waw giwaw wiw twnw W ");
+    assert_eq!(telex_modern("xooo\u{0008}k "), "xok ");
+
+    let mut no_restore = Engine::new(EngineConfig {
+        smart_english_restore: false,
+        snippets_enabled: false,
+        ..Default::default()
+    });
+    assert_eq!(no_restore.feed_str("dinhdd "), "dinhd ");
+
+    let mut no_spell = Engine::new(EngineConfig {
+        spellcheck_enabled: false,
+        smart_english_restore: false,
+        snippets_enabled: false,
+        ..Default::default()
+    });
+    assert_eq!(no_spell.feed_str("fee "), "fê ");
+
+    let mut quick_end = Engine::new(EngineConfig {
+        quick_end_consonants: true,
+        snippets_enabled: false,
+        ..Default::default()
+    });
+    assert_eq!(quick_end.feed_str("bag\u{0008}k "), "bank ");
+
+    // 6. P2: Snippets clipboard `{{cursor}}` safety, `{{{date}}}`, UniKey multiline/BOM/`#`, TitleCase, CP1258 `₫`
+    let mut engine = Engine::default();
+    engine.snippets_mut().upsert(SnippetEntry {
+        trigger: "cc".to_string(),
+        expansion: "Code: {{clipboard}}".to_string(),
+        category: "Test".to_string(),
+        enabled: true,
+        case_sensitive: false,
+    });
+    engine.snippets_mut().upsert(SnippetEntry {
+        trigger: "brace".to_string(),
+        expansion: "{{{date:YYYY}}}".to_string(),
+        category: "Test".to_string(),
+        enabled: true,
+        case_sensitive: false,
+    });
+    let ctx = SnippetContext {
+        timestamp: chrono::Local
+            .with_ymd_and_hms(2026, 12, 5, 1, 0, 0)
+            .unwrap(),
+        clipboard_text: "foo {{cursor}} bar".to_string(),
+    };
+    let cc = engine.snippets().expand("cc", &ctx).unwrap();
+    assert_eq!(cc.text, "Code: foo {{cursor}} bar");
+    assert_eq!(cc.cursor_move_left, 0);
+    assert_eq!(engine.snippets().expand("brace", &ctx).unwrap().text, "{2026}");
+
+    engine.snippets_mut().upsert(SnippetEntry {
+        trigger: "#sig".to_string(),
+        expansion: "Line1\nSĐT: 0901".to_string(),
+        category: "Test".to_string(),
+        enabled: true,
+        case_sensitive: false,
+    });
+    let exported = engine.snippets().export_unikey_format();
+    let mut imported_store = minkey_core::SnippetStore::new();
+    let n = imported_store.import_unikey_format(&format!("\u{FEFF}{exported}"));
+    assert!(n >= 1);
+    assert_eq!(
+        imported_store.expand("#sig", &ctx).unwrap().text,
+        "Line1\nSĐT: 0901"
+    );
+
+    assert_eq!(
+        convert_text(
+            "'việt nam' “việt nam” {việt nam}",
+            Charset::Unicode,
+            Charset::Unicode,
+            false,
+            TextCaseTransform::TitleCase
+        ),
+        "'Việt Nam' “Việt Nam” {Việt Nam}"
+    );
+    let cp = convert_text(
+        "50.000₫",
+        Charset::Unicode,
+        Charset::Cp1258,
+        false,
+        TextCaseTransform::Keep,
+    );
+    assert_eq!(
+        convert_text(
+            &cp,
+            Charset::Cp1258,
+            Charset::Unicode,
+            false,
+            TextCaseTransform::Keep
+        ),
+        "50.000₫"
+    );
+}

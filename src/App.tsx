@@ -9,6 +9,10 @@ import { OverviewPage } from "./pages/OverviewPage";
 import { PerAppPage } from "./pages/PerAppPage";
 import { SnippetsPage } from "./pages/SnippetsPage";
 import { ToolkitProfilesPage } from "./pages/ToolkitProfilesPage";
+import {
+  pushLiveTelemetry,
+  setInitialLatencyUs,
+} from "./stores/liveTelemetry";
 import type {
   AiAssistantConfig,
   AppSnapshot,
@@ -17,7 +21,6 @@ import type {
   NavTabId,
   PlatformSettings,
   SnippetEntry,
-  SyllableBreakdown,
   UpdateInfo,
   UpdateProgressEvent,
 } from "./types";
@@ -28,31 +31,54 @@ function applyDocumentTheme(theme: string) {
   root.dataset.theme = normalized;
   root.classList.toggle("dark", normalized === "dark");
   root.classList.toggle("light", normalized === "light");
+  try {
+    window.localStorage.setItem("minkey-theme", normalized);
+  } catch {
+    // Ignore storage quota / restriction errors
+  }
 }
 
 export function App() {
   const [snapshot, setSnapshot] = useState<AppSnapshot | null>(null);
+  const [bootError, setBootError] = useState<string | null>(null);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<NavTabId>("overview");
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [liveBreakdown, setLiveBreakdown] = useState<SyllableBreakdown | null>(
-    null
-  );
-  const [liveWord, setLiveWord] = useState("");
-  const [liveLatencyUs, setLiveLatencyUs] = useState(0);
   const [pendingUpdate, setPendingUpdate] = useState<UpdateInfo | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [updateProgress, setUpdateProgress] =
     useState<UpdateProgressEvent | null>(null);
   const fgRefreshTimerRef = useRef<number | null>(null);
+  const snapshotSeqRef = useRef(0);
 
-  useEffect(() => {
-    void minkeyApi.getSnapshot().then((snap) => {
+  const commitSnapshot = useCallback((next: AppSnapshot) => {
+    snapshotSeqRef.current += 1;
+    setSnapshot(next);
+  }, []);
+
+  const loadInitialSnapshot = useCallback(async () => {
+    setBootError(null);
+    try {
+      const seq = ++snapshotSeqRef.current;
+      const snap = await minkeyApi.getSnapshot();
+      if (seq !== snapshotSeqRef.current) return;
       setSnapshot(snap);
-      setLiveLatencyUs(snap.last_latency_us);
+      setInitialLatencyUs(snap.last_latency_us);
       setPendingUpdate(snap.pending_update);
       applyDocumentTheme(snap.ui_theme);
-    });
+      if (snap.open_update_modal_requested && snap.pending_update) {
+        setPaletteOpen(false);
+        setUpdateProgress(null);
+        setUpdateModalOpen(true);
+      }
+    } catch (err) {
+      setBootError(String(err));
+    }
   }, []);
+
+  useEffect(() => {
+    void loadInitialSnapshot();
+  }, [loadInitialSnapshot]);
 
   // Listen to background Rust updater events (available update, Tray Balloon click, download progress)
   useEffect(() => {
@@ -67,14 +93,22 @@ export function App() {
       }),
       minkeyApi.onOpenUpdateModal(() => {
         if (!disposed) {
-          void minkeyApi.getSnapshot().then((snap) => {
-            if (disposed) return;
-            setSnapshot(snap);
-            if (snap.pending_update) {
-              setPendingUpdate(snap.pending_update);
-              setUpdateModalOpen(true);
-            }
-          });
+          const seq = ++snapshotSeqRef.current;
+          void minkeyApi
+            .getSnapshot()
+            .then((snap) => {
+              if (disposed || seq !== snapshotSeqRef.current) return;
+              setSnapshot(snap);
+              if (snap.pending_update) {
+                setPendingUpdate(snap.pending_update);
+                setPaletteOpen(false);
+                setUpdateProgress(null);
+                setUpdateModalOpen(true);
+              }
+            })
+            .catch((err) => {
+              if (!disposed) setErrorBanner(String(err));
+            });
         }
       }),
       minkeyApi.onUpdateProgress((ev) => {
@@ -139,26 +173,35 @@ export function App() {
             ev.exe_name !== "minkey-app.exe" &&
             ev.exe_name !== "minkey.exe"
           ) {
-            // Debounce rapid Alt+Tab bursts to avoid flooding IPC with icon payloads
             if (fgRefreshTimerRef.current !== null) {
               window.clearTimeout(fgRefreshTimerRef.current);
             }
             fgRefreshTimerRef.current = window.setTimeout(() => {
               fgRefreshTimerRef.current = null;
               if (!disposed) {
-                void minkeyApi.getSnapshot().then((snap) => {
-                  if (!disposed) setSnapshot(snap);
-                });
+                const seq = ++snapshotSeqRef.current;
+                void minkeyApi
+                  .getSnapshot()
+                  .then((snap) => {
+                    if (!disposed && seq === snapshotSeqRef.current) {
+                      setSnapshot(snap);
+                    }
+                  })
+                  .catch(() => {
+                    // Non-fatal background refresh failure
+                  });
               }
             }, 300);
           }
         } else if (ev.type === "engine_state_updated") {
-          // Keep high-frequency typing telemetry isolated from root `snapshot` so other tabs don't re-render!
-          setLiveWord(ev.word_surface);
-          setLiveBreakdown(ev.breakdown);
-          if (ev.latency_us > 0) {
-            setLiveLatencyUs(ev.latency_us);
-          }
+          // Push keystroke telemetry into external store: ZERO root App/tab re-renders!
+          pushLiveTelemetry(ev.word_surface, ev.breakdown, ev.latency_us);
+        } else if (ev.type === "hook_error") {
+          setErrorBanner(
+            `Cảnh báo Hook bàn phím: ${ev.message || "Không thể khởi chạy hook hệ thống."}`
+          );
+        } else if (ev.type === "update_notification_cleared") {
+          setPendingUpdate(null);
         }
       })
       .then((fn) => {
@@ -179,9 +222,10 @@ export function App() {
     };
   }, []);
 
-  // Global Ctrl+K Command Palette shortcut inside the Dashboard
+  // Global Ctrl+K Command Palette shortcut inside the Dashboard (blocked while UpdateModal is open!)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (updateModalOpen) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setPaletteOpen((prev) => !prev);
@@ -189,56 +233,111 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [updateModalOpen]);
 
   const handleToggleVi = useCallback(async () => {
     if (!snapshot) return;
-    const next = await minkeyApi.setVietnameseEnabled(
-      !snapshot.engine.vietnamese_enabled
-    );
-    setSnapshot(next);
-  }, [snapshot]);
+    try {
+      const next = await minkeyApi.setVietnameseEnabled(
+        !snapshot.engine.vietnamese_enabled
+      );
+      commitSnapshot(next);
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  }, [commitSnapshot, snapshot]);
 
   const handleToggleTheme = useCallback(async () => {
     if (!snapshot) return;
-    const nextTheme = snapshot.ui_theme === "light" ? "dark" : "light";
+    const prevTheme = snapshot.ui_theme;
+    const nextTheme = prevTheme === "light" ? "dark" : "light";
     applyDocumentTheme(nextTheme);
-    const next = await minkeyApi.setAppPreferences(
-      snapshot.eco_ram_mode,
-      nextTheme
-    );
-    setSnapshot(next);
-  }, [snapshot]);
+    try {
+      const next = await minkeyApi.setAppPreferences(
+        snapshot.eco_ram_mode,
+        nextTheme
+      );
+      commitSnapshot(next);
+    } catch (err) {
+      applyDocumentTheme(prevTheme);
+      setErrorBanner(String(err));
+    }
+  }, [commitSnapshot, snapshot]);
 
-  const handleUpdateEngine = useCallback(async (cfg: EngineConfig) => {
-    const next = await minkeyApi.updateEngineConfig(cfg);
-    setSnapshot(next);
-  }, []);
+  const handleUpdateEngine = useCallback(
+    async (cfg: EngineConfig) => {
+      try {
+        const next = await minkeyApi.updateEngineConfig(cfg);
+        commitSnapshot(next);
+      } catch (err) {
+        setErrorBanner(String(err));
+      }
+    },
+    [commitSnapshot]
+  );
 
-  const handleUpdatePlatform = useCallback(async (plat: PlatformSettings) => {
-    const next = await minkeyApi.updatePlatformSettings(plat);
-    setSnapshot(next);
-  }, []);
+  const handleUpdatePlatform = useCallback(
+    async (plat: PlatformSettings) => {
+      try {
+        const next = await minkeyApi.updatePlatformSettings(plat);
+        commitSnapshot(next);
+      } catch (err) {
+        setErrorBanner(String(err));
+      }
+    },
+    [commitSnapshot]
+  );
 
-  const handleUpdateAi = useCallback(async (ai: AiAssistantConfig) => {
-    const next = await minkeyApi.updateAiSettings(ai);
-    setSnapshot(next);
-  }, []);
+  const handleUpdateAi = useCallback(
+    async (ai: AiAssistantConfig) => {
+      try {
+        const next = await minkeyApi.updateAiSettings(ai);
+        commitSnapshot(next);
+      } catch (err) {
+        setErrorBanner(String(err));
+        throw err;
+      }
+    },
+    [commitSnapshot]
+  );
 
-  const handleUpsertSnippet = useCallback(async (entry: SnippetEntry) => {
-    const next = await minkeyApi.upsertSnippet(entry);
-    setSnapshot(next);
-  }, []);
+  const handleUpsertSnippet = useCallback(
+    async (entry: SnippetEntry) => {
+      try {
+        const next = await minkeyApi.upsertSnippet(entry);
+        commitSnapshot(next);
+      } catch (err) {
+        setErrorBanner(String(err));
+        throw err;
+      }
+    },
+    [commitSnapshot]
+  );
 
-  const handleDeleteSnippet = useCallback(async (trigger: string) => {
-    const next = await minkeyApi.deleteSnippet(trigger);
-    setSnapshot(next);
-  }, []);
+  const handleDeleteSnippet = useCallback(
+    async (trigger: string) => {
+      try {
+        const next = await minkeyApi.deleteSnippet(trigger);
+        commitSnapshot(next);
+      } catch (err) {
+        setErrorBanner(String(err));
+        throw err;
+      }
+    },
+    [commitSnapshot]
+  );
 
-  const handleSwitchProfile = useCallback(async (id: string) => {
-    const next = await minkeyApi.switchProfile(id);
-    setSnapshot(next);
-  }, []);
+  const handleSwitchProfile = useCallback(
+    async (id: string) => {
+      try {
+        const next = await minkeyApi.switchProfile(id);
+        commitSnapshot(next);
+      } catch (err) {
+        setErrorBanner(String(err));
+      }
+    },
+    [commitSnapshot]
+  );
 
   const handleSelectMethod = useCallback(
     (method: InputMethod) => {
@@ -248,19 +347,44 @@ export function App() {
     [snapshot, handleUpdateEngine]
   );
 
-  const handleSkipUpdate = useCallback(async (version: string) => {
-    const next = await minkeyApi.skipUpdateVersion(version);
-    setSnapshot(next);
-    setPendingUpdate(null);
-    setUpdateModalOpen(false);
-  }, []);
+  const handleSkipUpdate = useCallback(
+    async (version: string) => {
+      try {
+        const next = await minkeyApi.skipUpdateVersion(version);
+        commitSnapshot(next);
+        setPendingUpdate(null);
+        setUpdateModalOpen(false);
+      } catch (err) {
+        setErrorBanner(String(err));
+      }
+    },
+    [commitSnapshot]
+  );
 
   if (!snapshot) {
     return (
-      <div className="flex h-screen w-screen items-center justify-center glass-shell rounded-2xl">
-        <div className="text-xs font-mono text-cyan-300 animate-pulse">
-          Đang khởi tạo MinKey Engine...
-        </div>
+      <div className="flex h-screen w-screen flex-col items-center justify-center gap-3 glass-shell rounded-2xl p-6 text-center">
+        {bootError ? (
+          <>
+            <div className="text-xs font-semibold text-rose-300">
+              Không thể khởi tạo dữ liệu từ MinKey Engine
+            </div>
+            <div className="max-w-md text-[11px] text-slate-400">
+              {bootError}
+            </div>
+            <button
+              type="button"
+              onClick={() => void loadInitialSnapshot()}
+              className="btn-cta-primary rounded-xl bg-gradient-to-r from-indigo-500 to-cyan-500 px-4 py-1.5 text-xs font-semibold text-white cursor-pointer"
+            >
+              Thử lại
+            </button>
+          </>
+        ) : (
+          <div className="text-xs font-mono text-cyan-300 animate-pulse">
+            Đang khởi tạo MinKey Engine...
+          </div>
+        )}
       </div>
     );
   }
@@ -269,12 +393,14 @@ export function App() {
     <>
       <AppShell
         snapshot={snapshot}
-        liveLatencyUs={liveLatencyUs}
         pendingUpdate={pendingUpdate}
         activeTab={activeTab}
+        errorBanner={errorBanner}
+        onDismissError={() => setErrorBanner(null)}
         onSelectTab={setActiveTab}
-        onOpenPalette={() => setPaletteOpen(true)}
+        onOpenPalette={() => !updateModalOpen && setPaletteOpen(true)}
         onOpenUpdateModal={() => {
+          setPaletteOpen(false);
           setUpdateProgress(null);
           setUpdateModalOpen(true);
         }}
@@ -285,9 +411,6 @@ export function App() {
         {activeTab === "overview" && (
           <OverviewPage
             snapshot={snapshot}
-            liveLatencyUs={liveLatencyUs}
-            liveBreakdown={liveBreakdown}
-            liveWord={liveWord}
             onToggleVi={() => void handleToggleVi()}
             onUpdateEngine={(c) => void handleUpdateEngine(c)}
           />
@@ -313,27 +436,29 @@ export function App() {
             engine={snapshot.engine}
             snippets={snapshot.snippets}
             onUpdateEngine={(c) => void handleUpdateEngine(c)}
-            onUpsertSnippet={(e) => void handleUpsertSnippet(e)}
-            onDeleteSnippet={(t) => void handleDeleteSnippet(t)}
-            onSnapshotReplaced={setSnapshot}
+            onUpsertSnippet={handleUpsertSnippet}
+            onDeleteSnippet={handleDeleteSnippet}
+            onSnapshotReplaced={commitSnapshot}
           />
         )}
         {activeTab === "ai" && (
           <AiAssistantPage
             ai={snapshot.ai}
-            onUpdateAi={(a) => void handleUpdateAi(a)}
-            onSnapshotUpdated={setSnapshot}
+            onUpdateAi={handleUpdateAi}
+            onSnapshotUpdated={commitSnapshot}
           />
         )}
         {activeTab === "toolkit" && (
           <ToolkitProfilesPage
             snapshot={snapshot}
-            onSnapshotUpdated={setSnapshot}
+            onSnapshotUpdated={commitSnapshot}
             onUpdateFound={(info) => {
               setPendingUpdate(info);
+              setPaletteOpen(false);
               setUpdateProgress(null);
               setUpdateModalOpen(true);
             }}
+            onClearPendingUpdate={() => setPendingUpdate(null)}
           />
         )}
       </AppShell>
@@ -342,12 +467,13 @@ export function App() {
         open={updateModalOpen}
         update={pendingUpdate}
         progress={updateProgress}
+        onResetProgress={() => setUpdateProgress(null)}
         onClose={() => setUpdateModalOpen(false)}
         onSkipVersion={(ver) => void handleSkipUpdate(ver)}
       />
 
       <CommandPalette
-        open={paletteOpen}
+        open={paletteOpen && !updateModalOpen}
         onClose={() => setPaletteOpen(false)}
         snapshot={snapshot}
         onNavigate={setActiveTab}

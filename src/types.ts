@@ -129,6 +129,7 @@ export interface UpdateInfo {
   published_at: string | null;
   download_url: string;
   releases_page_url: string;
+  is_portable: boolean;
 }
 
 export interface UpdateProgressEvent {
@@ -146,12 +147,15 @@ export interface AppSnapshot {
   eco_ram_mode: boolean;
   ui_theme: string;
   is_admin: boolean;
+  is_portable: boolean;
+  can_use_elevated_auto_start: boolean;
   auto_start_enabled: boolean;
   auto_start_elevated: boolean;
   start_minimized_to_tray: boolean;
   auto_elevate_admin: boolean;
   auto_check_updates: boolean;
   pending_update: UpdateInfo | null;
+  open_update_modal_requested: boolean;
   engine: EngineConfig;
   platform: PlatformSettings;
   snippets: SnippetEntry[];
@@ -194,7 +198,7 @@ export type PlatformEventPayload =
       type: "mode_changed";
       vietnamese_enabled: boolean;
       app_exe: string;
-      hud_point: [number, number];
+      hud_point: [number, number] | null;
     }
   | {
       type: "tray_config_updated";
@@ -209,4 +213,11 @@ export type PlatformEventPayload =
       latency_us: number;
     }
   | { type: "ai_assistant_hotkey" }
-  | { type: "hook_error"; 0?: string };
+  | {
+      type: "update_available_notification";
+      version: string;
+      summary: string;
+      silent: boolean;
+    }
+  | { type: "update_notification_cleared" }
+  | { type: "hook_error"; message: string };

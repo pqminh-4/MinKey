@@ -106,15 +106,30 @@ impl SnippetStore {
     }
 
     pub fn upsert(&mut self, entry: SnippetEntry) {
-        if let Some(existing) = self.entries.iter_mut().find(|e| {
-            if e.case_sensitive && entry.case_sensitive {
-                e.trigger == entry.trigger
+        let mut replaced = false;
+        let mut idx = 0;
+        while idx < self.entries.len() {
+            let matches = {
+                let e = &self.entries[idx];
+                if e.case_sensitive && entry.case_sensitive {
+                    e.trigger == entry.trigger
+                } else {
+                    e.trigger.to_lowercase() == entry.trigger.to_lowercase()
+                }
+            };
+            if matches {
+                if !replaced {
+                    self.entries[idx] = entry.clone();
+                    replaced = true;
+                    idx += 1;
+                } else {
+                    self.entries.remove(idx);
+                }
             } else {
-                e.trigger.to_lowercase() == entry.trigger.to_lowercase()
+                idx += 1;
             }
-        }) {
-            *existing = entry;
-        } else {
+        }
+        if !replaced {
             self.entries.push(entry);
         }
     }
@@ -136,6 +151,32 @@ impl SnippetStore {
 
     /// Attempts to expand `typed_word` if it matches an enabled snippet trigger.
     pub fn expand(&self, typed_word: &str, ctx: &SnippetContext) -> Option<ExpandedSnippet> {
+        let (before, after_opt) = self.expand_parts(typed_word, ctx)?;
+        if let Some(after) = after_opt {
+            let cursor_move_left = after.chars().filter(|&c| c != '\r').count();
+            let mut text = String::with_capacity(before.len() + after.len());
+            text.push_str(&before);
+            text.push_str(&after);
+            Some(ExpandedSnippet {
+                text,
+                cursor_move_left,
+            })
+        } else {
+            Some(ExpandedSnippet {
+                text: before,
+                cursor_move_left: 0,
+            })
+        }
+    }
+
+    /// Expands `typed_word` into `(before_cursor, Option<after_cursor>)` so callers targeting
+    /// multi-codepoint charsets (`VniWindows`, `Cp1258`, `UnicodeComposite`) can measure
+    /// `cursor_move_left` in the target charset's exact character count!
+    pub fn expand_parts(
+        &self,
+        typed_word: &str,
+        ctx: &SnippetContext,
+    ) -> Option<(String, Option<String>)> {
         if typed_word.is_empty() {
             return None;
         }
@@ -157,27 +198,41 @@ impl SnippetStore {
         } else {
             adapt_casing(typed_word, &rendered_template)
         };
-        let with_clipboard = adapted.replace(CLIPBOARD_SENTINEL, &ctx.clipboard_text);
 
-        Some(extract_cursor_marker(&with_clipboard))
+        // Extract `{{cursor}}` BEFORE substituting `{{clipboard}}` so clipboard text containing
+        // literal `{{cursor}}` can never hijack caret placement!
+        if let Some(byte_pos) = adapted.find("{{cursor}}") {
+            let before = adapted[..byte_pos].replace(CLIPBOARD_SENTINEL, &ctx.clipboard_text);
+            let after = adapted[byte_pos + "{{cursor}}".len()..]
+                .replace("{{cursor}}", "")
+                .replace(CLIPBOARD_SENTINEL, &ctx.clipboard_text);
+            Some((before, Some(after)))
+        } else {
+            let text = adapted.replace(CLIPBOARD_SENTINEL, &ctx.clipboard_text);
+            Some((text, None))
+        }
     }
 
     /// Imports macro definitions from UniKey (`ukmacro.txt`) or EVKey text format (`trigger:expansion`).
     /// Returns the number of snippets imported.
     pub fn import_unikey_format(&mut self, content: &str) -> usize {
         let mut count = 0usize;
-        for raw_line in content.lines() {
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+        let clean_content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
+        for raw_line in clean_content.lines() {
+            let line = raw_line.trim_start_matches('\u{FEFF}').trim();
+            if line.is_empty()
+                || line.starts_with(';')
+                || (line.starts_with('#') && !line.contains(':'))
+            {
                 continue;
             }
             if let Some((left, right)) = line.split_once(':') {
                 let trigger = left.trim();
-                let expansion = right.trim();
+                let expansion = unescape_unikey_expansion(right.trim());
                 if !trigger.is_empty() && !expansion.is_empty() {
                     self.upsert(SnippetEntry {
                         trigger: trigger.to_string(),
-                        expansion: expansion.to_string(),
+                        expansion,
                         category: "Nhập từ UniKey/EVKey".to_string(),
                         enabled: true,
                         case_sensitive: false,
@@ -196,7 +251,7 @@ impl SnippetStore {
             if entry.enabled {
                 out.push_str(&entry.trigger);
                 out.push(':');
-                out.push_str(&entry.expansion);
+                out.push_str(&escape_unikey_expansion(&entry.expansion));
                 out.push('\n');
             }
         }
@@ -230,6 +285,12 @@ fn render_template_variables(
     while let Some(open_idx) = rest.find("{{") {
         out.push_str(&rest[..open_idx]);
         let after_open = &rest[open_idx + 2..];
+        // Handle adjacent leading braces such as `{{{date}}}` -> `{05/12/2026}`
+        if after_open.starts_with('{') {
+            out.push('{');
+            rest = &rest[open_idx + 1..];
+            continue;
+        }
         if let Some(close_idx) = after_open.find("}}") {
             let token = after_open[..close_idx].trim();
             match token {
@@ -330,22 +391,42 @@ fn adapt_casing(typed: &str, expansion: &str) -> String {
     expansion.to_string()
 }
 
-fn extract_cursor_marker(rendered: &str) -> ExpandedSnippet {
-    if let Some(byte_pos) = rendered.find("{{cursor}}") {
-        let before = &rendered[..byte_pos];
-        let after_cleaned = rendered[byte_pos + "{{cursor}}".len()..].replace("{{cursor}}", "");
-        let cursor_move_left = after_cleaned.chars().count();
-        let mut text = String::with_capacity(before.len() + after_cleaned.len());
-        text.push_str(before);
-        text.push_str(&after_cleaned);
-        ExpandedSnippet {
-            text,
-            cursor_move_left,
-        }
-    } else {
-        ExpandedSnippet {
-            text: rendered.to_string(),
-            cursor_move_left: 0,
+fn escape_unikey_expansion(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push_str("\\n");
+            }
+            '\n' => out.push_str("\\n"),
+            _ => out.push(ch),
         }
     }
+    out
+}
+
+fn unescape_unikey_expansion(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }

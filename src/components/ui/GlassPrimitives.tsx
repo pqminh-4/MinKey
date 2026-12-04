@@ -69,13 +69,12 @@ export function GlassToggle({
         )}
       </div>
 
-      <button
-        type="button"
-        tabIndex={-1}
+      <span
+        aria-hidden="true"
         className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-all duration-200 ${
           checked
             ? "bg-gradient-to-r from-indigo-500 to-cyan-500 border-cyan-300/40 shadow-[0_0_16px_rgba(6,182,212,0.35)]"
-            : "bg-slate-800/90 border-white/10"
+            : "toggle-track-off"
         }`}
       >
         <span
@@ -83,7 +82,7 @@ export function GlassToggle({
             checked ? "translate-x-6" : "translate-x-1"
           }`}
         />
-      </button>
+      </span>
     </div>
   );
 }

@@ -8,6 +8,7 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  X,
 } from "lucide-react";
 import { minkeyApi } from "../api";
 import {
@@ -21,8 +22,8 @@ interface SnippetsPageProps {
   engine: EngineConfig;
   snippets: SnippetEntry[];
   onUpdateEngine: (cfg: EngineConfig) => void;
-  onUpsertSnippet: (entry: SnippetEntry) => void;
-  onDeleteSnippet: (trigger: string) => void;
+  onUpsertSnippet: (entry: SnippetEntry) => Promise<void>;
+  onDeleteSnippet: (trigger: string) => Promise<void>;
   onSnapshotReplaced: (snap: AppSnapshot) => void;
 }
 
@@ -49,7 +50,10 @@ export function SnippetsPage({
   const [editingOriginalTrigger, setEditingOriginalTrigger] = useState<
     string | null
   >(null);
+  const [editingOriginalCaseSensitive, setEditingOriginalCaseSensitive] =
+    useState(false);
   const [editingEnabled, setEditingEnabled] = useState(true);
+  const [saving, setSaving] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [showUnikeyModal, setShowUnikeyModal] = useState(false);
   const [unikeyText, setUnikeyText] = useState("");
@@ -60,6 +64,7 @@ export function SnippetsPage({
   } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const dragCounterRef = useRef(0);
 
   useEffect(() => {
     return () => {
@@ -80,28 +85,58 @@ export function SnippetsPage({
     }, 3200);
   };
 
-  const handleSave = () => {
-    const t = trigger.trim();
-    const ex = expansion.trim();
-    if (!t || !ex) return;
-    if (
-      editingOriginalTrigger &&
-      editingOriginalTrigger.toLowerCase() !== t.toLowerCase()
-    ) {
-      onDeleteSnippet(editingOriginalTrigger);
-    }
-    onUpsertSnippet({
-      trigger: t,
-      expansion: ex,
-      category: category.trim() || "Cá nhân",
-      enabled: editingOriginalTrigger ? editingEnabled : true,
-      case_sensitive: caseSensitive,
-    });
+  const resetComposer = () => {
     setTrigger("");
     setExpansion("");
+    setCategory("Cá nhân");
+    setCaseSensitive(false);
     setEditingOriginalTrigger(null);
+    setEditingOriginalCaseSensitive(false);
     setEditingEnabled(true);
-    flashToast(`Đã lưu gõ tắt "${t}"`);
+  };
+
+  const handleSave = async () => {
+    const t = trigger.trim();
+    const ex = expansion.trim();
+    if (!t || !ex || saving) return;
+
+    setSaving(true);
+    try {
+      const renamed =
+        editingOriginalTrigger !== null &&
+        (caseSensitive || editingOriginalCaseSensitive
+          ? editingOriginalTrigger !== t
+          : editingOriginalTrigger.toLowerCase() !== t.toLowerCase());
+
+      if (renamed && editingOriginalTrigger) {
+        await onDeleteSnippet(editingOriginalTrigger);
+      }
+      await onUpsertSnippet({
+        trigger: t,
+        expansion: ex,
+        category: category.trim() || "Cá nhân",
+        enabled: editingOriginalTrigger ? editingEnabled : true,
+        case_sensitive: caseSensitive,
+      });
+      resetComposer();
+      flashToast(`Đã lưu gõ tắt "${t}"`);
+    } catch (err) {
+      flashToast(`Lỗi lưu gõ tắt: ${String(err)}`, false);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDelete = async (targetTrigger: string) => {
+    try {
+      await onDeleteSnippet(targetTrigger);
+      if (editingOriginalTrigger === targetTrigger) {
+        resetComposer();
+      }
+      flashToast(`Đã xoá mẫu gõ tắt "${targetTrigger}"`);
+    } catch (err) {
+      flashToast(`Lỗi xoá gõ tắt: ${String(err)}`, false);
+    }
   };
 
   const importUnikeyRawContent = async (rawContent: string) => {
@@ -136,7 +171,7 @@ export function SnippetsPage({
       a.href = url;
       a.download = "minkey-unikey-macros.txt";
       a.click();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 
       let copied = false;
       try {
@@ -167,13 +202,24 @@ export function SnippetsPage({
 
   return (
     <div
-      onDragOver={(e) => {
+      onDragEnter={(e) => {
         e.preventDefault();
+        dragCounterRef.current += 1;
         setDragOver(true);
       }}
-      onDragLeave={() => setDragOver(false)}
+      onDragOver={(e) => {
+        e.preventDefault();
+      }}
+      onDragLeave={(e) => {
+        e.preventDefault();
+        dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
+        if (dragCounterRef.current === 0) {
+          setDragOver(false);
+        }
+      }}
       onDrop={(e) => {
         e.preventDefault();
+        dragCounterRef.current = 0;
         setDragOver(false);
         const file = e.dataTransfer.files?.[0];
         void handleFileSelected(file);
@@ -270,7 +316,7 @@ export function SnippetsPage({
             <button
               type="button"
               onClick={() => void importUnikeyRawContent(unikeyText)}
-              className="rounded-lg bg-gradient-to-r from-indigo-500 to-cyan-500 px-4 py-1.5 text-xs font-semibold text-white cursor-pointer"
+              className="btn-cta-primary rounded-lg bg-gradient-to-r from-indigo-500 to-cyan-500 px-4 py-1.5 text-xs font-semibold text-white cursor-pointer"
             >
               Nhập ngay vào MinKey
             </button>
@@ -299,11 +345,25 @@ export function SnippetsPage({
 
       {/* Add / Edit Snippet Composer */}
       <GlassCard className="space-y-4">
-        <div className="flex items-center gap-2">
-          <Sparkles className="h-4 w-4 text-cyan-400" />
-          <h3 className="text-sm font-semibold text-white">
-            Tạo hoặc Cập nhật Mẫu Gõ tắt
-          </h3>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Sparkles className="h-4 w-4 text-cyan-400" />
+            <h3 className="text-sm font-semibold text-white">
+              {editingOriginalTrigger
+                ? `Đang chỉnh sửa mẫu "${editingOriginalTrigger}"`
+                : "Tạo hoặc Cập nhật Mẫu Gõ tắt"}
+            </h3>
+          </div>
+          {editingOriginalTrigger && (
+            <button
+              type="button"
+              onClick={resetComposer}
+              className="flex items-center gap-1 rounded-lg border border-white/12 bg-white/[0.04] px-2.5 py-1 text-[11px] text-slate-300 hover:bg-white/10 hover:text-white cursor-pointer"
+            >
+              <X className="h-3 w-3" />
+              <span>Huỷ sửa</span>
+            </button>
+          )}
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -373,11 +433,12 @@ export function SnippetsPage({
 
             <button
               type="button"
-              onClick={handleSave}
-              className="flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-indigo-500 to-cyan-500 px-4 py-2 text-xs font-semibold text-white shadow-[0_0_16px_rgba(6,182,212,0.3)] hover:opacity-95 transition-opacity cursor-pointer"
+              disabled={saving || !trigger.trim() || !expansion.trim()}
+              onClick={() => void handleSave()}
+              className="btn-cta-primary flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-indigo-500 to-cyan-500 px-4 py-2 text-xs font-semibold text-white shadow-[0_0_16px_rgba(6,182,212,0.3)] hover:opacity-95 disabled:opacity-45 transition-opacity cursor-pointer"
             >
               <Plus className="h-3.5 w-3.5" />
-              <span>Lưu Snippet</span>
+              <span>{editingOriginalTrigger ? "Cập nhật Snippet" : "Lưu Snippet"}</span>
             </button>
           </div>
         </div>
@@ -413,18 +474,20 @@ export function SnippetsPage({
                 <button
                   type="button"
                   onClick={() =>
-                    onUpsertSnippet({ ...item, enabled: !item.enabled })
+                    void onUpsertSnippet({ ...item, enabled: !item.enabled }).catch(
+                      (err) => flashToast(String(err), false)
+                    )
                   }
                   title={item.enabled ? "Tạm tắt mẫu này" : "Bật lại mẫu này"}
                   aria-label={`Bật hoặc tắt gõ tắt ${item.trigger}`}
                   className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors cursor-pointer ${
                     item.enabled
                       ? "bg-gradient-to-r from-indigo-500 to-cyan-500 border-cyan-300/40"
-                      : "bg-slate-800/90 border-white/10"
+                      : "toggle-track-off"
                   }`}
                 >
                   <span
-                    className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                    className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-sm transition-transform ${
                       item.enabled ? "translate-x-4" : "translate-x-0.5"
                     }`}
                   />
@@ -454,6 +517,7 @@ export function SnippetsPage({
                     setCategory(item.category);
                     setCaseSensitive(item.case_sensitive);
                     setEditingOriginalTrigger(item.trigger);
+                    setEditingOriginalCaseSensitive(item.case_sensitive);
                     setEditingEnabled(item.enabled);
                   }}
                   title="Chỉnh sửa"
@@ -463,7 +527,7 @@ export function SnippetsPage({
                 </button>
                 <button
                   type="button"
-                  onClick={() => onDeleteSnippet(item.trigger)}
+                  onClick={() => void handleDelete(item.trigger)}
                   title="Xoá"
                   className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-500/15 hover:text-rose-300 transition-colors cursor-pointer"
                 >

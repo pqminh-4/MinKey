@@ -55,7 +55,7 @@ pub fn validate_in_progress(
 
     // 2. Validate initial consonant or consonant cluster
     let initial_str: String = initial_slice.iter().map(|l| l.toneless_lower_char()).collect();
-    if !is_valid_initial(&initial_str, !vowel_slice.is_empty(), allow_foreign_consonants) {
+    if !is_valid_initial(&initial_str, allow_foreign_consonants) {
         return ValidationStatus::Invalid("invalid_initial_consonant");
     }
 
@@ -86,6 +86,27 @@ pub fn validate_in_progress(
         let first_v = vowel_slice[0].toneless_lower_char();
         if matches!(first_v, 'e' | 'ê') {
             return ValidationStatus::Invalid("g_before_e");
+        }
+    }
+    // - `ng` never precedes `e`, `ê`, `i` (Vietnamese uses `ngh` instead)
+    if initial_str == "ng" && !vowel_slice.is_empty() {
+        let first_v = vowel_slice[0].toneless_lower_char();
+        if matches!(first_v, 'e' | 'ê' | 'i') {
+            return ValidationStatus::Invalid("ng_before_front_vowel");
+        }
+    }
+    // - `gi` never precedes another `i` or `y` (e.g., `giis`)
+    if initial_str == "gi" && !vowel_slice.is_empty() {
+        let first_v = vowel_slice[0].toneless_lower_char();
+        if matches!(first_v, 'i' | 'y') {
+            return ValidationStatus::Invalid("gi_before_i_y");
+        }
+    }
+    // - `qu` never precedes another `u` or `ư` (e.g., `quus`)
+    if initial_str == "qu" && !vowel_slice.is_empty() {
+        let first_v = vowel_slice[0].toneless_lower_char();
+        if matches!(first_v, 'u' | 'ư') {
+            return ValidationStatus::Invalid("qu_before_u");
         }
     }
 
@@ -199,13 +220,11 @@ pub fn validate_complete_word(
         return ValidationStatus::Invalid("incomplete_or_invalid_vowel_nucleus");
     }
 
-    // Toneless short vowel `ă` cannot end an open multi-letter syllable
-    // (restores English `raw`, `law`, `saw`, `draw`, `paw`, `claw`, `flaw` on Space,
-    // while allowing toned test syllables like `tắ`, `tấ` when testing Telex!)
+    // Short vowel `ă` / `oă` cannot end an open syllable (except bare toneless `"ă"`):
+    // restores English `raw`, `law`, `saw`, `draw`, `AWS`, `laws`, `raws`, `saws` on Space.
     if coda_str.is_empty()
-        && active_tone == Tone::Ngang
-        && letters.len() > 1
-        && matches!(vowel_str.as_str(), "ă" | "oă" | "uă")
+        && matches!(vowel_str.as_str(), "ă" | "oă")
+        && (letters.len() > 1 || active_tone != Tone::Ngang)
     {
         return ValidationStatus::Invalid("open_short_vowel");
     }
@@ -220,7 +239,7 @@ pub fn validate_complete_word(
     ValidationStatus::Valid
 }
 
-fn is_valid_initial(initial: &str, _has_vowel: bool, allow_foreign: bool) -> bool {
+fn is_valid_initial(initial: &str, allow_foreign: bool) -> bool {
     match initial {
         "" | "b" | "c" | "d" | "đ" | "g" | "h" | "k" | "l" | "m" | "n" | "p" | "q" | "r" | "s"
         | "t" | "v" | "x" | "ch" | "gh" | "gi" | "kh" | "ng" | "ngh" | "nh" | "ph" | "qu"
@@ -243,7 +262,7 @@ fn is_valid_vowel_cluster_in_progress(v: &str) -> bool {
         | "oa" | "oă" | "oe" | "oi" | "oo"
         | "ôi"
         | "ơi"
-        | "ua" | "uă" | "uâ" | "ue" | "uê" | "ui" | "uo" | "uô" | "uơ" | "uy"
+        | "ua" | "uă" | "uâ" | "ue" | "uê" | "ui" | "uo" | "uô" | "uơ" | "uu" | "uy"
         | "ưa" | "ưi" | "ưo" | "ươ" | "ưu"
         | "ye" | "yê"
         // 3-vowel triphthongs + transient pre-modifier states
@@ -334,5 +353,8 @@ fn is_common_bare_w_english_word(raw: &str) -> bool {
             | "why"
             | "wow"
             | "won"
+            | "worm"
+            | "worn"
+            | "wong"
     )
 }

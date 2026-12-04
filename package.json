@@ -1,7 +1,7 @@
 {
   "name": "minkey",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.3.1",
   "author": "Quốc Minh",
   "description": "MinKey — Next-Gen Vietnamese IME by Quốc Minh",
   "type": "module",

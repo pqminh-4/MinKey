@@ -10,8 +10,8 @@ pub enum KeyIntent {
     RemoveTone,
     /// Toggle `đ` stroke on initial `d`.
     StrokeD,
-    /// Apply circumflex `^` to matching vowel (`Some('a'|'e'|'o')` in Telex, `None` = any of a/e/o in VNI/VIQR).
-    Circumflex(Option<char>),
+    /// Apply circumflex `^` to matching vowels (`a`, `e`, `o` bitflags).
+    Circumflex { a: bool, e: bool, o: bool },
     /// Apply Telex `w` transformation (`ươ`, `ă`, `ơ`, `ư`, or standalone `ư`).
     TelexW { allow_standalone_u_horn: bool },
     /// Apply breve `˘` specifically to `a` (`8` in VNI, `(` in VIQR).
@@ -33,7 +33,7 @@ pub fn classify_key(
     let lower = ch.to_ascii_lowercase();
     match method {
         InputMethod::Telex | InputMethod::SimpleTelex => {
-            if telex_brackets {
+            if method == InputMethod::Telex && telex_brackets {
                 match ch {
                     '[' => {
                         return KeyIntent::BracketVowel {
@@ -70,9 +70,21 @@ pub fn classify_key(
                 'j' => KeyIntent::Tone(Tone::Nang),
                 'z' => KeyIntent::RemoveTone,
                 'd' => KeyIntent::StrokeD,
-                'a' => KeyIntent::Circumflex(Some('a')),
-                'e' => KeyIntent::Circumflex(Some('e')),
-                'o' => KeyIntent::Circumflex(Some('o')),
+                'a' => KeyIntent::Circumflex {
+                    a: true,
+                    e: false,
+                    o: false,
+                },
+                'e' => KeyIntent::Circumflex {
+                    a: false,
+                    e: true,
+                    o: false,
+                },
+                'o' => KeyIntent::Circumflex {
+                    a: false,
+                    e: false,
+                    o: true,
+                },
                 'w' => KeyIntent::TelexW {
                     allow_standalone_u_horn: method == InputMethod::Telex,
                 },
@@ -86,7 +98,11 @@ pub fn classify_key(
             '4' => KeyIntent::Tone(Tone::Nga),
             '5' => KeyIntent::Tone(Tone::Nang),
             '0' => KeyIntent::RemoveTone,
-            '6' => KeyIntent::Circumflex(None),
+            '6' => KeyIntent::Circumflex {
+                a: true,
+                e: true,
+                o: true,
+            },
             '7' => KeyIntent::HornOU,
             '8' => KeyIntent::BreveA,
             '9' => KeyIntent::StrokeD,
@@ -98,7 +114,11 @@ pub fn classify_key(
             '?' => KeyIntent::Tone(Tone::Hoi),
             '~' => KeyIntent::Tone(Tone::Nga),
             '.' => KeyIntent::Tone(Tone::Nang),
-            '^' => KeyIntent::Circumflex(None),
+            '^' => KeyIntent::Circumflex {
+                a: true,
+                e: true,
+                o: true,
+            },
             '+' | '*' => KeyIntent::HornOU,
             '(' => KeyIntent::BreveA,
             'd' | 'D' => KeyIntent::StrokeD,
@@ -125,14 +145,12 @@ pub fn classify_key(
                 KeyIntent::RemoveTone
             } else if lower == custom.stroke_d.to_ascii_lowercase() {
                 KeyIntent::StrokeD
-            } else if lower == ca && ca == ce && ce == co {
-                KeyIntent::Circumflex(None)
-            } else if lower == ca {
-                KeyIntent::Circumflex(Some('a'))
-            } else if lower == ce {
-                KeyIntent::Circumflex(Some('e'))
-            } else if lower == co {
-                KeyIntent::Circumflex(Some('o'))
+            } else if lower == ca || lower == ce || lower == co {
+                KeyIntent::Circumflex {
+                    a: lower == ca,
+                    e: lower == ce,
+                    o: lower == co,
+                }
             } else if lower == ba && ba == ho {
                 KeyIntent::TelexW {
                     allow_standalone_u_horn: lower == 'w',
@@ -159,11 +177,12 @@ pub fn is_word_key(
         return true;
     }
     match method {
-        InputMethod::Telex | InputMethod::SimpleTelex => {
-            telex_brackets && matches!(ch, '[' | ']' | '{' | '}')
-        }
+        InputMethod::Telex => telex_brackets && matches!(ch, '[' | ']' | '{' | '}'),
+        InputMethod::SimpleTelex => false,
         InputMethod::Vni => ch.is_ascii_digit(),
-        InputMethod::Viqr => matches!(ch, '\'' | '`' | '?' | '~' | '.' | '^' | '+' | '*' | '('),
+        InputMethod::Viqr => {
+            matches!(ch, '\'' | '`' | '?' | '~' | '.' | '^' | '+' | '*' | '(' | '\\')
+        }
         InputMethod::Custom => ch.is_ascii_alphanumeric() || custom.contains_key(ch),
     }
 }

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   Command,
@@ -46,6 +46,7 @@ export function CommandPalette({
 }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
   const [selectedIdx, setSelectedIdx] = useState(0);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   useEffect(() => {
     if (open) {
@@ -56,6 +57,13 @@ export function CommandPalette({
 
   const isLight = snapshot.ui_theme === "light";
 
+  const toggleShortcutHint = useMemo(() => {
+    const parts: string[] = [];
+    if (snapshot.platform.ctrl_shift_toggle) parts.push("Ctrl + Shift");
+    if (snapshot.platform.alt_z_toggle) parts.push("Alt + Z");
+    return parts.length > 0 ? parts.join(" / ") : "Tray";
+  }, [snapshot.platform.alt_z_toggle, snapshot.platform.ctrl_shift_toggle]);
+
   const items = useMemo<PaletteItem[]>(
     () => [
       {
@@ -63,7 +71,7 @@ export function CommandPalette({
         label: snapshot.engine.vietnamese_enabled
           ? "Chuyển sang chế độ Tiếng Anh (EN)"
           : "Bật chế độ gõ Tiếng Việt (VI)",
-        hint: "Ctrl + Shift",
+        hint: toggleShortcutHint,
         icon: Zap,
         action: onToggleVietnamese,
       },
@@ -164,6 +172,7 @@ export function CommandPalette({
     [
       isLight,
       snapshot.engine.vietnamese_enabled,
+      toggleShortcutHint,
       onNavigate,
       onQuit,
       onSelectMethod,
@@ -185,7 +194,13 @@ export function CommandPalette({
     setSelectedIdx(0);
   }, [query]);
 
-  // Global keyboard handler while palette is open (works even if focus leaves the search input)
+  useEffect(() => {
+    if (open) {
+      itemRefs.current[selectedIdx]?.scrollIntoView({ block: "nearest" });
+    }
+  }, [open, selectedIdx, filtered.length]);
+
+  // Global keyboard handler while palette is open
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -225,6 +240,9 @@ export function CommandPalette({
           className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 backdrop-blur-sm pt-20 px-4"
         >
           <motion.div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Bảng lệnh nhanh MinKey"
             initial={{ opacity: 0, scale: 0.96, y: -8 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.96, y: -8 }}
@@ -256,6 +274,9 @@ export function CommandPalette({
                   return (
                     <button
                       key={item.id}
+                      ref={(el) => {
+                        itemRefs.current[idx] = el;
+                      }}
                       type="button"
                       onMouseEnter={() => setSelectedIdx(idx)}
                       onClick={() => {

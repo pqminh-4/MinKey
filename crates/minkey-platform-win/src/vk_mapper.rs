@@ -1,10 +1,11 @@
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, VIRTUAL_KEY, VK_ADD, VK_BACK, VK_CAPITAL, VK_CONTROL,
-    VK_DECIMAL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LCONTROL,
-    VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_NUMLOCK, VK_NUMPAD0,
-    VK_NUMPAD9, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7,
-    VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR, VK_RCONTROL, VK_RETURN,
-    VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
+    GetAsyncKeyState, GetKeyState, VIRTUAL_KEY, VK_ADD, VK_APPS, VK_BACK, VK_CAPITAL, VK_CLEAR,
+    VK_CONTROL, VK_DECIMAL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT,
+    VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_NUMLOCK,
+    VK_NUMPAD0, VK_NUMPAD9, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7,
+    VK_OEM_102, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PACKET, VK_PRIOR,
+    VK_PROCESSKEY, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
 };
 
 /// Decoded action from a Win32 virtual key code and active keyboard modifiers.
@@ -109,6 +110,11 @@ pub fn map_virtual_key(vk_code: u32, mods: ModifierSnapshot) -> MappedKey {
             | VK_DELETE
             | VK_INSERT
             | VK_ESCAPE
+            | VK_CLEAR
+            | VK_APPS
+            | VK_PACKET
+            | VK_PROCESSKEY
+            | VK_OEM_102
     ) || (0x70..=0x87).contains(&vk_code)
     {
         return MappedKey::NavigationOrReset;
@@ -155,7 +161,13 @@ pub fn map_virtual_key(vk_code: u32, mods: ModifierSnapshot) -> MappedKey {
     match vk {
         VK_SPACE => MappedKey::Char(' '),
         VK_RETURN => MappedKey::Char('\n'),
-        VK_TAB => MappedKey::Char('\t'),
+        VK_TAB => {
+            if mods.shift {
+                MappedKey::NavigationOrReset
+            } else {
+                MappedKey::Char('\t')
+            }
+        }
         VK_MULTIPLY => MappedKey::Char('*'),
         VK_ADD => MappedKey::Char('+'),
         VK_SUBTRACT => MappedKey::Char('-'),

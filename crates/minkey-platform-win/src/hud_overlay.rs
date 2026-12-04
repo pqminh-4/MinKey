@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -15,17 +15,19 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer, MSG,
-    PostMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SetTimer, ShowWindow,
-    TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WINDOW_EX_STYLE, WM_APP, WM_TIMER,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
+    SetTimer, ShowWindow, TranslateMessage, ULW_ALPHA, UnregisterClassW, UpdateLayeredWindow,
+    WINDOW_EX_STYLE, WM_APP, WM_DESTROY, WM_QUIT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
 use crate::app_watcher::{get_monitor_dpi_at_point, query_caret_or_cursor_point};
 use crate::state::{PlatformEvent, SharedState};
+use crate::tray::is_segoe_variable_installed;
 
 const WM_HUD_SHOW: u32 = WM_APP + 201;
 const WM_HUD_SHUTDOWN: u32 = WM_APP + 202;
@@ -53,10 +55,17 @@ struct HudCacheKey {
 static HUD_SURFACE_CACHE: OnceLock<Mutex<HashMap<HudCacheKey, RenderedHudFrame>>> = OnceLock::new();
 static GLOBAL_HUD_CTX: RwLock<Option<HudAnimContext>> = RwLock::new(None);
 
+fn pack_xy(x: i32, y: i32) -> u64 {
+    ((x as u32 as u64) << 32) | (y as u32 as u64)
+}
+
+fn unpack_xy(packed: u64) -> (i32, i32) {
+    ((packed >> 32) as u32 as i32, (packed & 0xFFFF_FFFF) as u32 as i32)
+}
+
 struct HudAnimContext {
     state: Arc<SharedState>,
-    target_x: AtomicI32,
-    target_y: AtomicI32,
+    target_xy: AtomicU64,
     shown_at: Mutex<Instant>,
     steady_drawn: AtomicBool,
 }
@@ -64,6 +73,7 @@ struct HudAnimContext {
 /// Non-activating, click-through Spatial Glass Floating Caret HUD with 4x SSAA + TrueType typography.
 pub struct FloatingHudRunner {
     hwnd_raw: Arc<AtomicIsize>,
+    win_tid: Arc<AtomicU32>,
     stopped: Arc<AtomicBool>,
     event_wakeup: Option<mpsc::Sender<PlatformEvent>>,
     event_handle: Option<JoinHandle<()>>,
@@ -74,8 +84,7 @@ impl FloatingHudRunner {
     pub fn start(state: Arc<SharedState>) -> Self {
         let ctx = HudAnimContext {
             state: Arc::clone(&state),
-            target_x: AtomicI32::new(240),
-            target_y: AtomicI32::new(240),
+            target_xy: AtomicU64::new(pack_xy(240, 240)),
             shown_at: Mutex::new(Instant::now()),
             steady_drawn: AtomicBool::new(false),
         };
@@ -84,8 +93,10 @@ impl FloatingHudRunner {
         }
 
         let hwnd_raw = Arc::new(AtomicIsize::new(0));
+        let win_tid = Arc::new(AtomicU32::new(0));
         let hwnd_for_events = Arc::clone(&hwnd_raw);
         let hwnd_for_win = Arc::clone(&hwnd_raw);
+        let tid_for_win = Arc::clone(&win_tid);
         let stopped = Arc::new(AtomicBool::new(false));
         let stopped_for_events = Arc::clone(&stopped);
         let stopped_for_win = Arc::clone(&stopped);
@@ -112,16 +123,12 @@ impl FloatingHudRunner {
                         {
                             continue;
                         }
-                        let resolved_pt = if hud_point == (0, 0) {
-                            query_caret_or_cursor_point()
-                        } else {
-                            hud_point
-                        };
+                        let resolved_pt = hud_point.unwrap_or_else(query_caret_or_cursor_point);
                         if let Ok(guard) = GLOBAL_HUD_CTX.read()
                             && let Some(c) = guard.as_ref()
                         {
-                            c.target_x.store(resolved_pt.0, Ordering::Relaxed);
-                            c.target_y.store(resolved_pt.1, Ordering::Relaxed);
+                            c.target_xy
+                                .store(pack_xy(resolved_pt.0, resolved_pt.1), Ordering::Relaxed);
                             c.steady_drawn.store(false, Ordering::Relaxed);
                             if let Ok(mut ts) = c.shown_at.lock() {
                                 *ts = Instant::now();
@@ -186,20 +193,18 @@ impl FloatingHudRunner {
                     return;
                 };
 
+                tid_for_win.store(GetCurrentThreadId(), Ordering::SeqCst);
                 hwnd_for_win.store(hwnd.0 as isize, Ordering::SeqCst);
                 let _ = ready_tx.send(());
 
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-                    if msg.message == WM_HUD_SHUTDOWN {
-                        break;
-                    }
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
 
-                let _ = KillTimer(hwnd, HUD_TIMER_ID);
-                let _ = DestroyWindow(hwnd);
+                tid_for_win.store(0, Ordering::SeqCst);
+                let _ = UnregisterClassW(PCWSTR(class_name.as_ptr()), hinstance);
                 stopped_for_win.store(true, Ordering::SeqCst);
             })
             .expect("failed to spawn minkey-hud-window");
@@ -208,6 +213,7 @@ impl FloatingHudRunner {
 
         Self {
             hwnd_raw,
+            win_tid,
             stopped,
             event_wakeup: Some(event_wakeup),
             event_handle: Some(event_handle),
@@ -220,18 +226,35 @@ impl FloatingHudRunner {
         if let Some(tx) = self.event_wakeup.take() {
             let _ = tx.send(PlatformEvent::RequestQuit);
         }
+        // Detach `event_handle` if it's currently stalled in a hung foreground app's cross-process MSAA call
+        // (we wait briefly up to 250ms for clean exit so shutdown can NEVER deadlock on a frozen external window!).
         if let Some(eh) = self.event_handle.take() {
-            let _ = eh.join();
+            let deadline = Instant::now() + std::time::Duration::from_millis(250);
+            while !eh.is_finished() && Instant::now() < deadline {
+                thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if eh.is_finished() {
+                let _ = eh.join();
+            }
         }
         let raw = self.hwnd_raw.swap(0, Ordering::SeqCst);
+        let tid = self.win_tid.swap(0, Ordering::SeqCst);
         if raw != 0 {
             unsafe {
-                let _ = PostMessageW(
+                let posted = PostMessageW(
                     HWND(raw as *mut core::ffi::c_void),
                     WM_HUD_SHUTDOWN,
                     WPARAM(0),
                     LPARAM(0),
-                );
+                )
+                .is_ok();
+                if !posted && tid != 0 {
+                    let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+                }
+            }
+        } else if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
             }
         }
         if let Some(h) = self.join_handle.take() {
@@ -258,9 +281,23 @@ unsafe extern "system" fn hud_wnd_proc(
     match msg {
         WM_HUD_SHOW => {
             unsafe {
-                present_animated_frame(hwnd, 60, 5);
+                present_animated_frame(hwnd, 200, 4);
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 let _ = SetTimer(hwnd, HUD_TIMER_ID, 15, None);
+            }
+            LRESULT(0)
+        }
+        WM_HUD_SHUTDOWN => {
+            unsafe {
+                let _ = KillTimer(hwnd, HUD_TIMER_ID);
+                let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            unsafe {
+                let _ = KillTimer(hwnd, HUD_TIMER_ID);
+                PostQuitMessage(0);
             }
             LRESULT(0)
         }
@@ -313,21 +350,19 @@ unsafe extern "system" fn hud_wnd_proc(
     }
 }
 
-unsafe fn present_animated_frame(hwnd: HWND, master_alpha: u8, y_offset: i32) {
+unsafe fn present_animated_frame(hwnd: HWND, master_alpha: u8, y_offset_96dpi: i32) {
     let Some((vi, method, base_x, base_y)) = GLOBAL_HUD_CTX.read().ok().and_then(|g| {
         let c = g.as_ref()?;
         let cfg = c.state.engine_config();
-        Some((
-            cfg.vietnamese_enabled,
-            cfg.input_method,
-            c.target_x.load(Ordering::Relaxed),
-            c.target_y.load(Ordering::Relaxed),
-        ))
+        let (x, y) = unpack_xy(c.target_xy.load(Ordering::Relaxed));
+        Some((cfg.vietnamese_enabled, cfg.input_method, x, y))
     }) else {
         return;
     };
 
     let dpi = get_monitor_dpi_at_point(base_x, base_y);
+    let scale = (dpi as f32 / 96.0).clamp(1.0, 2.5);
+    let y_offset = ((y_offset_96dpi as f32) * scale).round() as i32;
     let screen_dc = unsafe { GetDC(None) };
     let frame = render_or_get_cached_hud(vi, method, dpi);
 
@@ -349,46 +384,49 @@ unsafe fn present_animated_frame(hwnd: HWND, master_alpha: u8, y_offset: i32) {
 
     if let Ok(dib) =
         unsafe { CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) }
-        && !bits_ptr.is_null()
     {
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                frame.pixels.as_ptr(),
-                bits_ptr as *mut u32,
-                frame.pixels.len(),
-            );
+        if !bits_ptr.is_null() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    frame.pixels.as_ptr(),
+                    bits_ptr as *mut u32,
+                    frame.pixels.len(),
+                );
+            }
+
+            let old_obj = unsafe { SelectObject(mem_dc, dib) };
+            let pt_dst = POINT {
+                x: base_x,
+                y: base_y + y_offset,
+            };
+            let size = SIZE {
+                cx: frame.width,
+                cy: frame.height,
+            };
+            let pt_src = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: master_alpha,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+
+            unsafe {
+                let _ = UpdateLayeredWindow(
+                    hwnd,
+                    screen_dc,
+                    Some(&pt_dst),
+                    Some(&size),
+                    mem_dc,
+                    Some(&pt_src),
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                );
+                let _ = SelectObject(mem_dc, old_obj);
+            }
         }
-
-        let old_obj = unsafe { SelectObject(mem_dc, dib) };
-        let pt_dst = POINT {
-            x: base_x,
-            y: base_y + y_offset,
-        };
-        let size = SIZE {
-            cx: frame.width,
-            cy: frame.height,
-        };
-        let pt_src = POINT { x: 0, y: 0 };
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: master_alpha,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-        };
-
         unsafe {
-            let _ = UpdateLayeredWindow(
-                hwnd,
-                screen_dc,
-                Some(&pt_dst),
-                Some(&size),
-                mem_dc,
-                Some(&pt_src),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            );
-            let _ = SelectObject(mem_dc, old_obj);
             let _ = DeleteObject(dib);
         }
     }
@@ -771,29 +809,12 @@ unsafe fn rasterize_truetype_masks(
 }
 
 unsafe fn create_ui_font(height_px: i32, weight: i32) -> windows::Win32::Graphics::Gdi::HFONT {
-    let face: Vec<u16> = "Segoe UI Variable Display\0".encode_utf16().collect();
-    let f = unsafe {
-        CreateFontW(
-            height_px,
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET.0 as u32,
-            OUT_TT_PRECIS.0 as u32,
-            CLIP_DEFAULT_PRECIS.0 as u32,
-            ANTIALIASED_QUALITY.0 as u32,
-            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-            PCWSTR(face.as_ptr()),
-        )
+    let face_name = if is_segoe_variable_installed() {
+        "Segoe UI Variable Display\0"
+    } else {
+        "Segoe UI\0"
     };
-    if !f.is_invalid() {
-        return f;
-    }
-    let fallback: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+    let face: Vec<u16> = face_name.encode_utf16().collect();
     unsafe {
         CreateFontW(
             height_px,
@@ -809,7 +830,7 @@ unsafe fn create_ui_font(height_px: i32, weight: i32) -> windows::Win32::Graphic
             CLIP_DEFAULT_PRECIS.0 as u32,
             ANTIALIASED_QUALITY.0 as u32,
             (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-            PCWSTR(fallback.as_ptr()),
+            PCWSTR(face.as_ptr()),
         )
     }
 }
@@ -839,26 +860,29 @@ unsafe fn render_single_mask_pass<F: FnOnce(windows::Win32::Graphics::Gdi::HDC)>
 
     if let Ok(dib) =
         unsafe { CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) }
-        && !bits_ptr.is_null()
     {
-        let old_bmp = unsafe { SelectObject(mem_dc, dib) };
-        unsafe {
-            let _ = SetBkMode(mem_dc, TRANSPARENT);
-            let _ = SetTextColor(mem_dc, COLORREF(0x00FF_FFFF));
+        if !bits_ptr.is_null() {
+            let old_bmp = unsafe { SelectObject(mem_dc, dib) };
+            unsafe {
+                let _ = SetBkMode(mem_dc, TRANSPARENT);
+                let _ = SetTextColor(mem_dc, COLORREF(0x00FF_FFFF));
+            }
+
+            draw_fn(mem_dc);
+
+            let raw_u32 = unsafe { std::slice::from_raw_parts(bits_ptr as *const u32, sw * sh) };
+            for (idx, &px) in raw_u32.iter().enumerate() {
+                let r = (px >> 16) & 0xFF;
+                let g = (px >> 8) & 0xFF;
+                let b = px & 0xFF;
+                out[idx] = ((r + g * 2 + b) / 4) as u8;
+            }
+
+            unsafe {
+                let _ = SelectObject(mem_dc, old_bmp);
+            }
         }
-
-        draw_fn(mem_dc);
-
-        let raw_u32 = unsafe { std::slice::from_raw_parts(bits_ptr as *const u32, sw * sh) };
-        for (idx, &px) in raw_u32.iter().enumerate() {
-            let r = (px >> 16) & 0xFF;
-            let g = (px >> 8) & 0xFF;
-            let b = px & 0xFF;
-            out[idx] = ((r + g * 2 + b) / 4) as u8;
-        }
-
         unsafe {
-            let _ = SelectObject(mem_dc, old_bmp);
             let _ = DeleteObject(dib);
         }
     }
