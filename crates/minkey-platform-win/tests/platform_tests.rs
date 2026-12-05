@@ -303,3 +303,58 @@ fn test_v031_narrowed_autocomplete_security_and_self_window_bypass() {
     );
     assert!(quote_windows_arg("bad\0arg").is_err());
 }
+
+#[test]
+fn test_auto_start_status_needs_sync_matrix() {
+    use minkey_platform_win::AutoStartStatus;
+
+    // 1. Disabled auto-start never needs OS sync
+    let disabled = AutoStartStatus::default();
+    assert!(!disabled.needs_sync(true, true));
+    assert!(!disabled.needs_sync(false, false));
+
+    // 2. Legacy v0.1/v0.2 HKCU Run entry WITHOUT `--minimized` must trigger sync!
+    let legacy_run = AutoStartStatus {
+        enabled: true,
+        elevated_task: false,
+        start_minimized: false,
+        elevated_task_access_denied: false,
+        has_duplicate_run_entry: false,
+    };
+    assert!(legacy_run.needs_sync(true, true));
+    assert!(legacy_run.needs_sync(false, true));
+    assert!(!legacy_run.needs_sync(false, false));
+
+    // 3. Elevated Admin Task + leftover duplicate HKCU Run entry must trigger sync!
+    let dup_task = AutoStartStatus {
+        enabled: true,
+        elevated_task: true,
+        start_minimized: true,
+        elevated_task_access_denied: false,
+        has_duplicate_run_entry: true,
+    };
+    assert!(dup_task.needs_sync(true, true));
+
+    // 4. Clean elevated Admin Task with `--minimized` and no duplicate Run is 100% synced
+    let clean_admin_task = AutoStartStatus {
+        enabled: true,
+        elevated_task: true,
+        start_minimized: true,
+        elevated_task_access_denied: false,
+        has_duplicate_run_entry: false,
+    };
+    assert!(!clean_admin_task.needs_sync(true, true));
+    assert!(clean_admin_task.needs_sync(true, false));
+    assert!(clean_admin_task.needs_sync(false, true));
+
+    // 5. Elevated task queried from Standard User (AccessDenied): synced when desired_elevated=true & no duplicate
+    let access_denied_task = AutoStartStatus {
+        enabled: true,
+        elevated_task: true,
+        start_minimized: true,
+        elevated_task_access_denied: true,
+        has_duplicate_run_entry: false,
+    };
+    assert!(!access_denied_task.needs_sync(true, true));
+    assert!(access_denied_task.needs_sync(false, true));
+}

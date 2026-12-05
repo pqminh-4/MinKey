@@ -67,18 +67,29 @@ export function ToolkitProfilesPage({
   const [newProfileName, setNewProfileName] = useState("");
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [syncingAutoStart, setSyncingAutoStart] = useState(false);
   const [updateCheckNote, setUpdateCheckNote] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const jsonFileInputRef = useRef<HTMLInputElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
+    let cancelled = false;
+    void minkeyApi
+      .refreshAutoStartStatus()
+      .then((snap) => {
+        if (!cancelled) onSnapshotUpdated(snap);
+      })
+      .catch(() => {
+        // Non-fatal: keep existing snapshot
+      });
     return () => {
+      cancelled = true;
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
     };
-  }, []);
+  }, [onSnapshotUpdated]);
 
   const notify = (msg: string) => {
     setToast(msg);
@@ -263,13 +274,82 @@ export function ToolkitProfilesPage({
           label="Khởi động MinKey tự động cùng Windows"
           description="Tự khởi chạy sẵn sàng ngay khi bạn đăng nhập máy tính (tự dùng Task Scheduler 2.0 COM khi bật quyền Admin trong Program Files)."
           badge={
-            snapshot.auto_start_enabled
-              ? snapshot.auto_start_elevated
-                ? "Admin Task"
-                : "User Run"
-              : "System"
+            !snapshot.auto_start_enabled
+              ? "System"
+              : snapshot.auto_start_needs_sync
+                ? "Chưa đồng bộ OS"
+                : snapshot.auto_start_elevated
+                  ? snapshot.auto_start_minimized
+                    ? "Admin Task · Ẩn Tray"
+                    : "Admin Task"
+                  : snapshot.auto_start_minimized
+                    ? "User Run · Ẩn Tray"
+                    : "User Run"
           }
         />
+
+        {snapshot.auto_start_enabled && snapshot.auto_start_needs_sync && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-400/35 bg-amber-500/12 px-3.5 py-2.5 text-xs text-amber-100">
+            <div className="space-y-0.5 leading-relaxed">
+              <div className="font-semibold text-amber-200">
+                Cấu hình khởi động trên Windows đang lệch so với tuỳ chọn bên dưới
+              </div>
+              <div className="text-[11px] text-amber-100/85">
+                {[
+                  snapshot.start_minimized_to_tray &&
+                  !snapshot.auto_start_minimized &&
+                  !snapshot.auto_start_task_access_denied
+                    ? "Thiếu cờ --minimized (cửa sổ sẽ tự bật khi mở máy)"
+                    : null,
+                  snapshot.auto_start_duplicate_run
+                    ? "Tồn tại mục khởi động trùng lặp trong Registry HKCU Run"
+                    : null,
+                  snapshot.auto_elevate_admin &&
+                  snapshot.can_use_elevated_auto_start &&
+                  !snapshot.auto_start_elevated
+                    ? "Đang dùng Registry User Run cũ thay vì Admin Task Scheduler"
+                    : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ") ||
+                  "Nhấn đồng bộ để cập nhật lại cấu hình Windows Task Scheduler / Registry."}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              disabled={syncingAutoStart}
+              onClick={async () => {
+                setSyncingAutoStart(true);
+                try {
+                  const snap = await minkeyApi.syncAutoStart();
+                  onSnapshotUpdated(snap);
+                  notify(
+                    snap.auto_start_elevated
+                      ? "Đã đồng bộ thành công Task Scheduler quyền Admin kèm cờ --minimized & dọn khoá Registry cũ!"
+                      : "Đã đồng bộ thành công cấu hình tự khởi động Windows!"
+                  );
+                } catch (err) {
+                  notify(String(err));
+                } finally {
+                  setSyncingAutoStart(false);
+                }
+              }}
+              className="flex items-center gap-1.5 rounded-xl border border-amber-300/45 bg-amber-400/20 px-3 py-1.5 text-xs font-semibold text-amber-100 hover:bg-amber-400/30 disabled:opacity-50 transition-colors cursor-pointer"
+            >
+              {syncingAutoStart ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" />
+              )}
+              <span>
+                {syncingAutoStart
+                  ? "Đang đồng bộ..."
+                  : "Đồng bộ cấu hình Windows ngay"}
+              </span>
+            </button>
+          </div>
+        )}
 
         <GlassToggle
           checked={snapshot.start_minimized_to_tray}
@@ -291,7 +371,14 @@ export function ToolkitProfilesPage({
           }}
           label="Chạy ẩn dưới khay hệ thống khi tự khởi động"
           description="Không hiện hay nháy cửa sổ Dashboard lúc mở máy — chỉ hiển thị biểu tượng V/E dưới System Tray sẵn sàng gõ ngay."
-          badge="Tray"
+          badge={
+            snapshot.auto_start_enabled &&
+            snapshot.start_minimized_to_tray &&
+            !snapshot.auto_start_minimized &&
+            !snapshot.auto_start_task_access_denied
+              ? "Thiếu --minimized"
+              : "Tray"
+          }
         />
 
         <GlassToggle

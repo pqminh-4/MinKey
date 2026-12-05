@@ -21,10 +21,12 @@ use minkey_platform_win::{
     AutoStartStatus, CapturedSelection, ForegroundAppInfo, PlatformEvent, PlatformService,
     PlatformSettings, SharedState, SingleInstanceGuard, can_use_elevated_auto_start,
     capture_inline_selection, clamp_hud_to_monitor_sized, commit_inline_replacement,
-    get_app_icon_data_url, get_monitor_dpi_at_point, is_running_as_admin, open_url_unelevated,
-    query_auto_start_status, query_caret_or_cursor_point, read_clipboard_text, refocus_window,
-    request_relaunch_as_admin, request_relaunch_as_admin_with_args, set_auto_start_configured,
-    signal_existing_instance_open_dashboard, try_handle_autostart_helper_cli, write_clipboard_text,
+    disable_windows_restart_manager, get_app_icon_data_url, get_monitor_dpi_at_point,
+    is_running_as_admin, open_url_unelevated, query_auto_start_status, query_caret_or_cursor_point,
+    read_clipboard_text, reconcile_auto_start_silent, refocus_window, request_relaunch_as_admin,
+    request_relaunch_as_admin_with_args, set_auto_start_configured,
+    signal_existing_instance_open_dashboard, try_handle_autostart_helper_cli,
+    update_run_registry_minimized_only, write_clipboard_text,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{
@@ -154,6 +156,10 @@ pub struct AppSnapshot {
     pub can_use_elevated_auto_start: bool,
     pub auto_start_enabled: bool,
     pub auto_start_elevated: bool,
+    pub auto_start_minimized: bool,
+    pub auto_start_duplicate_run: bool,
+    pub auto_start_needs_sync: bool,
+    pub auto_start_task_access_denied: bool,
     pub start_minimized_to_tray: bool,
     pub auto_elevate_admin: bool,
     pub auto_check_updates: bool,
@@ -240,6 +246,11 @@ fn build_snapshot(managed: &AppManagedState, consume_open_modal: bool) -> AppSna
         false
     };
 
+    let can_elevate_autostart = can_use_elevated_auto_start();
+    let desired_elevated = auto_elevate_admin && can_elevate_autostart;
+    let auto_start_needs_sync =
+        auto_start_status.needs_sync(desired_elevated, start_minimized_to_tray);
+
     AppSnapshot {
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         active_profile_id,
@@ -248,9 +259,13 @@ fn build_snapshot(managed: &AppManagedState, consume_open_modal: bool) -> AppSna
         ui_theme,
         is_admin: cached_is_admin(),
         is_portable: is_portable_runtime(),
-        can_use_elevated_auto_start: can_use_elevated_auto_start(),
+        can_use_elevated_auto_start: can_elevate_autostart,
         auto_start_enabled: auto_start_status.enabled,
         auto_start_elevated: auto_start_status.elevated_task,
+        auto_start_minimized: auto_start_status.start_minimized,
+        auto_start_duplicate_run: auto_start_status.has_duplicate_run_entry,
+        auto_start_needs_sync,
+        auto_start_task_access_denied: auto_start_status.elevated_task_access_denied,
         start_minimized_to_tray,
         auto_elevate_admin,
         auto_check_updates,
@@ -668,6 +683,10 @@ async fn set_auto_start(
     .await
     .map_err(|e| format!("Lỗi tác vụ cấu hình khởi động: {e}"))??;
 
+    if status.enabled {
+        disable_windows_restart_manager();
+    }
+
     *state
         .auto_start_cache
         .lock()
@@ -682,22 +701,60 @@ async fn set_startup_preferences(
     auto_elevate_admin: bool,
     state: State<'_, AppManagedState>,
 ) -> Result<AppSnapshot, String> {
+    let prev_auto_elevate = lock_store(&state).auto_elevate_admin;
+    let effective_elevate = auto_elevate_admin && can_use_elevated_auto_start();
+
     // Query LIVE OS auto-start status (not stale boot-time cache!)
     let live_status = tauri::async_runtime::spawn_blocking(query_auto_start_status)
         .await
         .map_err(|e| format!("Lỗi kiểm tra trạng thái tự khởi động: {e}"))?;
 
     if live_status.enabled {
-        let updated_status = tauri::async_runtime::spawn_blocking(move || {
-            set_auto_start_configured(true, auto_elevate_admin, start_minimized_to_tray)
+        // When a Standard User on `User Run` toggles only "Chạy ẩn dưới khay hệ thống",
+        // update `HKCU\...\Run` immediately with zero UAC friction instead of blocking on Admin Task upgrade!
+        let only_toggled_minimized_on_user_run = !cached_is_admin()
+            && !live_status.elevated_task
+            && auto_elevate_admin == prev_auto_elevate;
+
+        let sync_res = tauri::async_runtime::spawn_blocking(move || {
+            if only_toggled_minimized_on_user_run {
+                update_run_registry_minimized_only(start_minimized_to_tray)
+            } else {
+                match set_auto_start_configured(true, effective_elevate, start_minimized_to_tray) {
+                    Ok(st) => Ok(st),
+                    Err(err) => {
+                        if !live_status.elevated_task {
+                            let _ = update_run_registry_minimized_only(start_minimized_to_tray);
+                        }
+                        Err(err)
+                    }
+                }
+            }
         })
         .await
-        .map_err(|e| format!("Lỗi đồng bộ cấu hình tự khởi động: {e}"))??;
+        .map_err(|e| format!("Lỗi đồng bộ cấu hình tự khởi động: {e}"))?;
 
-        *state
-            .auto_start_cache
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = updated_status;
+        match sync_res {
+            Ok(updated_status) => {
+                if updated_status.enabled {
+                    disable_windows_restart_manager();
+                }
+                *state
+                    .auto_start_cache
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = updated_status;
+            }
+            Err(err) => {
+                let actual = tauri::async_runtime::spawn_blocking(query_auto_start_status)
+                    .await
+                    .unwrap_or(live_status);
+                *state
+                    .auto_start_cache
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = actual;
+                return Err(err);
+            }
+        }
     } else {
         *state
             .auto_start_cache
@@ -710,6 +767,64 @@ async fn set_startup_preferences(
         store.start_minimized_to_tray = start_minimized_to_tray;
         store.auto_elevate_admin = auto_elevate_admin;
         store.save()?;
+    }
+
+    Ok(build_snapshot(&state, false))
+}
+
+#[tauri::command]
+async fn refresh_auto_start_status(state: State<'_, AppManagedState>) -> Result<AppSnapshot, String> {
+    let (desired_elevated, desired_minimized) = {
+        let store = lock_store(&state);
+        (
+            store.auto_elevate_admin && can_use_elevated_auto_start(),
+            store.start_minimized_to_tray,
+        )
+    };
+    let status = tauri::async_runtime::spawn_blocking(move || {
+        reconcile_auto_start_silent(desired_elevated, desired_minimized)
+    })
+    .await
+    .map_err(|e| format!("Lỗi kiểm tra trạng thái tự khởi động: {e}"))?;
+
+    if status.enabled {
+        disable_windows_restart_manager();
+    }
+    *state
+        .auto_start_cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = status;
+
+    Ok(build_snapshot(&state, false))
+}
+
+#[tauri::command]
+async fn sync_auto_start(state: State<'_, AppManagedState>) -> Result<AppSnapshot, String> {
+    let (effective_elevate, start_minimized) = {
+        let store = lock_store(&state);
+        (
+            store.auto_elevate_admin && can_use_elevated_auto_start(),
+            store.start_minimized_to_tray,
+        )
+    };
+
+    let status = tauri::async_runtime::spawn_blocking(move || {
+        set_auto_start_configured(true, effective_elevate, start_minimized)
+    })
+    .await
+    .map_err(|e| format!("Lỗi đồng bộ cấu hình tự khởi động: {e}"))??;
+
+    if status.enabled {
+        disable_windows_restart_manager();
+    }
+    *state
+        .auto_start_cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = status;
+
+    {
+        let store = lock_store(&state);
+        let _ = store.save();
     }
 
     Ok(build_snapshot(&state, false))
@@ -1217,7 +1332,12 @@ pub fn run() {
 
     let start_hidden = cli_minimized;
     let initial_profile = store.active_profile().clone();
-    let initial_auto_start = query_auto_start_status();
+    let desired_elevated = store.auto_elevate_admin && can_use_elevated_auto_start();
+    let initial_auto_start =
+        reconcile_auto_start_silent(desired_elevated, store.start_minimized_to_tray);
+    if initial_auto_start.enabled {
+        disable_windows_restart_manager();
+    }
 
     let shared = Arc::new(SharedState::new(
         initial_profile.engine,
@@ -1378,6 +1498,8 @@ pub fn run() {
             import_backup_json,
             set_auto_start,
             set_startup_preferences,
+            refresh_auto_start_status,
+            sync_auto_start,
             check_for_updates,
             install_available_update,
             skip_update_version,

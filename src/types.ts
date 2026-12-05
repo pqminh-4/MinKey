@@ -151,6 +151,10 @@ export interface AppSnapshot {
   can_use_elevated_auto_start: boolean;
   auto_start_enabled: boolean;
   auto_start_elevated: boolean;
+  auto_start_minimized: boolean;
+  auto_start_duplicate_run: boolean;
+  auto_start_needs_sync: boolean;
+  auto_start_task_access_denied: boolean;
   start_minimized_to_tray: boolean;
   auto_elevate_admin: boolean;
   auto_check_updates: boolean;

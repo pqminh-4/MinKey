@@ -16,10 +16,11 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     CoUninitialize,
 };
+use windows::Win32::System::Recovery::UnregisterApplicationRestart;
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE,
-    REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW,
-    RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_EXPAND_SZ,
+    REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW,
+    RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::TaskScheduler::{
@@ -40,6 +41,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BSTR, Interface, PCWSTR, PWSTR, VARIANT};
 
 const RUN_REG_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0";
+const STARTUP_APPROVED_RUN_SUBKEY: &str =
+    "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run\0";
 const RUN_VALUE_NAME: &str = "MinKey\0";
 const LEGACY_TASK_NAME: &str = "MinKeyAutoStart";
 
@@ -54,6 +57,30 @@ pub struct AutoStartStatus {
     /// `true` when an elevated task exists on disk but could not be inspected without Administrator privileges.
     #[serde(default)]
     pub elevated_task_access_denied: bool,
+    /// `true` when BOTH a Scheduled Task AND a leftover `HKCU\...\Run\MinKey` entry exist simultaneously
+    /// (which can cause Windows to launch a second instance at logon and wake up the Dashboard).
+    #[serde(default)]
+    pub has_duplicate_run_entry: bool,
+}
+
+impl AutoStartStatus {
+    /// Returns `true` when Windows' actual auto-start registration is out of sync with the desired
+    /// `(desired_elevated, desired_minimized)` configuration or still has a duplicate `HKCU\...\Run` entry.
+    pub fn needs_sync(&self, desired_elevated: bool, desired_minimized: bool) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if self.has_duplicate_run_entry {
+            return true;
+        }
+        if self.elevated_task != desired_elevated {
+            return true;
+        }
+        if self.elevated_task_access_denied {
+            return false;
+        }
+        self.start_minimized != desired_minimized
+    }
 }
 
 struct ScopedComInit(bool);
@@ -372,24 +399,34 @@ pub fn spawn_unelevated_process(
     }
 }
 
+fn paths_match_win(a: &str, b: &str) -> bool {
+    let norm_a = normalize_win_path_for_prefix(Path::new(a.trim().trim_matches('"')));
+    let norm_b = normalize_win_path_for_prefix(Path::new(b.trim().trim_matches('"')));
+    !norm_a.is_empty() && norm_a == norm_b
+}
+
 /// Checks Windows Task Scheduler via native COM `ITaskService` (no `schtasks.exe`, full Unicode support!),
-/// then falls back to `HKCU\...\Run\MinKey`.
+/// then falls back to `HKCU\...\Run\MinKey`, while also detecting any leftover duplicate `Run` entry.
 pub fn query_auto_start_status() -> AutoStartStatus {
     let current_exe = env::current_exe()
         .ok()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
 
+    let raw_run_reg = read_run_registry_value();
+    let has_run_entry = raw_run_reg.is_some();
+
     match query_scheduled_task_info_com() {
         TaskQueryResult::Found(task) => {
             let matches_exe =
-                current_exe.is_empty() || task.command.eq_ignore_ascii_case(&current_exe);
+                current_exe.is_empty() || paths_match_win(&task.command, &current_exe);
             if matches_exe {
                 return AutoStartStatus {
                     enabled: true,
                     elevated_task: task.highest_available,
                     start_minimized: has_cli_flag(&task.arguments, "--minimized"),
                     elevated_task_access_denied: false,
+                    has_duplicate_run_entry: has_run_entry,
                 };
             }
         }
@@ -399,26 +436,98 @@ pub fn query_auto_start_status() -> AutoStartStatus {
                 elevated_task: true,
                 start_minimized: true,
                 elevated_task_access_denied: true,
+                has_duplicate_run_entry: has_run_entry,
             };
         }
         TaskQueryResult::NotFound => {}
     }
 
-    if let Some(raw_reg) = read_run_registry_value() {
+    if let Some(raw_reg) = raw_run_reg
+        && !is_run_registry_disabled_by_task_manager()
+    {
         let (exe_path, minimized) = parse_run_registry_value(&raw_reg);
-        let matches_exe = !exe_path.is_empty()
-            && (current_exe.is_empty() || exe_path.eq_ignore_ascii_case(&current_exe));
+        let matches_exe =
+            !exe_path.is_empty() && (current_exe.is_empty() || paths_match_win(&exe_path, &current_exe));
         if matches_exe {
             return AutoStartStatus {
                 enabled: true,
                 elevated_task: false,
                 start_minimized: minimized,
                 elevated_task_access_denied: false,
+                has_duplicate_run_entry: false,
             };
         }
     }
 
     AutoStartStatus::default()
+}
+
+/// Silently self-heals any drift between the user's desired auto-start preferences and Windows' actual
+/// Task Scheduler / `HKCU\...\Run` registration WITHOUT ever triggering a UAC prompt:
+/// - Always removes duplicate `HKCU\...\Run\MinKey` entries when a Scheduled Task already exists.
+/// - When running as Administrator, atomically migrates/updates Task Scheduler (`--minimized` + `HighestAvailable`)
+///   or `HKCU\...\Run` to match the desired preferences.
+/// - When running as Standard User on a `HKCU\...\Run` entry whose `--minimized` flag drifted (e.g. upgraded
+///   from v0.1/v0.2), immediately updates `HKCU\...\Run` with `--minimized` so the next reboot stays silent.
+pub fn reconcile_auto_start_silent(
+    desired_elevated: bool,
+    desired_minimized: bool,
+) -> AutoStartStatus {
+    let status = query_auto_start_status();
+    if !status.enabled {
+        return status;
+    }
+
+    if status.has_duplicate_run_entry {
+        let _ = delete_run_registry_value();
+    }
+
+    let effective_elevated = desired_elevated && can_use_elevated_auto_start();
+    let refreshed = if status.has_duplicate_run_entry {
+        query_auto_start_status()
+    } else {
+        status
+    };
+
+    if !refreshed.needs_sync(effective_elevated, desired_minimized) {
+        return refreshed;
+    }
+
+    if is_running_as_admin() {
+        if let Ok(updated) =
+            set_auto_start_configured(true, effective_elevated, desired_minimized)
+        {
+            return updated;
+        }
+        return query_auto_start_status();
+    }
+
+    // Standard User: we can still immediately heal `--minimized` in `HKCU\...\Run` without any UAC!
+    if !refreshed.elevated_task
+        && refreshed.start_minimized != desired_minimized
+        && let Ok(exe) = env::current_exe()
+        && write_run_registry_value(&exe.display().to_string(), desired_minimized).is_ok()
+    {
+        return query_auto_start_status();
+    }
+
+    refreshed
+}
+
+/// Updates only the `HKCU\...\Run\MinKey` `--minimized` flag for the current executable without requiring Admin/UAC.
+pub fn update_run_registry_minimized_only(start_minimized: bool) -> Result<AutoStartStatus, String> {
+    let exe =
+        env::current_exe().map_err(|e| format!("Không xác định được đường dẫn ứng dụng: {e}"))?;
+    write_run_registry_value(&exe.display().to_string(), start_minimized)?;
+    Ok(query_auto_start_status())
+}
+
+/// Unregisters the current process from Windows Restart Manager so Windows 11's
+/// "Automatically save my restartable apps" never launches a duplicate unminimized instance at logon.
+pub fn disable_windows_restart_manager() {
+    unsafe {
+        let _ = UnregisterApplicationRestart();
+    }
 }
 
 /// Checks whether MinKey is registered to auto-start on Windows sign-in (via Task Scheduler OR Registry).
@@ -495,12 +604,13 @@ pub fn set_auto_start_configured(
         }
 
         // Remove legacy HKCU\...\Run entry so Windows never launches MinKey twice at logon
-        let _ = delete_run_registry_value();
+        let run_cleanup_ok = delete_run_registry_value().is_ok();
         Ok(AutoStartStatus {
             enabled: true,
             elevated_task: true,
             start_minimized,
             elevated_task_access_denied: false,
+            has_duplicate_run_entry: !run_cleanup_ok,
         })
     } else {
         match query_scheduled_task_info_com() {
@@ -515,6 +625,7 @@ pub fn set_auto_start_configured(
             elevated_task: false,
             start_minimized,
             elevated_task_access_denied: false,
+            has_duplicate_run_entry: false,
         })
     }
 }
@@ -743,6 +854,10 @@ fn query_scheduled_task_info_com() -> TaskQueryResult {
         let bstr_name = BSTR::from(name.as_str());
         match unsafe { root.GetTask(&bstr_name) } {
             Ok(task) => {
+                // Skip tasks manually disabled in Windows Task Scheduler
+                if unsafe { task.Enabled() }.map(|b| !b.as_bool()).unwrap_or(false) {
+                    continue;
+                }
                 if let Ok(def) = unsafe { task.Definition() } {
                     let highest_available = unsafe { def.Principal() }
                         .and_then(|p| {
@@ -1001,7 +1116,69 @@ fn write_run_registry_value(exe_str: &str, start_minimized: bool) -> Result<(), 
         .map_err(|e| format!("Không thể ghi giá trị khởi động: {e}"));
 
         let _ = RegCloseKey(hkey);
+        if res.is_ok() {
+            clear_startup_approved_run_value();
+        }
         res
+    }
+}
+
+/// Checks whether Windows Task Manager → Startup Apps has explicitly disabled `HKCU\...\Run\MinKey`
+/// (first byte of `StartupApproved\Run\MinKey` binary blob is odd, e.g. `0x03`).
+fn is_run_registry_disabled_by_task_manager() -> bool {
+    unsafe {
+        let subkey_w: Vec<u16> = STARTUP_APPROVED_RUN_SUBKEY.encode_utf16().collect();
+        let val_w: Vec<u16> = RUN_VALUE_NAME.encode_utf16().collect();
+        let mut hkey = HKEY::default();
+
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return false;
+        }
+
+        let mut val_type = REG_VALUE_TYPE::default();
+        let mut buf = [0u8; 32];
+        let mut buf_len = buf.len() as u32;
+        let ok = RegQueryValueExW(
+            hkey,
+            PCWSTR(val_w.as_ptr()),
+            None,
+            Some(&mut val_type),
+            Some(buf.as_mut_ptr()),
+            Some(&mut buf_len),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+
+        ok && val_type == REG_BINARY && buf_len >= 1 && (buf[0] & 1) == 1
+    }
+}
+
+fn clear_startup_approved_run_value() {
+    unsafe {
+        let subkey_w: Vec<u16> = STARTUP_APPROVED_RUN_SUBKEY.encode_utf16().collect();
+        let val_w: Vec<u16> = RUN_VALUE_NAME.encode_utf16().collect();
+        let mut hkey = HKEY::default();
+
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+        .is_ok()
+        {
+            let _ = RegDeleteValueW(hkey, PCWSTR(val_w.as_ptr()));
+            let _ = RegCloseKey(hkey);
+        }
     }
 }
 
@@ -1028,6 +1205,7 @@ fn delete_run_registry_value() -> Result<(), String> {
                 return Err(format!("Không thể xoá giá trị khởi động Registry (mã {}).", err.0));
             }
         }
+        clear_startup_approved_run_value();
         Ok(())
     }
 }

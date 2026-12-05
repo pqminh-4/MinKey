@@ -53,8 +53,8 @@ Nhấn **`Ctrl + Shift + Space`** ở bất kỳ ứng dụng nào để thêm d
   <img src="docs/assets/ai-command-bar-preview.png" alt="MinKey AI Command Bar" width="580" />
 </p>
 
-### 4. Khởi động Ẩn Quyền Administrator & Tự động Cập nhật Ed25519 (Hoàn thiện ở `v0.3.1`)
-- **Tự khởi động ẩn dưới khay hệ thống (`--minimized`)**: Mở máy tính tự chạy sẵn biểu tượng `V`/`E` dưới System Tray mà không khởi tạo hay nháy cửa sổ WebView2 Dashboard (`lazy creation`), tiết kiệm RAM tối đa ngay từ giây đầu.
+### 4. Khởi động Ẩn Quyền Administrator & Tự động Cập nhật Ed25519 (Hoàn thiện ở `v0.3.2`)
+- **Tự khởi động ẩn dưới khay hệ thống (`--minimized`) & Tự chữa lành cấu hình Windows**: Mở máy tính tự chạy sẵn biểu tượng `V`/`E` dưới System Tray mà không khởi tạo hay nháy cửa sổ WebView2 Dashboard (`lazy creation`), tiết kiệm RAM tối đa ngay từ giây đầu. Tự động nâng cấp khoá `HKCU\...\Run` cũ, loại bỏ mục khởi động trùng lặp, chặn Windows Restart Manager mở đúp, và hiển thị trạng thái đồng bộ OS thực tế kèm nút đồng bộ 1 chạm trong Cài đặt.
 - **Tự động chạy quyền Administrator chuẩn bảo mật Windows (Task Scheduler 2.0 COM)**: Cài đặt NSIS `perMachine` vào `C:\Program Files\MinKey` kèm hook gỡ cài đặt tự dọn Task & Registry; đăng ký tác vụ qua **ITaskService COM API + SID từ Token** (không tạo file tạm XML, hỗ trợ tên người dùng tiếng Việt), đồng thời tự **hạ quyền Standard User** khi mở trình duyệt hoặc PowerShell đăng nhập CLI.
 - **Tự động thông báo & cập nhật OTA chính chủ cho CẢ Bản Cài đặt lẫn Portable (Ed25519 + `requireSignedVersion`)**: Kiểm tra ngầm từ GitHub Releases (`latest.json`) kể cả khi chạy ẩn; xác thực chữ ký Ed25519 gắn phiên bản trước khi cài đè NSIS/MSI hoặc **tự tải bản Portable mới vào cùng thư mục, thoát, xoá bản cũ và tự khởi chạy bản mới**.
 
@@ -66,9 +66,9 @@ Tải trực tiếp bản phát hành mới nhất tại trang **[GitHub Release
 
 | Phiên bản | Mô tả | Khuyên dùng |
 | :--- | :--- | :--- |
-| **`MinKey_0.3.1_x64-setup.exe`** | Bộ cài đặt nhanh NSIS (`perMachine` vào `Program Files`) hỗ trợ **tự động cập nhật OTA** & gỡ cài đặt dọn sạch Task/Registry | **Khuyên dùng nhất** |
-| **`MinKey_0.3.1_x64_en-US.msi`** | Gói cài đặt Windows Installer (MSI) hỗ trợ tự động cập nhật OTA | Doanh nghiệp / triển khai hàng loạt |
-| **`MinKey_0.3.1_x64_portable.exe`** | Bản chạy độc lập 1 file duy nhất (hỗ trợ tự cập nhật Portable có xác thực Ed25519 `.sig`) | Mang theo USB / chạy thử nhanh |
+| **`MinKey_0.3.2_x64-setup.exe`** | Bộ cài đặt nhanh NSIS (`perMachine` vào `Program Files`) hỗ trợ **tự động cập nhật OTA** & gỡ cài đặt dọn sạch Task/Registry | **Khuyên dùng nhất** |
+| **`MinKey_0.3.2_x64_en-US.msi`** | Gói cài đặt Windows Installer (MSI) hỗ trợ tự động cập nhật OTA | Doanh nghiệp / triển khai hàng loạt |
+| **`MinKey_0.3.2_x64_portable.exe`** | Bản chạy độc lập 1 file duy nhất (hỗ trợ tự cập nhật Portable có xác thực Ed25519 `.sig`) | Mang theo USB / chạy thử nhanh |
 
 ---
 

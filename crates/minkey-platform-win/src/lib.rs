@@ -36,12 +36,12 @@ pub use inline_capture::{
 pub use single_instance::{SingleInstanceGuard, signal_existing_instance_open_dashboard};
 pub use startup::{
     AutoStartStatus, build_scheduled_task_xml, can_use_elevated_auto_start,
-    current_windows_user_sid, is_auto_start_enabled, is_exe_in_admin_protected_dir,
-    is_running_as_admin, migrate_run_registry_if_pointing_to, open_url_unelevated,
-    parse_run_registry_value, query_auto_start_status, quote_windows_arg,
-    request_relaunch_as_admin, request_relaunch_as_admin_with_args, set_auto_start_configured,
-    set_auto_start_enabled, spawn_unelevated_process, system32_binary,
-    try_handle_autostart_helper_cli,
+    current_windows_user_sid, disable_windows_restart_manager, is_auto_start_enabled,
+    is_exe_in_admin_protected_dir, is_running_as_admin, migrate_run_registry_if_pointing_to,
+    open_url_unelevated, parse_run_registry_value, query_auto_start_status, quote_windows_arg,
+    reconcile_auto_start_silent, request_relaunch_as_admin, request_relaunch_as_admin_with_args,
+    set_auto_start_configured, set_auto_start_enabled, spawn_unelevated_process, system32_binary,
+    try_handle_autostart_helper_cli, update_run_registry_minimized_only,
 };
 pub use state::{PlatformEvent, PlatformSettings, SharedState};
 pub use tray::{SystemTrayRunner, render_tray_badge_bgra};

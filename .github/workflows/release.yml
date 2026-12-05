@@ -80,9 +80,10 @@ jobs:
           releaseBody: |
             ## MinKey v__VERSION__ (by Quốc Minh)
 
-            - Tự động cập nhật chuẩn Tauri v2 kèm xác thực chữ ký mật mã Ed25519 (`latest.json` + khóa phiên bản `requireSignedVersion`).
-            - Hỗ trợ **tự động cập nhật cho cả bản Portable** (tải vào cùng thư mục, xác thực Ed25519 `.sig`, tự thoát & xoá bản cũ rồi mở bản mới).
-            - Bộ cài đặt NSIS cài vào `C:\Program Files\MinKey` (`perMachine`) chuẩn bảo mật Windows và tự dọn Task Scheduler / Registry khi gỡ cài đặt.
+            - **Khắc phục triệt để lỗi tự bật cửa sổ khi khởi động Windows**: Tự động đối chiếu và chữa lành khoá `HKCU\...\Run` cũ thiếu `--minimized` sang Windows Task Scheduler quyền Administrator (`MinKeyAutoStart_<SID>` + `--minimized`) mà không hỏi UAC, xoá mục khởi động trùng lặp và vô hiệu hoá Windows Restart Manager để không bị bật đúp cửa sổ.
+            - **Minh bạch trạng thái khởi động thực tế của Windows**: Trang **Công cụ & Hồ sơ** tự kiểm tra trạng thái Task Scheduler / Registry sống, hiển thị badge chính xác (`Admin Task · Ẩn Tray` / `User Run · Ẩn Tray`) và cảnh báo kèm nút **Đồng bộ cấu hình Windows ngay** khi phát hiện lệch.
+            - **Khắc phục lỗi lưu cấu hình khởi động trên bản Portable** và giữ cập nhật `--minimized` an toàn cho người dùng Standard User.
+            - **Tự động cập nhật chuẩn Tauri v2 + Portable OTA (Ed25519 + `requireSignedVersion`)**: Bộ cài NSIS `perMachine` vào `C:\Program Files\MinKey` kèm hook gỡ cài đặt tự dọn Task Scheduler & Registry.
 
             ### Tải xuống thủ công (Windows 10 / 11 x64)
             - **`MinKey___VERSION___x64-setup.exe`** — Bộ cài đặt NSIS (`perMachine`, **Khuyên dùng nhất**)

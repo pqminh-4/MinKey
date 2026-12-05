@@ -23,7 +23,7 @@ const isTauri = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 const FALLBACK_SNAPSHOT: AppSnapshot = {
-  app_version: "0.3.1",
+  app_version: "0.3.2",
   active_profile_id: "default",
   profiles: [
     { id: "default", name: "Mặc định (Đa năng)" },
@@ -36,6 +36,10 @@ const FALLBACK_SNAPSHOT: AppSnapshot = {
   can_use_elevated_auto_start: true,
   auto_start_enabled: false,
   auto_start_elevated: false,
+  auto_start_minimized: true,
+  auto_start_duplicate_run: false,
+  auto_start_needs_sync: false,
+  auto_start_task_access_denied: false,
   start_minimized_to_tray: true,
   auto_elevate_admin: true,
   auto_check_updates: true,
@@ -298,6 +302,9 @@ export const minkeyApi = {
     if (!isTauri()) {
       mockState.auto_start_enabled = enabled;
       mockState.auto_start_elevated = enabled && mockState.auto_elevate_admin;
+      mockState.auto_start_minimized = enabled && mockState.start_minimized_to_tray;
+      mockState.auto_start_duplicate_run = false;
+      mockState.auto_start_needs_sync = false;
       return structuredClone(mockState);
     }
     return invoke<AppSnapshot>("set_auto_start", { enabled });
@@ -312,6 +319,8 @@ export const minkeyApi = {
       mockState.auto_elevate_admin = autoElevateAdmin;
       if (mockState.auto_start_enabled) {
         mockState.auto_start_elevated = autoElevateAdmin;
+        mockState.auto_start_minimized = startMinimizedToTray;
+        mockState.auto_start_needs_sync = false;
       }
       return structuredClone(mockState);
     }
@@ -319,6 +328,24 @@ export const minkeyApi = {
       startMinimizedToTray,
       autoElevateAdmin,
     });
+  },
+
+  async refreshAutoStartStatus(): Promise<AppSnapshot> {
+    if (!isTauri()) return structuredClone(mockState);
+    return invoke<AppSnapshot>("refresh_auto_start_status");
+  },
+
+  async syncAutoStart(): Promise<AppSnapshot> {
+    if (!isTauri()) {
+      mockState.auto_start_enabled = true;
+      mockState.auto_start_elevated =
+        mockState.auto_elevate_admin && mockState.can_use_elevated_auto_start;
+      mockState.auto_start_minimized = mockState.start_minimized_to_tray;
+      mockState.auto_start_duplicate_run = false;
+      mockState.auto_start_needs_sync = false;
+      return structuredClone(mockState);
+    }
+    return invoke<AppSnapshot>("sync_auto_start");
   },
 
   async checkForUpdates(manual: boolean): Promise<UpdateInfo | null> {
