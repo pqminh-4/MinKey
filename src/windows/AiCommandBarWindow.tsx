@@ -362,7 +362,7 @@ export function AiCommandBarWindow() {
 
   return (
     <div className="relative flex h-screen w-screen flex-col overflow-hidden rounded-2xl border border-cyan-400/25 glass-shell text-slate-100 select-none">
-      <div className="pointer-events-none absolute -top-20 left-1/3 h-40 w-56 rounded-full bg-indigo-500/25 blur-3xl" />
+      <div className="pointer-events-none absolute -top-24 left-1/4 h-48 w-64 rounded-full aurora-orb-glow-vi" />
 
       {/* Draggable Glass Header with Quick Login-Mode Switcher */}
       <header

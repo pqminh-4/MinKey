@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { motion } from "framer-motion";
 import {
+  AlertTriangle,
   CheckCircle2,
   Eraser,
   Gauge,
   Layers,
+  RefreshCw,
   ShieldCheck,
   Sparkles,
   TerminalSquare,
@@ -25,6 +26,7 @@ interface OverviewPageProps {
   snapshot: AppSnapshot;
   onToggleVi: () => void;
   onUpdateEngine: (cfg: EngineConfig) => void;
+  onReinstallHook: () => void;
 }
 
 const INPUT_METHODS: Array<{ id: InputMethod; label: string; badge: string }> =
@@ -57,14 +59,25 @@ export function OverviewPage({
   snapshot,
   onToggleVi,
   onUpdateEngine,
+  onReinstallHook,
 }: OverviewPageProps) {
   const live = useLiveTelemetry();
   const [sandboxText, setSandboxText] = useState("");
   const [inspected, setInspected] = useState<SyllableBreakdown | null>(null);
   const [clearedAtRevision, setClearedAtRevision] = useState(-1);
+  const [hookRefreshedFlash, setHookRefreshedFlash] = useState(false);
   const sandboxSeqRef = useRef(0);
+  const hookTimerRef = useRef<number | null>(null);
   const isVi = snapshot.engine.vietnamese_enabled;
   const measuredLatency = live.latencyUs || snapshot.last_latency_us;
+
+  useEffect(() => {
+    return () => {
+      if (hookTimerRef.current !== null) {
+        window.clearTimeout(hookTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (live.revision > clearedAtRevision && live.breakdown) {
@@ -99,19 +112,17 @@ export function OverviewPage({
       {/* Hero Energy Orb & Instant Mode Bar */}
       <GlassCard className="relative overflow-hidden p-6">
         <div
-          className={`pointer-events-none absolute -right-12 -top-12 h-56 w-56 rounded-full blur-3xl transition-opacity duration-500 ${
-            isVi ? "bg-cyan-500/20 opacity-100" : "bg-slate-600/10 opacity-40"
+          className={`pointer-events-none absolute -right-16 -top-16 h-72 w-72 rounded-full transition-opacity duration-300 ${
+            isVi ? "aurora-orb-glow-vi opacity-100" : "aurora-orb-glow-en opacity-60"
           }`}
         />
 
         <div className="relative z-10 flex flex-col md:flex-row md:items-center justify-between gap-6">
           <div className="flex items-center gap-5">
-            <motion.button
+            <button
               type="button"
-              whileHover={{ scale: 1.04 }}
-              whileTap={{ scale: 0.96 }}
               onClick={onToggleVi}
-              className={`relative flex h-20 w-20 shrink-0 items-center justify-center rounded-2xl border transition-all cursor-pointer ${
+              className={`relative flex h-20 w-20 shrink-0 items-center justify-center rounded-2xl border transition-all duration-150 hover:scale-[1.04] active:scale-[0.96] cursor-pointer ${
                 isVi
                   ? "btn-cta-primary border-cyan-300/40 bg-gradient-to-br from-indigo-600 via-indigo-500 to-cyan-400 shadow-[0_0_36px_rgba(6,182,212,0.4)]"
                   : "border-white/15 bg-slate-800/90 shadow-inner"
@@ -133,7 +144,7 @@ export function OverviewPage({
               >
                 {isVi ? "Active" : "Bypass"}
               </span>
-            </motion.button>
+            </button>
 
             <div>
               <div className="flex items-center gap-2.5">
@@ -223,20 +234,59 @@ export function OverviewPage({
         </div>
       </GlassCard>
 
+      {snapshot.bypass_reason && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-400/35 bg-amber-500/12 px-4 py-2.5 text-xs text-amber-100">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-300" />
+            <span>
+              Bộ gõ đang tạm ngắt Hook vì{" "}
+              <strong className="text-amber-200">{snapshot.bypass_reason}</strong>.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              onReinstallHook();
+              setHookRefreshedFlash(true);
+              if (hookTimerRef.current !== null) window.clearTimeout(hookTimerRef.current);
+              hookTimerRef.current = window.setTimeout(() => setHookRefreshedFlash(false), 2000);
+            }}
+            className="flex items-center gap-1.5 rounded-lg border border-amber-300/40 bg-amber-400/20 px-2.5 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-400/30 cursor-pointer"
+          >
+            <RefreshCw className="h-3 w-3" />
+            <span>Làm mới Hook ngay</span>
+          </button>
+        </div>
+      )}
+
       {/* 4 Telemetry Metrics */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
         <GlassCard className="p-4">
           <div className="flex items-center justify-between text-slate-400">
-            <span className="text-[11px] font-medium">Độ trễ Hook</span>
-            <Gauge className="h-4 w-4 text-emerald-400" />
+            <span className="text-[11px] font-medium">Độ trễ Hook & Watchdog</span>
+            <button
+              type="button"
+              title="Làm mới Hook bàn phím (khắc phục nếu Windows vừa khoá/Sleep)"
+              onClick={() => {
+                onReinstallHook();
+                setHookRefreshedFlash(true);
+                if (hookTimerRef.current !== null) window.clearTimeout(hookTimerRef.current);
+                hookTimerRef.current = window.setTimeout(() => setHookRefreshedFlash(false), 2000);
+              }}
+              className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium text-emerald-300 hover:bg-emerald-500/15 transition-colors cursor-pointer"
+            >
+              <RefreshCw className={`h-3 w-3 ${hookRefreshedFlash ? "animate-spin" : ""}`} />
+              <span>{hookRefreshedFlash ? "Đã làm mới" : "Làm mới"}</span>
+            </button>
           </div>
-          <div className="mt-2 font-mono text-lg font-bold text-white">
-            {measuredLatency > 0 ? `${measuredLatency} µs` : "—"}
+          <div className="mt-2 font-mono text-lg font-bold text-white flex items-center gap-2">
+            <Gauge className="h-4 w-4 text-emerald-400 shrink-0" />
+            <span>{measuredLatency > 0 ? `${measuredLatency} µs` : "Sẵn sàng"}</span>
           </div>
           <div className="mt-0.5 text-[10px] text-emerald-400">
-            {measuredLatency > 0
-              ? "Đo trực tiếp trên luồng Hook"
-              : "Chờ phím gõ đầu tiên để đo"}
+            {((snapshot.hook_reinstall_count ?? 0) > 0 || (snapshot.stuck_mod_recoveries ?? 0) > 0)
+              ? `Tự phục hồi: ${snapshot.hook_reinstall_count ?? 0} hook · ${snapshot.stuck_mod_recoveries ?? 0} kẹt phím`
+              : "Watchdog tự bảo vệ Hook 24/7"}
           </div>
         </GlassCard>
 

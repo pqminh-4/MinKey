@@ -1,14 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { minkeyApi } from "./api";
 import { AppShell } from "./components/layout/AppShell";
-import { CommandPalette } from "./components/layout/CommandPalette";
-import { UpdateModal } from "./components/ui/UpdateModal";
-import { AiAssistantPage } from "./pages/AiAssistantPage";
-import { EngineSettingsPage } from "./pages/EngineSettingsPage";
 import { OverviewPage } from "./pages/OverviewPage";
-import { PerAppPage } from "./pages/PerAppPage";
-import { SnippetsPage } from "./pages/SnippetsPage";
-import { ToolkitProfilesPage } from "./pages/ToolkitProfilesPage";
 import {
   pushLiveTelemetry,
   setInitialLatencyUs,
@@ -25,6 +18,39 @@ import type {
   UpdateProgressEvent,
 } from "./types";
 
+// Code-split secondary tabs and modals so initial cold-start parses ONLY AppShell + OverviewPage!
+const EngineSettingsPage = lazy(() =>
+  import("./pages/EngineSettingsPage").then((m) => ({
+    default: m.EngineSettingsPage,
+  }))
+);
+const PerAppPage = lazy(() =>
+  import("./pages/PerAppPage").then((m) => ({ default: m.PerAppPage }))
+);
+const SnippetsPage = lazy(() =>
+  import("./pages/SnippetsPage").then((m) => ({ default: m.SnippetsPage }))
+);
+const AiAssistantPage = lazy(() =>
+  import("./pages/AiAssistantPage").then((m) => ({
+    default: m.AiAssistantPage,
+  }))
+);
+const ToolkitProfilesPage = lazy(() =>
+  import("./pages/ToolkitProfilesPage").then((m) => ({
+    default: m.ToolkitProfilesPage,
+  }))
+);
+const CommandPalette = lazy(() =>
+  import("./components/layout/CommandPalette").then((m) => ({
+    default: m.CommandPalette,
+  }))
+);
+const UpdateModal = lazy(() =>
+  import("./components/ui/UpdateModal").then((m) => ({
+    default: m.UpdateModal,
+  }))
+);
+
 function applyDocumentTheme(theme: string) {
   const normalized = theme === "light" ? "light" : "dark";
   const root = document.documentElement;
@@ -38,22 +64,63 @@ function applyDocumentTheme(theme: string) {
   }
 }
 
+function readBootstrapSnapshot(): AppSnapshot | null {
+  if (typeof window === "undefined") return null;
+  const boot = window.__MINKEY_BOOTSTRAP__;
+  if (boot && typeof boot === "object" && boot.engine && boot.platform) {
+    delete window.__MINKEY_BOOTSTRAP__;
+    applyDocumentTheme(boot.ui_theme);
+    setInitialLatencyUs(boot.last_latency_us);
+    return boot;
+  }
+  return null;
+}
+
+function isSelfExeName(exeName: string): boolean {
+  const lower = exeName.toLowerCase();
+  return (
+    lower === "minkey-app.exe" ||
+    lower === "minkey.exe" ||
+    (lower.startsWith("minkey_") && lower.endsWith("_portable.exe"))
+  );
+}
+
 export function App() {
-  const [snapshot, setSnapshot] = useState<AppSnapshot | null>(null);
+  const initialBootstrapRef = useRef<AppSnapshot | null | undefined>(undefined);
+  if (initialBootstrapRef.current === undefined) {
+    initialBootstrapRef.current = readBootstrapSnapshot();
+  }
+  const bootSnap = initialBootstrapRef.current;
+
+  const [snapshot, setSnapshot] = useState<AppSnapshot | null>(bootSnap);
   const [bootError, setBootError] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<NavTabId>("overview");
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [pendingUpdate, setPendingUpdate] = useState<UpdateInfo | null>(null);
-  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [pendingUpdate, setPendingUpdate] = useState<UpdateInfo | null>(
+    bootSnap?.pending_update ?? null
+  );
+  const [updateModalOpen, setUpdateModalOpen] = useState(
+    Boolean(bootSnap?.open_update_modal_requested && bootSnap?.pending_update)
+  );
   const [updateProgress, setUpdateProgress] =
     useState<UpdateProgressEvent | null>(null);
-  const fgRefreshTimerRef = useRef<number | null>(null);
   const snapshotSeqRef = useRef(0);
+  const readySignaledRef = useRef(false);
 
   const commitSnapshot = useCallback((next: AppSnapshot) => {
     snapshotSeqRef.current += 1;
     setSnapshot(next);
+  }, []);
+
+  const signalDashboardReady = useCallback(() => {
+    if (readySignaledRef.current) return;
+    readySignaledRef.current = true;
+    // Wait one browser animation frame so the painted DOM is committed to the WebView2 swapchain
+    // BEFORE Rust reveals the window — guarantees ZERO blank/white Acrylic frame!
+    window.requestAnimationFrame(() => {
+      void minkeyApi.dashboardReady().catch(() => {});
+    });
   }, []);
 
   const loadInitialSnapshot = useCallback(async () => {
@@ -71,14 +138,55 @@ export function App() {
         setUpdateProgress(null);
         setUpdateModalOpen(true);
       }
+      signalDashboardReady();
     } catch (err) {
       setBootError(String(err));
+      signalDashboardReady();
     }
-  }, []);
+  }, [signalDashboardReady]);
 
   useEffect(() => {
-    void loadInitialSnapshot();
-  }, [loadInitialSnapshot]);
+    if (bootSnap) {
+      signalDashboardReady();
+    } else {
+      void loadInitialSnapshot();
+    }
+  }, [bootSnap, loadInitialSnapshot, signalDashboardReady]);
+
+  // Refresh lightweight snapshot (<1ms, zero icon I/O) once whenever Dashboard wakes from Smart Suspend
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+
+    void minkeyApi
+      .onDashboardShown(() => {
+        if (disposed) return;
+        const seq = ++snapshotSeqRef.current;
+        void minkeyApi
+          .getSnapshot()
+          .then((snap) => {
+            if (disposed || seq !== snapshotSeqRef.current) return;
+            setSnapshot(snap);
+            setPendingUpdate(snap.pending_update);
+            applyDocumentTheme(snap.ui_theme);
+            if (snap.open_update_modal_requested && snap.pending_update) {
+              setPaletteOpen(false);
+              setUpdateProgress(null);
+              setUpdateModalOpen(true);
+            }
+          })
+          .catch(() => {});
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      });
+
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+    };
+  }, []);
 
   // Listen to background Rust updater events (available update, Tray Balloon click, download progress)
   useEffect(() => {
@@ -136,7 +244,7 @@ export function App() {
     }
   }, [snapshot?.ui_theme]);
 
-  // Subscribe to real-time Win32 Hook & App Watcher events (StrictMode-safe cleanup!)
+  // Subscribe to real-time Win32 Hook & App Watcher events (only emitted by Rust while Dashboard is visible!)
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
@@ -168,34 +276,42 @@ export function App() {
               : prev
           );
         } else if (ev.type === "foreground_app_changed") {
-          if (
-            ev.exe_name &&
-            ev.exe_name !== "minkey-app.exe" &&
-            ev.exe_name !== "minkey.exe"
-          ) {
-            if (fgRefreshTimerRef.current !== null) {
-              window.clearTimeout(fgRefreshTimerRef.current);
-            }
-            fgRefreshTimerRef.current = window.setTimeout(() => {
-              fgRefreshTimerRef.current = null;
-              if (!disposed) {
-                const seq = ++snapshotSeqRef.current;
-                void minkeyApi
-                  .getSnapshot()
-                  .then((snap) => {
-                    if (!disposed && seq === snapshotSeqRef.current) {
-                      setSnapshot(snap);
-                    }
-                  })
-                  .catch(() => {
-                    // Non-fatal background refresh failure
-                  });
-              }
-            }, 300);
+          // Zero-IPC in-place update of `recent_apps` (eliminates full `getSnapshot()` round-trips on Alt+Tab!)
+          if (ev.exe_name && !isSelfExeName(ev.exe_name)) {
+            const { type: _kind, ...appInfo } = ev;
+            setSnapshot((prev) => {
+              if (!prev) return prev;
+              const lower = appInfo.exe_name.toLowerCase();
+              const filtered = prev.recent_apps.filter(
+                (a) => a.exe_name.toLowerCase() !== lower
+              );
+              return {
+                ...prev,
+                recent_apps: [appInfo, ...filtered].slice(0, 30),
+              };
+            });
           }
         } else if (ev.type === "engine_state_updated") {
           // Push keystroke telemetry into external store: ZERO root App/tab re-renders!
           pushLiveTelemetry(ev.word_surface, ev.breakdown, ev.latency_us);
+        } else if (ev.type === "bypass_state_changed") {
+          setSnapshot((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  bypass_reason: ev.bypassed ? ev.reason : null,
+                }
+              : prev
+          );
+        } else if (ev.type === "hook_recovered") {
+          setSnapshot((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  hook_reinstall_count: ev.reinstall_count,
+                }
+              : prev
+          );
         } else if (ev.type === "hook_error") {
           setErrorBanner(
             `Cảnh báo Hook bàn phím: ${ev.message || "Không thể khởi chạy hook hệ thống."}`
@@ -214,10 +330,6 @@ export function App() {
 
     return () => {
       disposed = true;
-      if (fgRefreshTimerRef.current !== null) {
-        window.clearTimeout(fgRefreshTimerRef.current);
-        fgRefreshTimerRef.current = null;
-      }
       if (unlisten) unlisten();
     };
   }, []);
@@ -347,6 +459,15 @@ export function App() {
     [snapshot, handleUpdateEngine]
   );
 
+  const handleReinstallHook = useCallback(async () => {
+    try {
+      const next = await minkeyApi.reinstallKeyboardHook();
+      commitSnapshot(next);
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  }, [commitSnapshot]);
+
   const handleSkipUpdate = useCallback(
     async (version: string) => {
       try {
@@ -413,75 +534,87 @@ export function App() {
             snapshot={snapshot}
             onToggleVi={() => void handleToggleVi()}
             onUpdateEngine={(c) => void handleUpdateEngine(c)}
+            onReinstallHook={() => void handleReinstallHook()}
           />
         )}
-        {activeTab === "engine" && (
-          <EngineSettingsPage
-            engine={snapshot.engine}
-            platform={snapshot.platform}
-            onUpdateEngine={(c) => void handleUpdateEngine(c)}
-            onUpdatePlatform={(p) => void handleUpdatePlatform(p)}
-          />
-        )}
-        {activeTab === "per-app" && (
-          <PerAppPage
-            platform={snapshot.platform}
-            recentApps={snapshot.recent_apps}
-            appIcons={snapshot.app_icons}
-            onUpdatePlatform={(p) => void handleUpdatePlatform(p)}
-          />
-        )}
-        {activeTab === "snippets" && (
-          <SnippetsPage
-            engine={snapshot.engine}
-            snippets={snapshot.snippets}
-            onUpdateEngine={(c) => void handleUpdateEngine(c)}
-            onUpsertSnippet={handleUpsertSnippet}
-            onDeleteSnippet={handleDeleteSnippet}
-            onSnapshotReplaced={commitSnapshot}
-          />
-        )}
-        {activeTab === "ai" && (
-          <AiAssistantPage
-            ai={snapshot.ai}
-            onUpdateAi={handleUpdateAi}
-            onSnapshotUpdated={commitSnapshot}
-          />
-        )}
-        {activeTab === "toolkit" && (
-          <ToolkitProfilesPage
-            snapshot={snapshot}
-            onSnapshotUpdated={commitSnapshot}
-            onUpdateFound={(info) => {
-              setPendingUpdate(info);
-              setPaletteOpen(false);
-              setUpdateProgress(null);
-              setUpdateModalOpen(true);
-            }}
-            onClearPendingUpdate={() => setPendingUpdate(null)}
-          />
-        )}
+        <Suspense fallback={null}>
+          {activeTab === "engine" && (
+            <EngineSettingsPage
+              engine={snapshot.engine}
+              platform={snapshot.platform}
+              onUpdateEngine={(c) => void handleUpdateEngine(c)}
+              onUpdatePlatform={(p) => void handleUpdatePlatform(p)}
+            />
+          )}
+          {activeTab === "per-app" && (
+            <PerAppPage
+              platform={snapshot.platform}
+              recentApps={snapshot.recent_apps}
+              appIcons={snapshot.app_icons}
+              onUpdatePlatform={(p) => void handleUpdatePlatform(p)}
+            />
+          )}
+          {activeTab === "snippets" && (
+            <SnippetsPage
+              engine={snapshot.engine}
+              snippets={snapshot.snippets}
+              onUpdateEngine={(c) => void handleUpdateEngine(c)}
+              onUpsertSnippet={handleUpsertSnippet}
+              onDeleteSnippet={handleDeleteSnippet}
+              onSnapshotReplaced={commitSnapshot}
+            />
+          )}
+          {activeTab === "ai" && (
+            <AiAssistantPage
+              ai={snapshot.ai}
+              onUpdateAi={handleUpdateAi}
+              onSnapshotUpdated={commitSnapshot}
+            />
+          )}
+          {activeTab === "toolkit" && (
+            <ToolkitProfilesPage
+              snapshot={snapshot}
+              onSnapshotUpdated={commitSnapshot}
+              onUpdateFound={(info) => {
+                setPendingUpdate(info);
+                setPaletteOpen(false);
+                setUpdateProgress(null);
+                setUpdateModalOpen(true);
+              }}
+              onClearPendingUpdate={() => setPendingUpdate(null)}
+            />
+          )}
+        </Suspense>
       </AppShell>
 
-      <UpdateModal
-        open={updateModalOpen}
-        update={pendingUpdate}
-        progress={updateProgress}
-        onResetProgress={() => setUpdateProgress(null)}
-        onClose={() => setUpdateModalOpen(false)}
-        onSkipVersion={(ver) => void handleSkipUpdate(ver)}
-      />
+      {updateModalOpen && (
+        <Suspense fallback={null}>
+          <UpdateModal
+            open={updateModalOpen}
+            update={pendingUpdate}
+            progress={updateProgress}
+            onResetProgress={() => setUpdateProgress(null)}
+            onClose={() => setUpdateModalOpen(false)}
+            onSkipVersion={(ver) => void handleSkipUpdate(ver)}
+          />
+        </Suspense>
+      )}
 
-      <CommandPalette
-        open={paletteOpen && !updateModalOpen}
-        onClose={() => setPaletteOpen(false)}
-        snapshot={snapshot}
-        onNavigate={setActiveTab}
-        onToggleVietnamese={() => void handleToggleVi()}
-        onToggleTheme={() => void handleToggleTheme()}
-        onSelectMethod={handleSelectMethod}
-        onQuit={() => minkeyApi.quitApp()}
-      />
+      {paletteOpen && !updateModalOpen && (
+        <Suspense fallback={null}>
+          <CommandPalette
+            open={paletteOpen && !updateModalOpen}
+            onClose={() => setPaletteOpen(false)}
+            snapshot={snapshot}
+            onNavigate={setActiveTab}
+            onToggleVietnamese={() => void handleToggleVi()}
+            onToggleTheme={() => void handleToggleTheme()}
+            onSelectMethod={handleSelectMethod}
+            onReinstallHook={() => void handleReinstallHook()}
+            onQuit={() => minkeyApi.quitApp()}
+          />
+        </Suspense>
+      )}
     </>
   );
 }

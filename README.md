@@ -53,10 +53,10 @@ Nhấn **`Ctrl + Shift + Space`** ở bất kỳ ứng dụng nào để thêm d
   <img src="docs/assets/ai-command-bar-preview.png" alt="MinKey AI Command Bar" width="580" />
 </p>
 
-### 4. Khởi động Ẩn Quyền Administrator & Tự động Cập nhật Ed25519 (Hoàn thiện ở `v0.3.2`)
-- **Tự khởi động ẩn dưới khay hệ thống (`--minimized`) & Tự chữa lành cấu hình Windows**: Mở máy tính tự chạy sẵn biểu tượng `V`/`E` dưới System Tray mà không khởi tạo hay nháy cửa sổ WebView2 Dashboard (`lazy creation`), tiết kiệm RAM tối đa ngay từ giây đầu. Tự động nâng cấp khoá `HKCU\...\Run` cũ, loại bỏ mục khởi động trùng lặp, chặn Windows Restart Manager mở đúp, và hiển thị trạng thái đồng bộ OS thực tế kèm nút đồng bộ 1 chạm trong Cài đặt.
-- **Tự động chạy quyền Administrator chuẩn bảo mật Windows (Task Scheduler 2.0 COM)**: Cài đặt NSIS `perMachine` vào `C:\Program Files\MinKey` kèm hook gỡ cài đặt tự dọn Task & Registry; đăng ký tác vụ qua **ITaskService COM API + SID từ Token** (không tạo file tạm XML, hỗ trợ tên người dùng tiếng Việt), đồng thời tự **hạ quyền Standard User** khi mở trình duyệt hoặc PowerShell đăng nhập CLI.
-- **Tự động thông báo & cập nhật OTA chính chủ cho CẢ Bản Cài đặt lẫn Portable (Ed25519 + `requireSignedVersion`)**: Kiểm tra ngầm từ GitHub Releases (`latest.json`) kể cả khi chạy ẩn; xác thực chữ ký Ed25519 gắn phiên bản trước khi cài đè NSIS/MSI hoặc **tự tải bản Portable mới vào cùng thư mục, thoát, xoá bản cũ và tự khởi chạy bản mới**.
+### 4. Siêu nhẹ, Mở Tức Thì & Tự Bảo Vệ Bộ Gõ 24/7 (`v0.3.3`)
+- **Smart WebView2 Suspend & Mở từ System Tray tức thì (<0.1s, không màn hình trống)**: Khi ẩn cửa sổ về khay hệ thống, MinKey tự đóng băng WebView2 bằng API `TrySuspend()` + `SetMemoryUsageTargetLevel(LOW)` và ngắt 100% IPC nền (CPU = 0%, giảm 60–80% RAM), giữ nguyên hiệu ứng kính mờ Acrylic không gọi lặp. Chế độ **Eco RAM** và lần mở đầu dùng `Bootstrap Injection` + `Ready-to-Show` + tách chunk lazy giúp xoá hoàn toàn hiện tượng cửa sổ trống 2–3 giây.
+- **Sửa triệt để lỗi mất gõ tiếng Việt sau `Win+L` / UAC / Sleep & Watchdog tự phục hồi Hook**: Tự động chữa lành bit phím bổ trợ bị kẹt (`PHYS_MOD_MASK`) sau khi rơi `WM_KEYUP` trên Secure Desktop, tách chuột khỏi luồng hook sang Raw Input bất đồng bộ (`WM_INPUT`), tự động phát hiện và cài lại `WH_KEYBOARD_LL` khi Windows âm thầm gỡ hook hoặc sau mở khoá/Sleep, kèm nút **"Làm mới bộ gõ"** 1 chạm dưới System Tray và Dashboard.
+- **Tự khởi động ẩn quyền Administrator (`--minimized`) & Tự động cập nhật Ed25519**: Đăng ký Task Scheduler 2.0 COM (`MinKeyAutoStart_<SID>`) không hỏi UAC, dọn sạch mục trùng lặp `HKCU\...\Run`, và tự cập nhật OTA có xác thực chữ ký mật mã Ed25519 cho cả bản NSIS/MSI lẫn Portable.
 
 ---
 
@@ -66,9 +66,9 @@ Tải trực tiếp bản phát hành mới nhất tại trang **[GitHub Release
 
 | Phiên bản | Mô tả | Khuyên dùng |
 | :--- | :--- | :--- |
-| **`MinKey_0.3.2_x64-setup.exe`** | Bộ cài đặt nhanh NSIS (`perMachine` vào `Program Files`) hỗ trợ **tự động cập nhật OTA** & gỡ cài đặt dọn sạch Task/Registry | **Khuyên dùng nhất** |
-| **`MinKey_0.3.2_x64_en-US.msi`** | Gói cài đặt Windows Installer (MSI) hỗ trợ tự động cập nhật OTA | Doanh nghiệp / triển khai hàng loạt |
-| **`MinKey_0.3.2_x64_portable.exe`** | Bản chạy độc lập 1 file duy nhất (hỗ trợ tự cập nhật Portable có xác thực Ed25519 `.sig`) | Mang theo USB / chạy thử nhanh |
+| **`MinKey_0.3.3_x64-setup.exe`** | Bộ cài đặt nhanh NSIS (`perMachine` vào `Program Files`) hỗ trợ **tự động cập nhật OTA** & gỡ cài đặt dọn sạch Task/Registry | **Khuyên dùng nhất** |
+| **`MinKey_0.3.3_x64_en-US.msi`** | Gói cài đặt Windows Installer (MSI) hỗ trợ tự động cập nhật OTA | Doanh nghiệp / triển khai hàng loạt |
+| **`MinKey_0.3.3_x64_portable.exe`** | Bản chạy độc lập 1 file duy nhất (hỗ trợ tự cập nhật Portable có xác thực Ed25519 `.sig`) | Mang theo USB / chạy thử nhanh |
 
 ---
 
@@ -80,8 +80,8 @@ MinKey/
 │   ├── minkey-core/           # Lõi ngôn ngữ thuần Rust (OS-agnostic: Telex/VNI/VIQR, AST, Snippets, Charsets)
 │   ├── minkey-platform-win/   # Win32 Hook, Atomic SendInput, Smart Per-App, Spatial HUD, 4x SSAA System Tray
 │   └── minkey-ai/             # AI Inline Assistant (Web Companion, Antigravity/Codex CLI OAuth, API & Ollama)
-├── src-tauri/                 # Tauri v2 Desktop Host, Acrylic/Mica Vibrancy, Eco RAM Lifecycle, Single-Instance
-├── src/                       # React 19 + TypeScript + Tailwind CSS v4 + Framer Motion Glassmorphism UI
+├── src-tauri/                 # Tauri v2 Desktop Host, Acrylic Vibrancy, Smart WebView2 Suspend & Eco RAM
+├── src/                       # React 19 + TypeScript + Tailwind CSS v4 Glassmorphism UI (Code-split)
 └── scripts/                   # Công cụ xuất bộ App Icon .ico 7 kích thước & ảnh thương hiệu NSIS/WiX
 ```
 

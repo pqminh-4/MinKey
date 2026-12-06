@@ -80,9 +80,13 @@ jobs:
           releaseBody: |
             ## MinKey v__VERSION__ (by Quốc Minh)
 
-            - **Khắc phục triệt để lỗi tự bật cửa sổ khi khởi động Windows**: Tự động đối chiếu và chữa lành khoá `HKCU\...\Run` cũ thiếu `--minimized` sang Windows Task Scheduler quyền Administrator (`MinKeyAutoStart_<SID>` + `--minimized`) mà không hỏi UAC, xoá mục khởi động trùng lặp và vô hiệu hoá Windows Restart Manager để không bị bật đúp cửa sổ.
-            - **Minh bạch trạng thái khởi động thực tế của Windows**: Trang **Công cụ & Hồ sơ** tự kiểm tra trạng thái Task Scheduler / Registry sống, hiển thị badge chính xác (`Admin Task · Ẩn Tray` / `User Run · Ẩn Tray`) và cảnh báo kèm nút **Đồng bộ cấu hình Windows ngay** khi phát hiện lệch.
-            - **Khắc phục lỗi lưu cấu hình khởi động trên bản Portable** và giữ cập nhật `--minimized` an toàn cho người dùng Standard User.
+            - **Mở cửa sổ từ System Tray tức thì (<0.1s), xoá hoàn toàn màn hình trống 2–3 giây**: Tích hợp **Smart WebView2 Suspend** (`ICoreWebView2_3::TrySuspend()` + `SetMemoryUsageTargetLevel(LOW)`), giữ nguyên hiệu ứng kính mờ **Acrylic** nhưng sửa lỗi gọi lặp khi mở lại từ khay hệ thống, đồng thời bổ sung **Bootstrap Injection + Ready-to-Show** cho lần mở đầu và chế độ **Eco RAM**.
+            - **Nhẹ CPU/RAM vượt trội ở tầng nền**: Ngắt toàn bộ IPC/telemetry phím bấm & `getSnapshot()` khi Dashboard đang ẩn, tách trích xuất icon `.exe` (`SHGetFileInfoW`) sang tải bất đồng bộ trên tab Smart Per-App, gỡ `framer-motion` + code-splitting giảm ~44% JS khởi tạo, thay các lớp `blur-[95px]`/`blur-[105px]` nặng GPU bằng `radial-gradient` và cache sẵn biểu tượng System Tray `V`/`E`.
+            - **Sửa triệt để lỗi thỉnh thoảng mất gõ tiếng Việt phải tắt mở lại app**:
+              - Sửa lỗi kẹt vĩnh viễn phím bổ trợ (`PHYS_MOD_MASK`) khi rơi `WM_KEYUP` qua `Win+L`, `Ctrl+Alt+Del`, UAC hoặc RDP bằng cơ chế tự chữa lành có ngưỡng thời gian (`reconcile_modifier_mask`).
+              - Bổ sung **Watchdog tự động cài lại `WH_KEYBOARD_LL`** khi Windows âm thầm gỡ hook (`LowLevelHooksTimeout`), sau mở khoá phiên (`WM_WTSSESSION_CHANGE`) hoặc thức dậy từ Sleep (`WM_POWERBROADCAST`).
+              - Tách chuột khỏi luồng hook sang **Raw Input bất đồng bộ (`WM_INPUT`)**, cô lập COM MSAA trình duyệt sang worker riêng, mở rộng whitelist app không viền (Teams, Figma, JetBrains, UWP...) và thêm nút 1 chạm **"Làm mới bộ gõ (Khởi động lại Hook)"** dưới System Tray & Dashboard.
+              - Sửa lỗi rớt phím `Shift` khi giữ Shift gõ liên tục chữ IN HOA tiếng Việt.
             - **Tự động cập nhật chuẩn Tauri v2 + Portable OTA (Ed25519 + `requireSignedVersion`)**: Bộ cài NSIS `perMachine` vào `C:\Program Files\MinKey` kèm hook gỡ cài đặt tự dọn Task Scheduler & Registry.
 
             ### Tải xuống thủ công (Windows 10 / 11 x64)

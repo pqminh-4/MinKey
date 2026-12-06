@@ -23,7 +23,7 @@ const isTauri = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 const FALLBACK_SNAPSHOT: AppSnapshot = {
-  app_version: "0.3.2",
+  app_version: "0.3.3",
   active_profile_id: "default",
   profiles: [
     { id: "default", name: "Mặc định (Đa năng)" },
@@ -124,6 +124,9 @@ const FALLBACK_SNAPSHOT: AppSnapshot = {
   recent_apps: [],
   app_icons: {},
   last_latency_us: 0,
+  hook_reinstall_count: 0,
+  stuck_mod_recoveries: 0,
+  bypass_reason: null,
 };
 
 let mockState: AppSnapshot = structuredClone(FALLBACK_SNAPSHOT);
@@ -132,6 +135,28 @@ export const minkeyApi = {
   async getSnapshot(): Promise<AppSnapshot> {
     if (!isTauri()) return structuredClone(mockState);
     return invoke<AppSnapshot>("get_app_snapshot");
+  },
+
+  async getAppIcons(
+    apps: Array<[string, string]>
+  ): Promise<Record<string, string>> {
+    if (!isTauri() || apps.length === 0) return {};
+    return invoke<Record<string, string>>("get_app_icons", { apps });
+  },
+
+  async dashboardReady(): Promise<void> {
+    if (isTauri()) {
+      await invoke<void>("dashboard_ready");
+    }
+  },
+
+  async reinstallKeyboardHook(): Promise<AppSnapshot> {
+    if (!isTauri()) {
+      mockState.hook_reinstall_count =
+        (mockState.hook_reinstall_count ?? 0) + 1;
+      return structuredClone(mockState);
+    }
+    return invoke<AppSnapshot>("reinstall_keyboard_hook");
   },
 
   async setVietnameseEnabled(enabled: boolean): Promise<AppSnapshot> {
@@ -578,6 +603,13 @@ export const minkeyApi = {
     if (!isTauri()) return () => {};
     return listen<string>("minkey://theme-changed", (event) => {
       handler(event.payload);
+    });
+  },
+
+  async onDashboardShown(handler: () => void): Promise<UnlistenFn> {
+    if (!isTauri()) return () => {};
+    return listen<void>("minkey://dashboard-shown", () => {
+      handler();
     });
   },
 

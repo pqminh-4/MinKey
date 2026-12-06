@@ -1,32 +1,68 @@
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
-use std::sync::{Arc, RwLock, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use minkey_core::{KeyAction, SnippetContext};
-use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
 use windows::Win32::System::Threading::{
-    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    GetCurrentThread, GetCurrentThreadId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    SetThreadPriority, THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
-    SendInput, VIRTUAL_KEY, VK_CAPITAL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_NONAME,
-    VK_NUMLOCK, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    GetAsyncKeyState, GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_LCONTROL, VK_LMENU,
+    VK_LSHIFT, VK_LWIN, VK_MENU, VK_NONAME, VK_NUMLOCK, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    VK_SHIFT,
+};
+use windows::Win32::UI::Input::{
+    GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
+    RIDEV_INPUTSINK, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE, RegisterRawInputDevices,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT,
-    LLKHF_EXTENDED, LLKHF_INJECTED, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUIT,
-    WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT,
+    LLKHF_EXTENDED, LLKHF_INJECTED, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PM_NOREMOVE,
+    PeekMessageW, PostMessageW, PostQuitMessage, PostThreadMessageW, RI_KEY_BREAK,
+    RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN,
+    RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_WHEEL, RegisterClassW,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL,
+    WINDOW_STYLE, WM_APP, WM_DESTROY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_POWERBROADCAST, WM_QUIT,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT, WTS_SESSION_UNLOCK,
 };
+use windows::core::PCWSTR;
 
+use crate::app_watcher::recheck_foreground_app;
 use crate::clipboard::read_cached_clipboard_text;
 use crate::injector::{MINKEY_EXTRA_INFO, inject_replacement_with_context};
 use crate::state::{PlatformEvent, SharedState};
 use crate::vk_mapper::{MappedKey, ModifierSnapshot, is_ctrl_vk, is_shift_vk, map_virtual_key};
 
+const WM_HOOK_REINSTALL: u32 = WM_APP + 401;
+const WM_WATCHDOG_SHUTDOWN: u32 = WM_APP + 402;
+
+const REINSTALL_REASON_MANUAL: usize = 0;
+const REINSTALL_REASON_WATCHDOG: usize = 1;
+const REINSTALL_REASON_UNLOCK: usize = 2;
+const REINSTALL_REASON_RESUME: usize = 3;
+
+/// Grace window (ms) to trust `PHYS_MOD_MASK` when OS `GetAsyncKeyState` already reported UP
+/// during super-fast touch typing (e.g. releasing `Shift` milliseconds before `WH_KEYBOARD_LL`
+/// processes the following letter). Anything older than this with OS=UP is treated as a dropped
+/// `WM_KEYUP` (Win+L, Ctrl+Alt+Del, UAC) and self-healed immediately!
+pub const STALE_MODIFIER_GRACE_MS: u64 = 120;
+
+const WATCHDOG_HOOK_SILENCE_MS: u64 = 1500;
+const WATCHDOG_REINSTALL_COOLDOWN_MS: u64 = 5000;
+
 static GLOBAL_HOOK_STATE: RwLock<Option<Arc<SharedState>>> = RwLock::new(None);
+static HOOK_THREAD_ID_GLOBAL: AtomicU32 = AtomicU32::new(0);
+static MONOTONIC_ORIGIN: OnceLock<Instant> = OnceLock::new();
 
 /// Tracks whether `Ctrl + Shift` was pressed cleanly without any intervening third key or mouse event.
 static CTRL_SHIFT_ARMED: AtomicBool = AtomicBool::new(false);
@@ -34,50 +70,198 @@ static CTRL_SHIFT_ARMED: AtomicBool = AtomicBool::new(false);
 static ALT_Z_HELD: AtomicBool = AtomicBool::new(false);
 static AI_HOTKEY_HELD: AtomicBool = AtomicBool::new(false);
 
-/// Deterministic bitmask of physically held modifier keys tracked on the hook thread
-/// (eliminates `GetAsyncKeyState` race/lag during fast touch typing!).
-const MOD_LSHIFT: u8 = 1 << 0;
-const MOD_RSHIFT: u8 = 1 << 1;
-const MOD_LCTRL: u8 = 1 << 2;
-const MOD_RCTRL: u8 = 1 << 3;
-const MOD_LALT: u8 = 1 << 4;
-const MOD_RALT: u8 = 1 << 5;
-const MOD_LWIN: u8 = 1 << 6;
-const MOD_RWIN: u8 = 1 << 7;
-static PHYS_MOD_MASK: AtomicU8 = AtomicU8::new(0);
+/// Watchdog heartbeats (monotonic ms, >= 1 once initialized).
+static LAST_LL_HOOK_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_REINSTALL_MS: AtomicU64 = AtomicU64::new(0);
+static CONSECUTIVE_MISSED_KEYS: AtomicU32 = AtomicU32::new(0);
 
-fn modifier_bit_for_vk(vk: u32) -> u8 {
+/// Deterministic bitmask of physically held modifier keys tracked on the hook thread
+/// (reconciled continuously against `GetAsyncKeyState` so missed keyups can NEVER stick!).
+pub const MOD_LSHIFT: u8 = 1 << 0;
+pub const MOD_RSHIFT: u8 = 1 << 1;
+pub const MOD_LCTRL: u8 = 1 << 2;
+pub const MOD_RCTRL: u8 = 1 << 3;
+pub const MOD_LALT: u8 = 1 << 4;
+pub const MOD_RALT: u8 = 1 << 5;
+pub const MOD_LWIN: u8 = 1 << 6;
+pub const MOD_RWIN: u8 = 1 << 7;
+
+static PHYS_MOD_MASK: AtomicU8 = AtomicU8::new(0);
+static MOD_DOWN_MS: [AtomicU64; 8] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+fn monotonic_ms() -> u64 {
+    MONOTONIC_ORIGIN
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 1
+}
+
+fn modifier_bit_index(vk: u32) -> Option<usize> {
     match VIRTUAL_KEY(vk as u16) {
-        VK_LSHIFT => MOD_LSHIFT,
-        VK_RSHIFT => MOD_RSHIFT,
-        VK_LCONTROL => MOD_LCTRL,
-        VK_RCONTROL => MOD_RCTRL,
-        VK_LMENU => MOD_LALT,
-        VK_RMENU => MOD_RALT,
-        VK_LWIN => MOD_LWIN,
-        VK_RWIN => MOD_RWIN,
-        _ => 0,
+        VK_LSHIFT => Some(0),
+        VK_RSHIFT => Some(1),
+        VK_LCONTROL => Some(2),
+        VK_RCONTROL => Some(3),
+        VK_LMENU => Some(4),
+        VK_RMENU => Some(5),
+        VK_LWIN => Some(6),
+        VK_RWIN => Some(7),
+        _ => None,
     }
 }
 
-fn query_deterministic_modifiers() -> ModifierSnapshot {
-    let mask = PHYS_MOD_MASK.load(Ordering::Relaxed);
-    let async_snap = ModifierSnapshot::query_current();
-    // Combine tracked physical state with live OS state (if a keyup was missed across UAC/lockscreen,
-    // `async_snap` clears stale bits; during rapid typing, `mask` preserves exact event-order press!).
-    let shift = (mask & (MOD_LSHIFT | MOD_RSHIFT)) != 0;
-    let ctrl = (mask & (MOD_LCTRL | MOD_RCTRL)) != 0;
-    let alt = (mask & (MOD_LALT | MOD_RALT)) != 0;
-    let win = (mask & (MOD_LWIN | MOD_RWIN)) != 0;
+fn modifier_bit_for_vk(vk: u32) -> u8 {
+    modifier_bit_index(vk).map_or(0, |idx| 1u8 << idx)
+}
 
-    let caps_lock = unsafe { (GetKeyState(i32::from(VK_CAPITAL.0)) & 1) != 0 };
-    let num_lock = unsafe { (GetKeyState(i32::from(VK_NUMLOCK.0)) & 1) != 0 };
+#[inline]
+unsafe fn is_vk_down(vk: VIRTUAL_KEY) -> bool {
+    (unsafe { GetAsyncKeyState(i32::from(vk.0)) } as u16 & 0x8000) != 0
+}
+
+fn query_os_specific_modifier_mask() -> u8 {
+    unsafe {
+        let mut mask = 0u8;
+        if is_vk_down(VK_LSHIFT) {
+            mask |= MOD_LSHIFT;
+        }
+        if is_vk_down(VK_RSHIFT) {
+            mask |= MOD_RSHIFT;
+        }
+        if is_vk_down(VK_LCONTROL) {
+            mask |= MOD_LCTRL;
+        }
+        if is_vk_down(VK_RCONTROL) {
+            mask |= MOD_RCTRL;
+        }
+        if is_vk_down(VK_LMENU) {
+            mask |= MOD_LALT;
+        }
+        if is_vk_down(VK_RMENU) {
+            mask |= MOD_RALT;
+        }
+        if is_vk_down(VK_LWIN) {
+            mask |= MOD_LWIN;
+        }
+        if is_vk_down(VK_RWIN) {
+            mask |= MOD_RWIN;
+        }
+        mask
+    }
+}
+
+/// Pure reconciliation logic uniting hook-tracked `phys_mask` with live OS `os_down_mask`.
+///
+/// - If OS reports a modifier DOWN (`os_down_mask`), it is always active.
+/// - If `phys_mask` has a bit set while OS reports it UP, keep it ONLY within `grace_ms`
+///   of its `WM_KEYDOWN` timestamp (fast touch-typing chord race); otherwise self-heal by
+///   clearing that stale bit (missed `WM_KEYUP` from `Win+L`, `Ctrl+Alt+Del`, UAC, RDP).
+///
+/// Returns `(effective_mask, stale_bits_to_clear)`.
+pub fn reconcile_modifier_mask(
+    phys_mask: u8,
+    os_down_mask: u8,
+    down_timestamps: &[u64; 8],
+    now_ms: u64,
+    grace_ms: u64,
+) -> (u8, u8) {
+    let mut kept_phys = 0u8;
+    let mut cleared = 0u8;
+
+    for (idx, &pressed_at) in down_timestamps.iter().enumerate() {
+        let bit = 1u8 << idx;
+        if (phys_mask & bit) != 0 {
+            let within_grace =
+                grace_ms > 0 && pressed_at > 0 && now_ms.saturating_sub(pressed_at) <= grace_ms;
+            if (os_down_mask & bit) != 0 || within_grace {
+                kept_phys |= bit;
+            } else {
+                cleared |= bit;
+            }
+        }
+    }
+
+    (kept_phys | os_down_mask, cleared)
+}
+
+/// Immediately reconciles `PHYS_MOD_MASK` with live OS state (`grace_ms = 0`) and clears
+/// transient hotkey latches. Called on foreground switches, session unlock, power resume,
+/// and hook reinstall so dropped keyups can NEVER permanently break Vietnamese typing.
+pub fn reconcile_modifier_state_from_os() {
+    let os_mask = query_os_specific_modifier_mask();
+    let prev = PHYS_MOD_MASK.load(Ordering::Relaxed);
+    let stale = prev & !os_mask;
+    if stale != 0 {
+        PHYS_MOD_MASK.fetch_and(!stale, Ordering::Relaxed);
+        for (idx, slot) in MOD_DOWN_MS.iter().enumerate() {
+            if (stale & (1u8 << idx)) != 0 {
+                slot.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+    CTRL_SHIFT_ARMED.store(false, Ordering::Relaxed);
+    ALT_Z_HELD.store(false, Ordering::Relaxed);
+    AI_HOTKEY_HELD.store(false, Ordering::Relaxed);
+}
+
+/// Returns `(lshift_phys_down, rshift_phys_down)` from our hook-tracked physical mask
+/// (immune to MinKey's own `SendInput(KEYUP)` tagged with `MINKEY_EXTRA_INFO`).
+pub(crate) fn is_physical_shift_down() -> (bool, bool) {
+    let mask = PHYS_MOD_MASK.load(Ordering::Relaxed);
+    ((mask & MOD_LSHIFT) != 0, (mask & MOD_RSHIFT) != 0)
+}
+
+fn query_deterministic_modifiers(state: Option<&SharedState>) -> ModifierSnapshot {
+    let phys_mask = PHYS_MOD_MASK.load(Ordering::Relaxed);
+    let os_mask = query_os_specific_modifier_mask();
+    let now_ms = monotonic_ms();
+
+    let mut timestamps = [0u64; 8];
+    for (idx, slot) in MOD_DOWN_MS.iter().enumerate() {
+        timestamps[idx] = slot.load(Ordering::Relaxed);
+    }
+
+    let (effective, cleared) =
+        reconcile_modifier_mask(phys_mask, os_mask, &timestamps, now_ms, STALE_MODIFIER_GRACE_MS);
+
+    if cleared != 0 {
+        PHYS_MOD_MASK.fetch_and(!cleared, Ordering::Relaxed);
+        for (idx, slot) in MOD_DOWN_MS.iter().enumerate() {
+            if (cleared & (1u8 << idx)) != 0 {
+                slot.store(0, Ordering::Relaxed);
+            }
+        }
+        if let Some(st) = state {
+            st.record_stuck_mod_recovery();
+        }
+    }
+
+    // Also consult generic virtual keys for synthetic/virtual keyboards that don't set L/R side VKs
+    let (generic_shift, generic_ctrl, generic_alt, caps_lock, num_lock) = unsafe {
+        (
+            is_vk_down(VK_SHIFT),
+            is_vk_down(VK_CONTROL),
+            is_vk_down(VK_MENU),
+            (GetKeyState(i32::from(VK_CAPITAL.0)) & 1) != 0,
+            (GetKeyState(i32::from(VK_NUMLOCK.0)) & 1) != 0,
+        )
+    };
 
     ModifierSnapshot {
-        shift: shift || async_snap.shift,
-        ctrl: ctrl || async_snap.ctrl,
-        alt: alt || async_snap.alt,
-        win: win || async_snap.win,
+        shift: ((effective & (MOD_LSHIFT | MOD_RSHIFT)) != 0) || generic_shift,
+        ctrl: ((effective & (MOD_LCTRL | MOD_RCTRL)) != 0) || generic_ctrl,
+        alt: ((effective & (MOD_LALT | MOD_RALT)) != 0) || generic_alt,
+        win: (effective & (MOD_LWIN | MOD_RWIN)) != 0,
         caps_lock,
         num_lock,
     }
@@ -116,18 +300,70 @@ unsafe fn send_menu_mask_key() {
     }
 }
 
-/// Manages the dedicated high-priority Win32 `WH_KEYBOARD_LL` + `WH_MOUSE_LL` thread.
+fn post_hook_reinstall(reason_code: usize) {
+    let tid = HOOK_THREAD_ID_GLOBAL.load(Ordering::SeqCst);
+    if tid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_HOOK_REINSTALL, WPARAM(reason_code), LPARAM(0));
+        }
+    }
+}
+
+fn reinstall_reason_label(code: usize) -> &'static str {
+    match code {
+        REINSTALL_REASON_WATCHDOG => "watchdog_eviction",
+        REINSTALL_REASON_UNLOCK => "session_unlock",
+        REINSTALL_REASON_RESUME => "power_resume",
+        _ => "manual_refresh",
+    }
+}
+
+/// Returns `true` if the current foreground window belongs to a process we can query
+/// (i.e. same/lower integrity level, so a silent `WH_KEYBOARD_LL` gap is genuinely hook eviction
+/// rather than expected UIPI blocking against an elevated window when running unelevated).
+fn is_foreground_same_or_lower_integrity() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid == 0 {
+            return false;
+        }
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(h) => {
+                let _ = CloseHandle(h);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+/// Manages the dedicated high-priority Win32 `WH_KEYBOARD_LL` thread and the companion
+/// self-healing Raw Input / Session / Power watchdog thread (zero `WH_MOUSE_LL` overhead!).
 pub struct HookRunner {
     thread_id: Arc<AtomicU32>,
+    watchdog_hwnd: Arc<AtomicIsize>,
+    watchdog_handle: Option<JoinHandle<()>>,
     join_handle: Option<JoinHandle<()>>,
 }
 
 impl HookRunner {
     pub fn start(state: Arc<SharedState>) -> Self {
         PHYS_MOD_MASK.store(0, Ordering::Relaxed);
+        for slot in &MOD_DOWN_MS {
+            slot.store(0, Ordering::Relaxed);
+        }
         CTRL_SHIFT_ARMED.store(false, Ordering::Relaxed);
         ALT_Z_HELD.store(false, Ordering::Relaxed);
         AI_HOTKEY_HELD.store(false, Ordering::Relaxed);
+        CONSECUTIVE_MISSED_KEYS.store(0, Ordering::Relaxed);
+        let now = monotonic_ms();
+        LAST_LL_HOOK_MS.store(now, Ordering::Relaxed);
+        LAST_REINSTALL_MS.store(now, Ordering::Relaxed);
 
         if let Ok(mut slot) = GLOBAL_HOOK_STATE.write() {
             *slot = Some(Arc::clone(&state));
@@ -136,6 +372,7 @@ impl HookRunner {
         let thread_id = Arc::new(AtomicU32::new(0));
         let tid_clone = Arc::clone(&thread_id);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
+        let state_for_hook = Arc::clone(&state);
 
         let handle = thread::Builder::new()
             .name("minkey-win32-hook".to_string())
@@ -144,26 +381,25 @@ impl HookRunner {
                 let current_tid = GetCurrentThreadId();
 
                 // Force creation of the thread message queue before exposing `thread_id` so
-                // `PostThreadMessageW(..., WM_QUIT)` can never race on immediate shutdown.
+                // `PostThreadMessageW(..., WM_QUIT / WM_HOOK_REINSTALL)` can never race.
                 let mut init_msg = MSG::default();
                 let _ = PeekMessageW(&mut init_msg, None, 0, 0, PM_NOREMOVE);
 
-                let kbd_hook: HHOOK =
+                let mut kbd_hook: HHOOK =
                     match SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), None, 0) {
                         Ok(h) => h,
                         Err(err) => {
                             let _ = ready_tx.send(());
-                            state.emit(PlatformEvent::HookError {
+                            state_for_hook.emit(PlatformEvent::HookError {
                                 message: format!("Failed to install WH_KEYBOARD_LL: {err}"),
                             });
                             return;
                         }
                     };
 
-                let mouse_hook: Option<HHOOK> =
-                    SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), None, 0).ok();
-
+                LAST_LL_HOOK_MS.store(monotonic_ms(), Ordering::Relaxed);
                 tid_clone.store(current_tid, Ordering::SeqCst);
+                HOOK_THREAD_ID_GLOBAL.store(current_tid, Ordering::SeqCst);
                 let _ = ready_tx.send(());
 
                 let mut msg = MSG::default();
@@ -171,28 +407,168 @@ impl HookRunner {
                     if msg.message == WM_QUIT {
                         break;
                     }
+                    if msg.message == WM_HOOK_REINSTALL {
+                        let _ = UnhookWindowsHookEx(kbd_hook);
+                        match SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), None, 0) {
+                            Ok(new_h) => {
+                                kbd_hook = new_h;
+                                let now = monotonic_ms();
+                                LAST_LL_HOOK_MS.store(now, Ordering::Relaxed);
+                                LAST_REINSTALL_MS.store(now, Ordering::Relaxed);
+                                CONSECUTIVE_MISSED_KEYS.store(0, Ordering::Relaxed);
+                                reconcile_modifier_state_from_os();
+                                state_for_hook.reset_word_buffer();
+                                let reason = reinstall_reason_label(msg.wParam.0);
+                                state_for_hook.record_hook_reinstall(reason);
+                            }
+                            Err(err) => {
+                                state_for_hook.emit(PlatformEvent::HookError {
+                                    message: format!("Failed to reinstall WH_KEYBOARD_LL: {err}"),
+                                });
+                            }
+                        }
+                        continue;
+                    }
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
 
+                HOOK_THREAD_ID_GLOBAL.store(0, Ordering::SeqCst);
                 tid_clone.store(0, Ordering::SeqCst);
                 let _ = UnhookWindowsHookEx(kbd_hook);
-                if let Some(mh) = mouse_hook {
-                    let _ = UnhookWindowsHookEx(mh);
-                }
             })
             .expect("failed to spawn minkey-win32-hook thread");
 
         let _ = ready_rx.recv();
 
+        // Companion watchdog + non-blocking Raw Input mouse/keyboard observer thread
+        let watchdog_hwnd = Arc::new(AtomicIsize::new(0));
+        let wd_hwnd_clone = Arc::clone(&watchdog_hwnd);
+        let (wd_tx, wd_rx) = mpsc::sync_channel::<()>(1);
+
+        let watchdog_handle = thread::Builder::new()
+            .name("minkey-hook-watchdog".to_string())
+            .spawn(move || unsafe {
+                let hinstance = GetModuleHandleW(None).unwrap_or_default();
+                let class_name: Vec<u16> = "MinKeyHookWatchdogWndClass\0".encode_utf16().collect();
+
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(watchdog_wnd_proc),
+                    hInstance: hinstance.into(),
+                    lpszClassName: PCWSTR(class_name.as_ptr()),
+                    ..Default::default()
+                };
+                let _ = RegisterClassW(&wc);
+
+                // Top-level hidden tool window (NOT `HWND_MESSAGE`) so it receives BOTH
+                // `WM_INPUT` (`RIDEV_INPUTSINK`), `WM_WTSSESSION_CHANGE`, AND broadcast `WM_POWERBROADCAST`!
+                let Ok(hwnd) = CreateWindowExW(
+                    WS_EX_TOOLWINDOW,
+                    PCWSTR(class_name.as_ptr()),
+                    PCWSTR(class_name.as_ptr()),
+                    WINDOW_STYLE(0),
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    hinstance,
+                    None,
+                ) else {
+                    let _ = wd_tx.send(());
+                    return;
+                };
+
+                let wts_ok = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION).is_ok();
+
+                // Register passive non-blocking Raw Input for mouse clicks/wheel (replaces `WH_MOUSE_LL`)
+                // and physical keyboard liveness heartbeat (detects silent Windows `LowLevelHooksTimeout` eviction!).
+                let raw_devices = [
+                    RAWINPUTDEVICE {
+                        usUsagePage: 0x01,
+                        usUsage: 0x02, // Generic Desktop: Mouse
+                        dwFlags: RIDEV_INPUTSINK,
+                        hwndTarget: hwnd,
+                    },
+                    RAWINPUTDEVICE {
+                        usUsagePage: 0x01,
+                        usUsage: 0x06, // Generic Desktop: Keyboard
+                        dwFlags: RIDEV_INPUTSINK,
+                        hwndTarget: hwnd,
+                    },
+                ];
+                let _ = RegisterRawInputDevices(
+                    &raw_devices,
+                    std::mem::size_of::<RAWINPUTDEVICE>() as u32,
+                );
+
+                wd_hwnd_clone.store(hwnd.0 as isize, Ordering::SeqCst);
+                let _ = wd_tx.send(());
+
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+
+                if wts_ok {
+                    let _ = WTSUnRegisterSessionNotification(hwnd);
+                }
+                let _ = UnregisterClassW(PCWSTR(class_name.as_ptr()), hinstance);
+            })
+            .expect("failed to spawn minkey-hook-watchdog thread");
+
+        let _ = wd_rx.recv();
+
         Self {
             thread_id,
+            watchdog_hwnd,
+            watchdog_handle: Some(watchdog_handle),
             join_handle: Some(handle),
         }
     }
 
+    /// Manually refreshes the foreground window state, clears any stale modifier bits,
+    /// and cleanly reinstalls `WH_KEYBOARD_LL` at the top of the Windows hook chain.
+    pub fn request_reinstall(&self) {
+        reconcile_modifier_state_from_os();
+        if let Ok(guard) = GLOBAL_HOOK_STATE.read()
+            && let Some(state) = guard.as_ref()
+        {
+            recheck_foreground_app(state);
+        }
+        let tid = self.thread_id.load(Ordering::SeqCst);
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(
+                    tid,
+                    WM_HOOK_REINSTALL,
+                    WPARAM(REINSTALL_REASON_MANUAL),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+
     pub fn stop(&mut self) {
+        let wd_raw = self.watchdog_hwnd.swap(0, Ordering::SeqCst);
+        if wd_raw != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(wd_raw as *mut core::ffi::c_void),
+                    WM_WATCHDOG_SHUTDOWN,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+        if let Some(wh) = self.watchdog_handle.take() {
+            let _ = wh.join();
+        }
+
         let tid = self.thread_id.swap(0, Ordering::SeqCst);
+        HOOK_THREAD_ID_GLOBAL.store(0, Ordering::SeqCst);
         if tid != 0 {
             unsafe {
                 let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
@@ -213,20 +589,95 @@ impl Drop for HookRunner {
     }
 }
 
-unsafe extern "system" fn mouse_hook_proc(
-    code: i32,
+unsafe extern "system" fn watchdog_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if code == HC_ACTION as i32 {
-        let msg = wparam.0 as u32;
-        if matches!(
-            msg,
-            WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_XBUTTONDOWN
-        ) {
-            // Disarm `Ctrl+Shift` on horizontal scroll (`Ctrl+Shift+Scroll`) or side-button clicks!
+    match msg {
+        WM_INPUT => {
+            unsafe { handle_raw_input(lparam) };
+            LRESULT(0)
+        }
+        WM_WTSSESSION_CHANGE => {
+            let event_code = wparam.0 as u32;
+            if matches!(
+                event_code,
+                WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT
+            ) {
+                reconcile_modifier_state_from_os();
+                if let Ok(guard) = GLOBAL_HOOK_STATE.read()
+                    && let Some(state) = guard.as_ref()
+                {
+                    recheck_foreground_app(state);
+                }
+                post_hook_reinstall(REINSTALL_REASON_UNLOCK);
+            }
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST => {
+            let event_code = wparam.0 as u32;
+            if matches!(event_code, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) {
+                reconcile_modifier_state_from_os();
+                if let Ok(guard) = GLOBAL_HOOK_STATE.read()
+                    && let Some(state) = guard.as_ref()
+                {
+                    recheck_foreground_app(state);
+                }
+                post_hook_reinstall(REINSTALL_REASON_RESUME);
+            }
+            LRESULT(0)
+        }
+        WM_WATCHDOG_SHUTDOWN => {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+unsafe fn handle_raw_input(lparam: LPARAM) {
+    let mut raw = RAWINPUT::default();
+    let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+    let header_size = std::mem::size_of::<RAWINPUTHEADER>() as u32;
+    let read = unsafe {
+        GetRawInputData(
+            HRAWINPUT(lparam.0 as *mut core::ffi::c_void),
+            RID_INPUT,
+            Some((&mut raw as *mut RAWINPUT).cast()),
+            &mut size,
+            header_size,
+        )
+    };
+    if read == u32::MAX || read < header_size {
+        return;
+    }
+
+    let dw_type = raw.header.dwType;
+    if dw_type == RIM_TYPEMOUSE.0 {
+        let btn_flags = unsafe { raw.data.mouse.Anonymous.Anonymous.usButtonFlags } as u32;
+        if btn_flags == 0 {
+            // Pure mouse move (`WM_MOUSEMOVE`): 0 locks, instant return!
+            return;
+        }
+        let wheel_or_x = RI_MOUSE_WHEEL
+            | RI_MOUSE_HWHEEL
+            | RI_MOUSE_BUTTON_4_DOWN
+            | RI_MOUSE_BUTTON_5_DOWN;
+        let primary_click =
+            RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_DOWN | RI_MOUSE_MIDDLE_BUTTON_DOWN;
+
+        if (btn_flags & wheel_or_x) != 0 {
             CTRL_SHIFT_ARMED.store(false, Ordering::Relaxed);
-        } else if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+        }
+        if (btn_flags & primary_click) != 0 {
             CTRL_SHIFT_ARMED.store(false, Ordering::Relaxed);
             if let Ok(guard) = GLOBAL_HOOK_STATE.read()
                 && let Some(state) = guard.as_ref()
@@ -235,8 +686,39 @@ unsafe extern "system" fn mouse_hook_proc(
                 state.reset_word_buffer();
             }
         }
+    } else if dw_type == RIM_TYPEKEYBOARD.0 {
+        // Ignore synthetic `SendInput` events (`hDevice == null`) and key releases
+        if raw.header.hDevice.is_invalid() {
+            return;
+        }
+        let kb = unsafe { raw.data.keyboard };
+        let is_keyup = (u32::from(kb.Flags) & RI_KEY_BREAK) != 0;
+        if is_keyup {
+            return;
+        }
+
+        let now = monotonic_ms();
+        let last_hook = LAST_LL_HOOK_MS.load(Ordering::Relaxed);
+        if now.saturating_sub(last_hook) > WATCHDOG_HOOK_SILENCE_MS {
+            let misses = CONSECUTIVE_MISSED_KEYS.fetch_add(1, Ordering::Relaxed) + 1;
+            let last_reinstall = LAST_REINSTALL_MS.load(Ordering::Relaxed);
+            if misses >= 2
+                && now.saturating_sub(last_reinstall) >= WATCHDOG_REINSTALL_COOLDOWN_MS
+                && is_foreground_same_or_lower_integrity()
+            {
+                LAST_REINSTALL_MS.store(now, Ordering::Relaxed);
+                CONSECUTIVE_MISSED_KEYS.store(0, Ordering::Relaxed);
+                if let Ok(guard) = GLOBAL_HOOK_STATE.read()
+                    && let Some(state) = guard.as_ref()
+                {
+                    recheck_foreground_app(state);
+                }
+                post_hook_reinstall(REINSTALL_REASON_WATCHDOG);
+            }
+        } else {
+            CONSECUTIVE_MISSED_KEYS.store(0, Ordering::Relaxed);
+        }
     }
-    unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
 unsafe extern "system" fn keyboard_hook_proc(
@@ -274,13 +756,20 @@ unsafe extern "system" fn keyboard_hook_proc(
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
 
-    // Update deterministic physical modifier bitmask BEFORE reading modifiers
-    let mod_bit = modifier_bit_for_vk(vk);
-    if mod_bit != 0 {
+    // Record hook liveness heartbeat for the self-healing Raw Input Watchdog
+    let now_ms = monotonic_ms();
+    LAST_LL_HOOK_MS.store(now_ms, Ordering::Relaxed);
+    CONSECUTIVE_MISSED_KEYS.store(0, Ordering::Relaxed);
+
+    // Update deterministic physical modifier bitmask + timestamp BEFORE reading modifiers
+    if let Some(mod_idx) = modifier_bit_index(vk) {
+        let mod_bit = 1u8 << mod_idx;
         if is_keydown {
+            MOD_DOWN_MS[mod_idx].store(now_ms, Ordering::Relaxed);
             PHYS_MOD_MASK.fetch_or(mod_bit, Ordering::Relaxed);
         } else if is_keyup {
             PHYS_MOD_MASK.fetch_and(!mod_bit, Ordering::Relaxed);
+            MOD_DOWN_MS[mod_idx].store(0, Ordering::Relaxed);
         }
     }
 
@@ -311,11 +800,11 @@ unsafe extern "system" fn keyboard_hook_proc(
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
 
-    let mods = query_deterministic_modifiers();
+    let mods = query_deterministic_modifiers(Some(&state));
 
     // Ignore AltGr's synthetic `VK_LCONTROL` (scanCode == 0x21D / extended flag) so `Shift+AltGr` never arms `Ctrl+Shift`
-    let is_altgr_lctrl =
-        vk == u32::from(VK_LCONTROL.0) && (kb.scanCode == 0x21D || (kb.flags.0 & LLKHF_EXTENDED.0) != 0);
+    let is_altgr_lctrl = vk == u32::from(VK_LCONTROL.0)
+        && (kb.scanCode == 0x21D || (kb.flags.0 & LLKHF_EXTENDED.0) != 0);
 
     // 3. Smart `Ctrl + Shift` chord detection (fires ONLY on clean release with no 3rd key/scroll!)
     if (is_ctrl_vk(vk) && !is_altgr_lctrl) || is_shift_vk(vk) {
@@ -391,7 +880,7 @@ unsafe extern "system" fn keyboard_hook_proc(
         }
         MappedKey::Backspace => state.process_backspace_locked(),
         MappedKey::Char(ch) => {
-            // Lock-free cached clipboard read (populated off-hook via `WM_CLIPBOARDUPDATE`):
+            // Lock-free atomic check + cached clipboard read (populated off-hook via `WM_CLIPBOARDUPDATE`):
             // 0ms latency, NEVER calls `OpenClipboard` or sleeps inside `WH_KEYBOARD_LL`!
             let clip_text = if !ch.is_ascii_alphanumeric() && state.has_clipboard_snippet() {
                 read_cached_clipboard_text()

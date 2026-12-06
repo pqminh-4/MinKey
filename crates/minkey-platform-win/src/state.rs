@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 
 use minkey_core::{
@@ -9,7 +9,7 @@ use minkey_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::app_watcher::{AppInputRule, ForegroundAppInfo};
-use crate::injector::InjectionMode;
+use crate::injector::{InjectionMode, is_browser_app};
 
 /// Events broadcast from the low-level platform layer to the System Tray & Tauri v2 UI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +50,18 @@ pub enum PlatformEvent {
     RequestOpenUpdateDialog,
     /// User clicked "Quit" in the native System Tray.
     RequestQuit,
+    /// Active foreground app entered or left Game Fullscreen / Per-App Bypass state.
+    BypassStateChanged {
+        bypassed: bool,
+        reason: Option<String>,
+    },
+    /// User requested manual keyboard hook refresh from System Tray or Dashboard.
+    RequestReinstallHook,
+    /// Hook Watchdog automatically recovered `WH_KEYBOARD_LL` (e.g. after timeout/unlock/sleep).
+    HookRecovered {
+        reason: String,
+        reinstall_count: u64,
+    },
     /// Diagnostic hook error (struct variant so internally-tagged `#[serde(tag = "type")]` serializes cleanly).
     HookError { message: String },
 }
@@ -89,18 +101,26 @@ struct MutableCore {
     remembered_app_modes: HashMap<String, bool>,
     /// Recently seen foreground apps (up to 30) for the Smart Per-App Settings UI.
     recent_apps: Vec<ForegroundAppInfo>,
-    subscribers: Vec<Sender<PlatformEvent>>,
 }
 
 /// Thread-safe shared state bridging the real-time hook thread, app watcher, tray, and UI.
 pub struct SharedState {
     inner: Mutex<MutableCore>,
+    /// Decoupled subscriber list so `emit()` never blocks or contends with the real-time `Engine` lock!
+    subscribers: Mutex<Vec<Sender<PlatformEvent>>>,
     ctrl_shift_toggle: AtomicBool,
     alt_z_toggle: AtomicBool,
     ai_hotkey_enabled: AtomicBool,
     bypassed_now: AtomicBool,
     browser_autocomplete_focused: AtomicBool,
+    has_clipboard_snippet: AtomicBool,
+    /// Only broadcast per-keystroke `EngineStateUpdated` while the Dashboard UI is actually visible.
+    telemetry_active: AtomicBool,
+    current_fg_hwnd: AtomicIsize,
+    current_fg_is_browser: AtomicBool,
     last_latency_us: AtomicU64,
+    hook_reinstall_count: AtomicU64,
+    stuck_mod_recoveries: AtomicU64,
 }
 
 impl Default for SharedState {
@@ -113,21 +133,29 @@ impl SharedState {
     pub fn new(engine_cfg: EngineConfig, platform_settings: PlatformSettings) -> Self {
         let cs = platform_settings.ctrl_shift_toggle;
         let az = platform_settings.alt_z_toggle;
+        let engine = Engine::new(engine_cfg);
+        let has_clip = compute_has_clipboard_snippet(&engine);
         Self {
             inner: Mutex::new(MutableCore {
-                engine: Engine::new(engine_cfg),
+                engine,
                 platform_settings,
                 current_app: ForegroundAppInfo::default(),
                 remembered_app_modes: HashMap::new(),
                 recent_apps: Vec::new(),
-                subscribers: Vec::new(),
             }),
+            subscribers: Mutex::new(Vec::new()),
             ctrl_shift_toggle: AtomicBool::new(cs),
             alt_z_toggle: AtomicBool::new(az),
             ai_hotkey_enabled: AtomicBool::new(true),
             bypassed_now: AtomicBool::new(false),
             browser_autocomplete_focused: AtomicBool::new(false),
+            has_clipboard_snippet: AtomicBool::new(has_clip),
+            telemetry_active: AtomicBool::new(false),
+            current_fg_hwnd: AtomicIsize::new(0),
+            current_fg_is_browser: AtomicBool::new(false),
             last_latency_us: AtomicU64::new(0),
+            hook_reinstall_count: AtomicU64::new(0),
+            stuck_mod_recoveries: AtomicU64::new(0),
         }
     }
 
@@ -135,13 +163,16 @@ impl SharedState {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    fn lock_subscribers(&self) -> std::sync::MutexGuard<'_, Vec<Sender<PlatformEvent>>> {
+        self.subscribers.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     pub fn subscribe(&self, tx: Sender<PlatformEvent>) {
-        self.lock_core().subscribers.push(tx);
+        self.lock_subscribers().push(tx);
     }
 
     pub fn emit(&self, event: PlatformEvent) {
-        self.lock_core()
-            .subscribers
+        self.lock_subscribers()
             .retain(|tx| tx.send(event.clone()).is_ok());
     }
 
@@ -163,6 +194,51 @@ impl SharedState {
 
     pub fn is_bypassed_for_current_app(&self) -> bool {
         self.bypassed_now.load(Ordering::Relaxed)
+    }
+
+    pub fn set_telemetry_active(&self, active: bool) {
+        self.telemetry_active.store(active, Ordering::Relaxed);
+    }
+
+    pub fn is_telemetry_active(&self) -> bool {
+        self.telemetry_active.load(Ordering::Relaxed)
+    }
+
+    pub fn current_fg_hwnd(&self) -> isize {
+        self.current_fg_hwnd.load(Ordering::Relaxed)
+    }
+
+    pub fn is_current_app_browser(&self) -> bool {
+        self.current_fg_is_browser.load(Ordering::Relaxed)
+    }
+
+    pub fn record_hook_reinstall(&self, reason: &str) -> u64 {
+        let count = self.hook_reinstall_count.fetch_add(1, Ordering::Relaxed) + 1;
+        self.emit(PlatformEvent::HookRecovered {
+            reason: reason.to_string(),
+            reinstall_count: count,
+        });
+        count
+    }
+
+    pub fn hook_reinstall_count(&self) -> u64 {
+        self.hook_reinstall_count.load(Ordering::Relaxed)
+    }
+
+    pub fn record_stuck_mod_recovery(&self) {
+        self.stuck_mod_recoveries.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn stuck_mod_recoveries(&self) -> u64 {
+        self.stuck_mod_recoveries.load(Ordering::Relaxed)
+    }
+
+    pub fn bypass_reason(&self) -> Option<String> {
+        if !self.is_bypassed_for_current_app() {
+            return None;
+        }
+        let guard = self.lock_core();
+        compute_bypass_reason(&guard.platform_settings, &guard.current_app)
     }
 
     pub fn is_browser_autocomplete_focused(&self) -> bool {
@@ -196,6 +272,8 @@ impl SharedState {
                 guard.remembered_app_modes.insert(exe.clone(), vi);
             }
             guard.engine.set_config(cfg);
+            let has_clip = compute_has_clipboard_snippet(&guard.engine);
+            self.has_clipboard_snippet.store(has_clip, Ordering::Relaxed);
             if prev_vi != vi { Some((vi, exe)) } else { None }
         };
         // Only flash the Floating Caret HUD when VI/EN mode actually changed!
@@ -218,6 +296,8 @@ impl SharedState {
                 guard.remembered_app_modes.insert(exe.clone(), vi);
             }
             guard.engine.set_config(cfg.clone());
+            let has_clip = compute_has_clipboard_snippet(&guard.engine);
+            self.has_clipboard_snippet.store(has_clip, Ordering::Relaxed);
             (prev_vi != vi, vi, exe, cfg, guard.platform_settings.clone())
         };
         if vi_changed {
@@ -243,10 +323,21 @@ impl SharedState {
             .store(settings.ctrl_shift_toggle, Ordering::Relaxed);
         self.alt_z_toggle
             .store(settings.alt_z_toggle, Ordering::Relaxed);
-        let mut guard = self.lock_core();
-        guard.platform_settings = settings;
-        let bypass = compute_bypass(&guard.platform_settings, &guard.current_app);
-        self.bypassed_now.store(bypass, Ordering::Relaxed);
+        let bypass_change = {
+            let mut guard = self.lock_core();
+            guard.platform_settings = settings;
+            let reason = compute_bypass_reason(&guard.platform_settings, &guard.current_app);
+            let bypass = reason.is_some();
+            let prev = self.bypassed_now.swap(bypass, Ordering::Relaxed);
+            if prev != bypass {
+                Some((bypass, reason))
+            } else {
+                None
+            }
+        };
+        if let Some((bypassed, reason)) = bypass_change {
+            self.emit(PlatformEvent::BypassStateChanged { bypassed, reason });
+        }
     }
 
     pub fn update_platform_settings_from_tray(&self, mut settings: PlatformSettings) {
@@ -255,13 +346,22 @@ impl SharedState {
             .store(settings.ctrl_shift_toggle, Ordering::Relaxed);
         self.alt_z_toggle
             .store(settings.alt_z_toggle, Ordering::Relaxed);
-        let (engine, platform) = {
+        let (engine, platform, bypass_change) = {
             let mut guard = self.lock_core();
             guard.platform_settings = settings.clone();
-            let bypass = compute_bypass(&guard.platform_settings, &guard.current_app);
-            self.bypassed_now.store(bypass, Ordering::Relaxed);
-            (guard.engine.config().clone(), settings)
+            let reason = compute_bypass_reason(&guard.platform_settings, &guard.current_app);
+            let bypass = reason.is_some();
+            let prev = self.bypassed_now.swap(bypass, Ordering::Relaxed);
+            let ch = if prev != bypass {
+                Some((bypass, reason))
+            } else {
+                None
+            };
+            (guard.engine.config().clone(), settings, ch)
         };
+        if let Some((bypassed, reason)) = bypass_change {
+            self.emit(PlatformEvent::BypassStateChanged { bypassed, reason });
+        }
         self.emit(PlatformEvent::TrayConfigUpdated { engine, platform });
     }
 
@@ -270,18 +370,15 @@ impl SharedState {
     }
 
     pub fn set_snippets(&self, entries: Vec<SnippetEntry>) {
-        self.lock_core().engine.snippets_mut().set_entries(entries);
+        let mut guard = self.lock_core();
+        guard.engine.snippets_mut().set_entries(entries);
+        let has_clip = compute_has_clipboard_snippet(&guard.engine);
+        self.has_clipboard_snippet.store(has_clip, Ordering::Relaxed);
     }
 
+    /// Lock-free O(1) check whether any enabled snippet references `{{clipboard}}`.
     pub fn has_clipboard_snippet(&self) -> bool {
-        let guard = self.lock_core();
-        guard.engine.config().snippets_enabled
-            && guard
-                .engine
-                .snippets()
-                .entries()
-                .iter()
-                .any(|s| s.enabled && contains_clipboard_placeholder(&s.expansion))
+        self.has_clipboard_snippet.load(Ordering::Relaxed)
     }
 
     pub fn recent_apps(&self) -> Vec<ForegroundAppInfo> {
@@ -339,14 +436,23 @@ impl SharedState {
         // `current_app`, pollutes `recent_apps`, or triggers a spurious per-app VI/EN switch,
         // while clearing `bypassed_now` so typing works inside MinKey's Sandbox / Snippet Editor!
         if is_self_process_or_minkey_exe(app.pid, &app.exe_name) {
-            self.bypassed_now.store(false, Ordering::Relaxed);
+            let prev_bypass = self.bypassed_now.swap(false, Ordering::Relaxed);
+            self.current_fg_hwnd.store(app.hwnd, Ordering::Relaxed);
+            self.current_fg_is_browser.store(false, Ordering::Relaxed);
             self.browser_autocomplete_focused
                 .store(false, Ordering::Relaxed);
             self.reset_word_buffer();
+            if prev_bypass {
+                self.emit(PlatformEvent::BypassStateChanged {
+                    bypassed: false,
+                    reason: None,
+                });
+            }
             return;
         }
 
         let mut mode_changed_to: Option<(bool, String)> = None;
+        let mut bypass_change: Option<(bool, Option<String>)> = None;
 
         {
             let mut guard = self.lock_core();
@@ -366,16 +472,24 @@ impl SharedState {
                 }
             }
 
-            let bypass = compute_bypass(&guard.platform_settings, &app);
-            self.bypassed_now.store(bypass, Ordering::Relaxed);
+            let reason = compute_bypass_reason(&guard.platform_settings, &app);
+            let bypass = reason.is_some();
+            let prev_bypass = self.bypassed_now.swap(bypass, Ordering::Relaxed);
+            if prev_bypass != bypass {
+                bypass_change = Some((bypass, reason));
+            }
+            self.current_fg_hwnd.store(app.hwnd, Ordering::Relaxed);
+            self.current_fg_is_browser
+                .store(is_browser_app(&app.exe_name), Ordering::Relaxed);
             // Reset browser autocomplete focus until `EVENT_OBJECT_FOCUS` reports an address bar / combobox
             self.browser_autocomplete_focused
                 .store(false, Ordering::Relaxed);
 
             if guard.platform_settings.smart_per_app_enabled && !app.exe_name.is_empty() {
                 let exe_lower = app.exe_name.to_ascii_lowercase();
-                let rule = find_rule_case_insensitive(&guard.platform_settings.per_app_rules, &exe_lower)
-                    .unwrap_or(AppInputRule::RememberLast);
+                let rule =
+                    find_rule_case_insensitive(&guard.platform_settings.per_app_rules, &exe_lower)
+                        .unwrap_or(AppInputRule::RememberLast);
 
                 let desired_vi = match rule {
                     AppInputRule::ForceVietnamese => Some(true),
@@ -399,6 +513,10 @@ impl SharedState {
 
         self.emit(PlatformEvent::ForegroundAppChanged(app));
 
+        if let Some((bypassed, reason)) = bypass_change {
+            self.emit(PlatformEvent::BypassStateChanged { bypassed, reason });
+        }
+
         if let Some((vi, exe)) = mode_changed_to {
             self.emit(PlatformEvent::ModeChanged {
                 vietnamese_enabled: vi,
@@ -409,20 +527,27 @@ impl SharedState {
     }
 
     pub(crate) fn process_backspace_locked(&self) -> (KeyAction, InjectionMode, String) {
-        let mut guard = self.lock_core();
-        let res = guard.engine.process_backspace();
-        let mode = guard.platform_settings.injection_mode;
-        let exe = guard.current_app.exe_name.clone();
-        let latency = self.last_latency_us.load(Ordering::Relaxed);
-        if !guard.subscribers.is_empty() {
-            let ev = PlatformEvent::EngineStateUpdated {
-                word_surface: res.word_surface,
-                breakdown: res.breakdown,
-                latency_us: latency,
+        let telemetry = self.telemetry_active.load(Ordering::Relaxed);
+        let (action, mode, exe, telemetry_ev) = {
+            let mut guard = self.lock_core();
+            let res = guard.engine.process_backspace();
+            let mode = guard.platform_settings.injection_mode;
+            let exe = guard.current_app.exe_name.clone();
+            let ev = if telemetry {
+                Some(PlatformEvent::EngineStateUpdated {
+                    word_surface: res.word_surface,
+                    breakdown: res.breakdown,
+                    latency_us: self.last_latency_us.load(Ordering::Relaxed),
+                })
+            } else {
+                None
             };
-            guard.subscribers.retain(|tx| tx.send(ev.clone()).is_ok());
+            (res.action, mode, exe, ev)
+        };
+        if let Some(ev) = telemetry_ev {
+            self.emit(ev);
         }
-        (res.action, mode, exe)
+        (action, mode, exe)
     }
 
     pub(crate) fn process_char_locked(
@@ -430,21 +555,37 @@ impl SharedState {
         ch: char,
         ctx: &SnippetContext,
     ) -> (KeyAction, InjectionMode, String) {
-        let mut guard = self.lock_core();
-        let res = guard.engine.process_char_with_context(ch, ctx);
-        let mode = guard.platform_settings.injection_mode;
-        let exe = guard.current_app.exe_name.clone();
-        let latency = self.last_latency_us.load(Ordering::Relaxed);
-        if !guard.subscribers.is_empty() {
-            let ev = PlatformEvent::EngineStateUpdated {
-                word_surface: res.word_surface,
-                breakdown: res.breakdown,
-                latency_us: latency,
+        let telemetry = self.telemetry_active.load(Ordering::Relaxed);
+        let (action, mode, exe, telemetry_ev) = {
+            let mut guard = self.lock_core();
+            let res = guard.engine.process_char_with_context(ch, ctx);
+            let mode = guard.platform_settings.injection_mode;
+            let exe = guard.current_app.exe_name.clone();
+            let ev = if telemetry {
+                Some(PlatformEvent::EngineStateUpdated {
+                    word_surface: res.word_surface,
+                    breakdown: res.breakdown,
+                    latency_us: self.last_latency_us.load(Ordering::Relaxed),
+                })
+            } else {
+                None
             };
-            guard.subscribers.retain(|tx| tx.send(ev.clone()).is_ok());
+            (res.action, mode, exe, ev)
+        };
+        if let Some(ev) = telemetry_ev {
+            self.emit(ev);
         }
-        (res.action, mode, exe)
+        (action, mode, exe)
     }
+}
+
+fn compute_has_clipboard_snippet(engine: &Engine) -> bool {
+    engine.config().snippets_enabled
+        && engine
+            .snippets()
+            .entries()
+            .iter()
+            .any(|s| s.enabled && contains_clipboard_placeholder(&s.expansion))
 }
 
 fn is_self_process_or_minkey_exe(pid: u32, exe_name: &str) -> bool {
@@ -492,12 +633,56 @@ fn find_rule_case_insensitive(
     })
 }
 
-fn compute_bypass(settings: &PlatformSettings, app: &ForegroundAppInfo) -> bool {
+fn compute_bypass_reason(settings: &PlatformSettings, app: &ForegroundAppInfo) -> Option<String> {
     if settings.game_fullscreen_bypass && app.is_fullscreen {
-        return true;
+        let label = if app.exe_name.is_empty() {
+            "Ứng dụng toàn màn hình".to_string()
+        } else {
+            app.exe_name.clone()
+        };
+        return Some(format!("Game Fullscreen ({label})"));
     }
-    matches!(
+    if matches!(
         find_rule_case_insensitive(&settings.per_app_rules, &app.exe_name.to_ascii_lowercase()),
         Some(AppInputRule::BypassHook)
-    )
+    ) {
+        return Some(format!("Per-App Bypass ({})", app.exe_name));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn test_telemetry_gating_suppresses_events_when_dashboard_hidden() {
+        let state = SharedState::default();
+        assert!(!state.is_telemetry_active());
+
+        let (tx, rx) = mpsc::channel();
+        state.subscribe(tx);
+
+        let ctx = SnippetContext {
+            timestamp: chrono::Local::now(),
+            clipboard_text: String::new(),
+        };
+
+        // When Dashboard is hidden (`telemetry_active == false`), keystrokes must emit ZERO events!
+        let _ = state.process_char_locked('a', &ctx);
+        let _ = state.process_backspace_locked();
+        assert!(
+            rx.try_recv().is_err(),
+            "EngineStateUpdated must NOT be broadcast while Dashboard is hidden"
+        );
+
+        // Once Dashboard is visible (`telemetry_active == true`), live AST telemetry flows normally!
+        state.set_telemetry_active(true);
+        let _ = state.process_char_locked('a', &ctx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(PlatformEvent::EngineStateUpdated { .. })
+        ));
+    }
 }

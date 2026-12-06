@@ -1998,7 +1998,7 @@ dependencies = [
 
 [[package]]
 name = "minkey-ai"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "keyring",
  "minkey-platform-win",
@@ -2013,7 +2013,7 @@ dependencies = [
 
 [[package]]
 name = "minkey-app"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "chrono",
  "dirs 6.0.0",
@@ -2029,12 +2029,14 @@ dependencies = [
  "tauri-plugin-updater",
  "tokio",
  "url",
+ "webview2-com",
  "window-vibrancy 0.5.3",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
 name = "minkey-core"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "chrono",
  "serde",
@@ -2045,7 +2047,7 @@ dependencies = [
 
 [[package]]
 name = "minkey-platform-win"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "chrono",
  "minkey-core",

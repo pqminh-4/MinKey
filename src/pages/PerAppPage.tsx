@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { AppWindow, Eye, Gamepad2, Plus, Trash2 } from "lucide-react";
 import { minkeyApi } from "../api";
 import {
@@ -35,6 +35,9 @@ function extractNormalizedExeName(raw: string): string {
   return base.endsWith(".exe") ? base : `${base}.exe`;
 }
 
+const iconMemoryCache = new Map<string, string>();
+const iconRequestedExes = new Set<string>();
+
 export function PerAppPage({
   platform,
   recentApps,
@@ -42,6 +45,52 @@ export function PerAppPage({
   onUpdatePlatform,
 }: PerAppPageProps) {
   const [customExe, setCustomExe] = useState("");
+  const [lazyIcons, setLazyIcons] = useState<Record<string, string>>(() =>
+    Object.fromEntries(iconMemoryCache)
+  );
+
+  // Lazily extract .exe icons ONLY while PerAppPage is mounted (off the Dashboard cold-boot path!)
+  useEffect(() => {
+    let cancelled = false;
+    const missing: Array<[string, string]> = [];
+    for (const app of recentApps) {
+      const key = app.exe_name.toLowerCase();
+      if (
+        !key ||
+        !app.exe_path ||
+        appIcons[app.exe_name] ||
+        appIcons[key] ||
+        iconMemoryCache.has(key) ||
+        iconRequestedExes.has(key)
+      ) {
+        continue;
+      }
+      iconRequestedExes.add(key);
+      missing.push([key, app.exe_path]);
+    }
+    if (missing.length === 0) return;
+
+    void minkeyApi
+      .getAppIcons(missing)
+      .then((fetched) => {
+        if (Object.keys(fetched).length === 0) return;
+        for (const [k, v] of Object.entries(fetched)) {
+          iconMemoryCache.set(k.toLowerCase(), v);
+        }
+        if (!cancelled) {
+          setLazyIcons(Object.fromEntries(iconMemoryCache));
+        }
+      })
+      .catch(() => {
+        for (const [k] of missing) {
+          iconRequestedExes.delete(k);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [recentApps, appIcons]);
 
   const setRuleForExe = (exe: string, rule: AppInputRule) => {
     const key = exe.trim().toLowerCase();
@@ -175,7 +224,9 @@ export function PerAppPage({
                 (a) => a.exe_name.toLowerCase() === exe
               );
               const iconUrl =
-                appIcons[exe] ?? (info ? appIcons[info.exe_name] : undefined);
+                lazyIcons[exe] ??
+                appIcons[exe] ??
+                (info ? lazyIcons[info.exe_name.toLowerCase()] ?? appIcons[info.exe_name] : undefined);
               const rule = ruleMapLower.get(exe) ?? "remember_last";
               const isExplicit = ruleMapLower.has(exe);
 

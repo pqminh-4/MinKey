@@ -15,15 +15,18 @@ use std::sync::Arc;
 
 pub use app_watcher::{
     AppInputRule, AppWatcherRunner, ForegroundAppInfo, clamp_hud_to_monitor,
-    clamp_hud_to_monitor_sized, get_monitor_dpi_at_point, query_caret_or_cursor_point,
-    query_foreground_app,
+    clamp_hud_to_monitor_sized, get_monitor_dpi_at_point, is_non_game_productivity_app,
+    query_caret_or_cursor_point, query_foreground_app, recheck_foreground_app,
 };
 pub use clipboard::{
     ClipboardCacheRunner, clear_clipboard, has_non_text_clipboard_content,
     read_cached_clipboard_text, read_clipboard_text, write_clipboard_text,
     write_clipboard_text_transient,
 };
-pub use hook::HookRunner;
+pub use hook::{
+    HookRunner, MOD_LALT, MOD_LCTRL, MOD_LSHIFT, MOD_LWIN, MOD_RALT, MOD_RCTRL, MOD_RSHIFT,
+    MOD_RWIN, STALE_MODIFIER_GRACE_MS, reconcile_modifier_mask, reconcile_modifier_state_from_os,
+};
 pub use hud_overlay::{FloatingHudRunner, render_spatial_glass_hud};
 pub use icon_extractor::get_app_icon_data_url;
 pub use injector::{
@@ -77,6 +80,10 @@ impl PlatformService {
 
     pub fn state(&self) -> &Arc<SharedState> {
         &self.state
+    }
+
+    pub fn reinstall_hook(&self) {
+        self.hook.request_reinstall();
     }
 
     pub fn shutdown(&mut self) {

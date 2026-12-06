@@ -358,3 +358,164 @@ fn test_auto_start_status_needs_sync_matrix() {
     assert!(!access_denied_task.needs_sync(true, true));
     assert!(access_denied_task.needs_sync(false, true));
 }
+
+#[test]
+fn test_phys_mod_mask_self_heals_stale_bits_after_missed_keyup() {
+    use minkey_platform_win::{
+        MOD_LALT, MOD_LCTRL, MOD_LSHIFT, MOD_LWIN, STALE_MODIFIER_GRACE_MS, reconcile_modifier_mask,
+    };
+
+    // 1. Win+L lock screen: `MOD_LWIN` was pressed at t=1000ms, keyup lost on Secure Desktop;
+    //    user unlocks at t=5000ms with OS reporting all modifiers released (`os_down_mask = 0`).
+    let mut ts = [0u64; 8];
+    ts[6] = 1000; // MOD_LWIN index = 6
+    let (effective, cleared) =
+        reconcile_modifier_mask(MOD_LWIN, 0, &ts, 5000, STALE_MODIFIER_GRACE_MS);
+    assert_eq!(effective, 0, "Stale Win bit must NOT block typing after Win+L");
+    assert_eq!(cleared, MOD_LWIN);
+
+    // 2. Ctrl+Alt+Del: both `MOD_LCTRL` and `MOD_LALT` dropped keyups -> both self-healed!
+    let mut ts_cad = [0u64; 8];
+    ts_cad[2] = 2000; // MOD_LCTRL
+    ts_cad[4] = 2010; // MOD_LALT
+    let (eff_cad, clr_cad) = reconcile_modifier_mask(
+        MOD_LCTRL | MOD_LALT,
+        0,
+        &ts_cad,
+        3500,
+        STALE_MODIFIER_GRACE_MS,
+    );
+    assert_eq!(eff_cad, 0);
+    assert_eq!(clr_cad, MOD_LCTRL | MOD_LALT);
+
+    // 3. Stale `MOD_LWIN` cleared while physically held `MOD_LSHIFT` (OS=DOWN) is preserved!
+    let (eff_mix, clr_mix) =
+        reconcile_modifier_mask(MOD_LWIN | MOD_LSHIFT, MOD_LSHIFT, &ts, 5000, STALE_MODIFIER_GRACE_MS);
+    assert_eq!(eff_mix, MOD_LSHIFT);
+    assert_eq!(clr_mix, MOD_LWIN);
+}
+
+#[test]
+fn test_phys_mod_mask_preserves_fast_shift_chord_within_grace_window() {
+    use minkey_platform_win::{MOD_LSHIFT, STALE_MODIFIER_GRACE_MS, reconcile_modifier_mask};
+
+    let mut ts = [0u64; 8];
+    ts[0] = 1000; // MOD_LSHIFT pressed at 1000ms
+
+    // 40ms later: user just released physical Shift slightly before hook processed the letter
+    let (eff_fast, clr_fast) =
+        reconcile_modifier_mask(MOD_LSHIFT, 0, &ts, 1040, STALE_MODIFIER_GRACE_MS);
+    assert_eq!(eff_fast, MOD_LSHIFT);
+    assert_eq!(clr_fast, 0);
+
+    // 200ms later (>120ms grace): keyup was genuinely missed -> self-heal!
+    let (eff_stale, clr_stale) =
+        reconcile_modifier_mask(MOD_LSHIFT, 0, &ts, 1200, STALE_MODIFIER_GRACE_MS);
+    assert_eq!(eff_stale, 0);
+    assert_eq!(clr_stale, MOD_LSHIFT);
+}
+
+#[test]
+fn test_has_clipboard_snippet_atomic_cache_stays_in_sync() {
+    use minkey_core::SnippetEntry;
+    use minkey_platform_win::SharedState;
+
+    let state = SharedState::default();
+    assert!(!state.has_clipboard_snippet());
+
+    // Add an enabled snippet referencing `{{clipboard}}`
+    state.set_snippets(vec![SnippetEntry {
+        trigger: "cc".to_string(),
+        expansion: "Paste: {{clipboard}}".to_string(),
+        category: "Test".to_string(),
+        enabled: true,
+        case_sensitive: false,
+    }]);
+    assert!(state.has_clipboard_snippet());
+
+    // Disabling global snippets immediately clears the atomic cache
+    let mut cfg = state.engine_config();
+    cfg.snippets_enabled = false;
+    state.update_engine_config(cfg.clone());
+    assert!(!state.has_clipboard_snippet());
+
+    // Re-enabling restores it
+    cfg.snippets_enabled = true;
+    state.update_engine_config(cfg);
+    assert!(state.has_clipboard_snippet());
+
+    // Removing clipboard snippets clears it again
+    state.set_snippets(vec![]);
+    assert!(!state.has_clipboard_snippet());
+}
+
+#[test]
+fn test_fullscreen_productivity_apps_not_bypassed_and_bypass_reason_sync() {
+    use minkey_platform_win::{
+        ForegroundAppInfo, PlatformEvent, SharedState, is_non_game_productivity_app,
+    };
+    use std::sync::mpsc;
+
+    for app in [
+        "chrome.exe",
+        "ms-teams.exe",
+        "figma.exe",
+        "applicationframehost.exe",
+        "antigravity.exe",
+        "idea64.exe",
+        "zalo.exe",
+    ] {
+        assert!(
+            is_non_game_productivity_app(app),
+            "{app} must not be misclassified as a fullscreen game"
+        );
+    }
+    for game in ["valorant.exe", "cs2.exe", "genshinimpact.exe"] {
+        assert!(!is_non_game_productivity_app(game));
+    }
+
+    let state = SharedState::default();
+    let (tx, rx) = mpsc::channel();
+    state.subscribe(tx);
+
+    // Entering fullscreen game sets bypass_reason and emits BypassStateChanged(true)
+    state.handle_foreground_app_change(ForegroundAppInfo {
+        hwnd: 500,
+        pid: 88_001,
+        exe_name: "valorant.exe".to_string(),
+        is_fullscreen: true,
+        ..Default::default()
+    });
+    assert!(state.is_bypassed_for_current_app());
+    assert!(
+        state
+            .bypass_reason()
+            .as_deref()
+            .is_some_and(|r| r.contains("valorant.exe"))
+    );
+
+    let events: Vec<_> = rx.try_iter().collect();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        PlatformEvent::BypassStateChanged { bypassed: true, .. }
+    )));
+
+    // Switching to regular Notepad clears bypass_reason and emits BypassStateChanged(false)
+    state.handle_foreground_app_change(ForegroundAppInfo {
+        hwnd: 501,
+        pid: 88_002,
+        exe_name: "notepad.exe".to_string(),
+        is_fullscreen: false,
+        ..Default::default()
+    });
+    assert!(!state.is_bypassed_for_current_app());
+    assert_eq!(state.bypass_reason(), None);
+    let events2: Vec<_> = rx.try_iter().collect();
+    assert!(events2.iter().any(|e| matches!(
+        e,
+        PlatformEvent::BypassStateChanged {
+            bypassed: false,
+            reason: None
+        }
+    )));
+}

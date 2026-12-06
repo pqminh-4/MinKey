@@ -134,10 +134,11 @@ pub fn inject_replacement_with_context(
     let needs_unshifted_nav = backspace_count > 0
         || cursor_move_left > 0
         || text_to_emit.contains(['\n', '\t']);
-    let lshift_down =
-        needs_unshifted_nav && unsafe { GetAsyncKeyState(i32::from(VK_LSHIFT.0)) } < 0;
-    let rshift_down =
-        needs_unshifted_nav && unsafe { GetAsyncKeyState(i32::from(VK_RSHIFT.0)) } < 0;
+    let (phys_lshift, phys_rshift) = crate::hook::is_physical_shift_down();
+    let lshift_down = needs_unshifted_nav
+        && (phys_lshift || unsafe { GetAsyncKeyState(i32::from(VK_LSHIFT.0)) } < 0);
+    let rshift_down = needs_unshifted_nav
+        && (phys_rshift || unsafe { GetAsyncKeyState(i32::from(VK_RSHIFT.0)) } < 0);
     if lshift_down {
         push_vk_event(&mut inputs, VK_LSHIFT, KEYEVENTF_KEYUP);
     }
@@ -192,12 +193,14 @@ pub fn inject_replacement_with_context(
         }
     }
 
-    // 5. Anti-Sticky-Shift restore: only re-press Shift if the physical Shift key is STILL held down!
+    // 5. Anti-Sticky-Shift restore: only re-press Shift when our physical hook mask confirms
+    // Shift is genuinely held (unlike `GetAsyncKeyState`, which our own synthetic KEYUP above cleared!).
+    let (still_phys_l, still_phys_r) = crate::hook::is_physical_shift_down();
     let mut restore_shift: Vec<INPUT> = Vec::with_capacity(2);
-    if lshift_down && unsafe { GetAsyncKeyState(i32::from(VK_LSHIFT.0)) } < 0 {
+    if lshift_down && still_phys_l {
         push_vk_event(&mut restore_shift, VK_LSHIFT, KEYBD_EVENT_FLAGS(0));
     }
-    if rshift_down && unsafe { GetAsyncKeyState(i32::from(VK_RSHIFT.0)) } < 0 {
+    if rshift_down && still_phys_r {
         push_vk_event(&mut restore_shift, VK_RSHIFT, KEYBD_EVENT_FLAGS(0));
     }
     if !restore_shift.is_empty() {

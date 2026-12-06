@@ -1,14 +1,16 @@
-import { StrictMode } from "react";
+import { StrictMode, Suspense, lazy } from "react";
 import { createRoot } from "react-dom/client";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import "./styles/app.css";
-import { App } from "./App";
-import { AiCommandBarWindow } from "./windows/AiCommandBarWindow";
 
-// Apply cached theme synchronously before first React paint to eliminate Dark->Light flash
-// (CSP strictly forbids inline scripts in index.html).
+// Apply theme synchronously before first React paint to eliminate Dark->Light flash
+// (prefer Rust-injected `__MINKEY_BOOTSTRAP__`, fallback to `localStorage`).
 try {
-  const savedTheme = window.localStorage.getItem("minkey-theme");
+  const bootstrapTheme = window.__MINKEY_BOOTSTRAP__?.ui_theme;
+  const savedTheme =
+    bootstrapTheme === "light" || bootstrapTheme === "dark"
+      ? bootstrapTheme
+      : window.localStorage.getItem("minkey-theme");
   if (savedTheme === "light" || savedTheme === "dark") {
     const root = document.documentElement;
     root.dataset.theme = savedTheme;
@@ -36,6 +38,19 @@ function isAiCommandBarWindow(): boolean {
 
 const isAiBar = isAiCommandBarWindow();
 
+const LazyDashboardApp = lazy(() =>
+  import("./App").then((m) => ({ default: m.App }))
+);
+const LazyAiCommandBarWindow = lazy(() =>
+  import("./windows/AiCommandBarWindow").then((m) => ({
+    default: m.AiCommandBarWindow,
+  }))
+);
+
 createRoot(document.getElementById("root")!).render(
-  <StrictMode>{isAiBar ? <AiCommandBarWindow /> : <App />}</StrictMode>
+  <StrictMode>
+    <Suspense fallback={null}>
+      {isAiBar ? <LazyAiCommandBarWindow /> : <LazyDashboardApp />}
+    </Suspense>
+  </StrictMode>
 );

@@ -71,6 +71,19 @@ fn main() {
                 println!("\n👋 Đang gỡ Hook an toàn và thoát MinKey...");
                 break;
             }
+            PlatformEvent::BypassStateChanged { bypassed, reason } => {
+                println!("  🎮 Trạng thái Bypass: {bypassed} ({reason:?})");
+            }
+            PlatformEvent::RequestReinstallHook => {
+                println!("  ♻️ Đang làm mới Hook bàn phím...");
+                service.reinstall_hook();
+            }
+            PlatformEvent::HookRecovered {
+                reason,
+                reinstall_count,
+            } => {
+                println!("  ✅ Đã phục hồi Hook ({reason}, tổng #{reinstall_count})");
+            }
             PlatformEvent::EngineStateUpdated { .. } | PlatformEvent::TrayConfigUpdated { .. } => {}
         }
     }

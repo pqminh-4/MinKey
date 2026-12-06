@@ -1,5 +1,4 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { motion } from "framer-motion";
 import {
   Activity,
   AlertTriangle,
@@ -145,9 +144,9 @@ export function AppShell({
         isMaximized ? "rounded-none" : "rounded-2xl"
       }`}
     >
-      {/* Ambient Aurora background glows */}
-      <div className="pointer-events-none absolute -top-28 -left-24 h-72 w-72 rounded-full bg-indigo-600/20 blur-[95px]" />
-      <div className="pointer-events-none absolute -bottom-32 right-12 h-80 w-80 rounded-full bg-cyan-500/15 blur-[105px]" />
+      {/* Lightweight GPU-friendly Ambient Aurora glows (no heavy blur-[95px]/[105px] passes) */}
+      <div className="pointer-events-none absolute -top-36 -left-32 h-[420px] w-[420px] rounded-full aurora-ambient-top" />
+      <div className="pointer-events-none absolute -bottom-40 right-0 h-[460px] w-[460px] rounded-full aurora-ambient-bottom" />
 
       {/* Custom Frameless Glass Titlebar */}
       <header
@@ -284,15 +283,7 @@ export function AppShell({
                   }`}
                 >
                   {active && (
-                    <motion.div
-                      layoutId="minkey-active-nav"
-                      transition={{
-                        type: "spring",
-                        stiffness: 420,
-                        damping: 32,
-                      }}
-                      className="absolute inset-0 rounded-xl border border-indigo-400/30 bg-gradient-to-r from-indigo-500/20 via-indigo-500/10 to-cyan-500/10 shadow-[inset_0_1px_0_rgba(255,255,255,0.1)]"
-                    />
+                    <div className="absolute inset-0 rounded-xl border border-indigo-400/30 bg-gradient-to-r from-indigo-500/20 via-indigo-500/10 to-cyan-500/10 shadow-[inset_0_1px_0_rgba(255,255,255,0.1)] transition-opacity duration-150" />
                   )}
                   <Icon
                     className={`relative z-10 h-4 w-4 shrink-0 ${
@@ -383,14 +374,9 @@ export function AppShell({
               </div>
             )}
 
-            <motion.div
-              key={activeTab}
-              initial={{ opacity: 0, y: 6 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.18, ease: "easeOut" }}
-            >
+            <div key={activeTab} className="minkey-tab-in">
               {children}
-            </motion.div>
+            </div>
           </div>
         </main>
       </div>

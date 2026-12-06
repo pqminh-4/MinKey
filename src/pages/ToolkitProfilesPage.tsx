@@ -447,9 +447,9 @@ export function ToolkitProfilesPage({
               notify(String(err));
             }
           }}
-          label="Chế độ Eco RAM (Giải phóng WebView khi đóng bảng điều khiển)"
-          description="Khi bật, nhấn dấu X sẽ giải phóng hoàn toàn bộ nhớ giao diện, chỉ giữ lại nhân bắt phím & Floating HUD siêu nhẹ (~8–12MB) dưới System Tray."
-          badge="Eco"
+          label="Chế độ Eco RAM tối đa (Huỷ hoàn toàn WebView khi đóng cửa sổ)"
+          description="Mặc định khi tắt mục này, MinKey dùng Smart WebView2 Suspend (CPU 0%, giảm 60–80% RAM, mở lại từ Tray tức thì <0.1s). Bật Eco RAM nếu muốn giải phóng toàn bộ WebView về ~10MB (mở lại cần ~0.6s khởi tạo ngầm, không nháy màn hình trống)."
+          badge={snapshot.eco_ram_mode ? "Eco ~10MB" : "Smart Suspend"}
         />
 
         <GlassToggle

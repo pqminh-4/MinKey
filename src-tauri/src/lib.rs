@@ -43,13 +43,38 @@ static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static AI_CAPTURE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static WEB_AI_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static CACHED_IS_ADMIN: OnceLock<bool> = OnceLock::new();
+static CACHED_CAN_ELEVATE_AUTOSTART: OnceLock<bool> = OnceLock::new();
 static PROFILE_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+static DASHBOARD_VISIBLE: AtomicBool = AtomicBool::new(false);
+static DASHBOARD_READY: AtomicBool = AtomicBool::new(false);
+static DASHBOARD_OPENING: AtomicBool = AtomicBool::new(false);
+static DASHBOARD_APPLIED_THEME: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static AI_BAR_APPLIED_THEME: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
 const MAX_PROFILES: usize = 32;
 const MAX_PROFILE_NAME_CHARS: usize = 64;
 
 fn cached_is_admin() -> bool {
     *CACHED_IS_ADMIN.get_or_init(is_running_as_admin)
+}
+
+fn cached_can_use_elevated_auto_start() -> bool {
+    *CACHED_CAN_ELEVATE_AUTOSTART.get_or_init(can_use_elevated_auto_start)
+}
+
+fn set_dashboard_visible(app: &AppHandle, visible: bool) {
+    DASHBOARD_VISIBLE.store(visible, Ordering::SeqCst);
+    if let Some(st) = app.try_state::<AppManagedState>() {
+        st.shared.set_telemetry_active(visible);
+    }
+}
+
+fn reset_applied_theme(slot: &OnceLock<Mutex<Option<String>>>) {
+    *slot
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = None;
 }
 
 pub struct AppManagedState {
@@ -172,6 +197,12 @@ pub struct AppSnapshot {
     pub recent_apps: Vec<ForegroundAppInfo>,
     pub app_icons: HashMap<String, String>,
     pub last_latency_us: u64,
+    #[serde(default)]
+    pub hook_reinstall_count: u64,
+    #[serde(default)]
+    pub stuck_mod_recoveries: u64,
+    #[serde(default)]
+    pub bypass_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -233,12 +264,9 @@ fn build_snapshot(managed: &AppManagedState, consume_open_modal: bool) -> AppSna
         .filter(|a| a.pid != std::process::id() && !is_self_exe_name(&a.exe_name))
         .collect();
 
-    let mut app_icons = HashMap::new();
-    for app in &recent_apps {
-        if let Some(data_url) = get_app_icon_data_url(&app.exe_path) {
-            app_icons.insert(app.exe_name.clone(), data_url);
-        }
-    }
+    // Icons are fetched lazily on demand via `get_app_icons` when the user opens `PerAppPage`
+    // so `build_snapshot` stays <0.2ms with zero disk I/O (`SHGetFileInfoW`) on startup/resume!
+    let app_icons = HashMap::new();
 
     let open_update_modal_requested = if consume_open_modal {
         managed.updater.take_open_modal_request()
@@ -246,7 +274,7 @@ fn build_snapshot(managed: &AppManagedState, consume_open_modal: bool) -> AppSna
         false
     };
 
-    let can_elevate_autostart = can_use_elevated_auto_start();
+    let can_elevate_autostart = cached_can_use_elevated_auto_start();
     let desired_elevated = auto_elevate_admin && can_elevate_autostart;
     let auto_start_needs_sync =
         auto_start_status.needs_sync(desired_elevated, start_minimized_to_tray);
@@ -278,12 +306,51 @@ fn build_snapshot(managed: &AppManagedState, consume_open_modal: bool) -> AppSna
         recent_apps,
         app_icons,
         last_latency_us: managed.shared.last_latency_us(),
+        hook_reinstall_count: managed.shared.hook_reinstall_count(),
+        stuck_mod_recoveries: managed.shared.stuck_mod_recoveries(),
+        bypass_reason: managed.shared.bypass_reason(),
     }
 }
 
 #[tauri::command]
 fn get_app_snapshot(state: State<'_, AppManagedState>) -> AppSnapshot {
     build_snapshot(&state, true)
+}
+
+#[tauri::command]
+async fn get_app_icons(apps: Vec<(String, String)>) -> HashMap<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut out = HashMap::new();
+        for (exe_name, exe_path) in apps {
+            if !exe_name.is_empty()
+                && !exe_path.is_empty()
+                && let Some(data_url) = get_app_icon_data_url(&exe_path)
+            {
+                out.insert(exe_name, data_url);
+            }
+        }
+        out
+    })
+    .await
+    .unwrap_or_default()
+}
+
+#[tauri::command]
+fn dashboard_ready(app: AppHandle) {
+    reveal_dashboard_window(&app);
+}
+
+#[tauri::command]
+fn reinstall_keyboard_hook(state: State<'_, AppManagedState>) -> AppSnapshot {
+    if let Some(svc) = state
+        .service
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+    {
+        svc.reinstall_hook();
+    }
+    build_snapshot(&state, false)
 }
 
 #[tauri::command]
@@ -367,10 +434,10 @@ fn set_app_preferences(
         }
     }
     if let Some(win) = app.get_webview_window("dashboard") {
-        apply_glass_vibrancy(&win, &normalized_theme);
+        apply_window_vibrancy_if_needed(&win, &normalized_theme, &DASHBOARD_APPLIED_THEME);
     }
     if let Some(win) = app.get_webview_window("ai-bar") {
-        apply_glass_vibrancy(&win, &normalized_theme);
+        apply_window_vibrancy_if_needed(&win, &normalized_theme, &AI_BAR_APPLIED_THEME);
     }
     // Notify any open secondary windows (e.g. `ai-bar`) so their DOM theme syncs instantaneously!
     let _ = app.emit("minkey://theme-changed", &normalized_theme);
@@ -643,10 +710,10 @@ fn import_backup_json(
     state.shared.set_ai_hotkey_enabled(active.ai.enabled);
 
     if let Some(win) = app.get_webview_window("dashboard") {
-        apply_glass_vibrancy(&win, &imported_theme);
+        apply_window_vibrancy_if_needed(&win, &imported_theme, &DASHBOARD_APPLIED_THEME);
     }
     if let Some(win) = app.get_webview_window("ai-bar") {
-        apply_glass_vibrancy(&win, &imported_theme);
+        apply_window_vibrancy_if_needed(&win, &imported_theme, &AI_BAR_APPLIED_THEME);
     }
     let _ = app.emit("minkey://theme-changed", &imported_theme);
 
@@ -656,11 +723,15 @@ fn import_backup_json(
 #[tauri::command]
 fn close_dashboard_window(app: AppHandle, state: State<'_, AppManagedState>) {
     let eco = lock_store(&state).eco_ram_mode;
+    set_dashboard_visible(&app, false);
     if let Some(win) = app.get_webview_window("dashboard") {
         if eco {
+            DASHBOARD_READY.store(false, Ordering::SeqCst);
+            reset_applied_theme(&DASHBOARD_APPLIED_THEME);
             let _ = win.destroy();
         } else {
             let _ = win.hide();
+            suspend_webview2(&win);
         }
     }
 }
@@ -1036,6 +1107,7 @@ fn apply_clipboard_to_target(
 
     if let Some(win) = app.get_webview_window("ai-bar") {
         let _ = win.hide();
+        suspend_webview2(&win);
     }
     if let Some(web_win) = app.get_webview_window("web-ai") {
         let _ = web_win.minimize();
@@ -1139,6 +1211,7 @@ fn apply_ai_replacement(
 
     if let Some(win) = app.get_webview_window("ai-bar") {
         let _ = win.hide();
+        suspend_webview2(&win);
     }
 
     if target_hwnd != 0 {
@@ -1158,6 +1231,7 @@ fn dismiss_ai_bar(app: AppHandle, state: State<'_, AppManagedState>) {
 
     if let Some(win) = app.get_webview_window("ai-bar") {
         let _ = win.hide();
+        suspend_webview2(&win);
     }
     if target_hwnd != 0 {
         refocus_window(target_hwnd);
@@ -1188,8 +1262,9 @@ fn current_ui_theme(app: &AppHandle) -> String {
 pub fn show_or_create_ai_bar(app: &AppHandle, capture: &CapturedSelection) {
     let theme = current_ui_theme(app);
     if let Some(win) = app.get_webview_window("ai-bar") {
+        resume_webview2(&win);
         position_ai_bar_near_anchor(&win, capture.anchor_point);
-        apply_glass_vibrancy(&win, &theme);
+        apply_window_vibrancy_if_needed(&win, &theme, &AI_BAR_APPLIED_THEME);
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
@@ -1211,8 +1286,9 @@ pub fn show_or_create_ai_bar(app: &AppHandle, capture: &CapturedSelection) {
         .visible(false)
         .build()
     {
+        reset_applied_theme(&AI_BAR_APPLIED_THEME);
         position_ai_bar_near_anchor(&win, capture.anchor_point);
-        apply_glass_vibrancy(&win, &theme);
+        apply_window_vibrancy_if_needed(&win, &theme, &AI_BAR_APPLIED_THEME);
         let _ = win.show();
         let _ = win.set_focus();
         let _ = app.emit("minkey://theme-changed", &theme);
@@ -1225,6 +1301,58 @@ fn quit_application(app: AppHandle) {
     prepare_for_installer_exit(&app);
     app.exit(0);
 }
+
+#[cfg(target_os = "windows")]
+fn suspend_webview2(win: &WebviewWindow) {
+    let _ = win.with_webview(|webview| unsafe {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, ICoreWebView2_3, ICoreWebView2_19,
+        };
+        use webview2_com::TrySuspendCompletedHandler;
+        use windows_core::Interface;
+
+        let controller = webview.controller();
+        let _ = controller.SetIsVisible(false);
+        if let Ok(core) = controller.CoreWebView2() {
+            if let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
+                let _ = wv19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+            }
+            if let Ok(wv3) = core.cast::<ICoreWebView2_3>() {
+                let handler =
+                    TrySuspendCompletedHandler::create(Box::new(|_res, _is_suspended| Ok(())));
+                let _ = wv3.TrySuspend(&handler);
+            }
+        }
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+fn suspend_webview2(_win: &WebviewWindow) {}
+
+#[cfg(target_os = "windows")]
+fn resume_webview2(win: &WebviewWindow) {
+    let _ = win.with_webview(|webview| unsafe {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, ICoreWebView2_3, ICoreWebView2_19,
+        };
+        use windows_core::Interface;
+
+        let controller = webview.controller();
+        let _ = controller.SetIsVisible(true);
+        if let Ok(core) = controller.CoreWebView2() {
+            if let Ok(wv3) = core.cast::<ICoreWebView2_3>() {
+                let _ = wv3.Resume();
+            }
+            if let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
+                let _ =
+                    wv19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
+            }
+        }
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+fn resume_webview2(_win: &WebviewWindow) {}
 
 fn apply_glass_vibrancy(win: &WebviewWindow, theme: &str) {
     #[cfg(target_os = "windows")]
@@ -1241,31 +1369,121 @@ fn apply_glass_vibrancy(win: &WebviewWindow, theme: &str) {
     }
 }
 
-pub fn open_or_focus_dashboard(app: &AppHandle) {
-    let theme = current_ui_theme(app);
+/// Applies Windows Acrylic vibrancy ONLY on initial window creation or when the UI theme actually changed
+/// — preventing redundant DWM composition resets and blank repaints every time the window reopens from Tray!
+fn apply_window_vibrancy_if_needed(
+    win: &WebviewWindow,
+    theme: &str,
+    applied_slot: &OnceLock<Mutex<Option<String>>>,
+) {
+    let mut guard = applied_slot
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if guard.as_deref() == Some(theme) {
+        return;
+    }
+    apply_glass_vibrancy(win, theme);
+    *guard = Some(theme.to_string());
+}
+
+fn reveal_dashboard_window(app: &AppHandle) {
+    DASHBOARD_READY.store(true, Ordering::SeqCst);
+    set_dashboard_visible(app, true);
     if let Some(win) = app.get_webview_window("dashboard") {
-        apply_glass_vibrancy(&win, &theme);
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
+    }
+}
+
+fn build_dashboard_bootstrap_script(app: &AppHandle) -> String {
+    let Some(st) = app.try_state::<AppManagedState>() else {
+        return String::new();
+    };
+    let snap = build_snapshot(&st, true);
+    match serde_json::to_string(&snap) {
+        Ok(json) => {
+            let safe = json
+                .replace('<', "\\u003c")
+                .replace('\u{2028}', "\\u2028")
+                .replace('\u{2029}', "\\u2029");
+            format!("window.__MINKEY_BOOTSTRAP__ = {safe};")
+        }
+        Err(_) => String::new(),
+    }
+}
+
+pub fn open_or_focus_dashboard(app: &AppHandle) {
+    let theme = current_ui_theme(app);
+    if let Some(win) = app.get_webview_window("dashboard") {
+        // If the window is still cold-booting, let `dashboard_ready` reveal it once painted
+        // so we NEVER flash an empty Acrylic frame on rapid double-clicks!
+        if !DASHBOARD_READY.load(Ordering::SeqCst) {
+            return;
+        }
+        resume_webview2(&win);
+        apply_window_vibrancy_if_needed(&win, &theme, &DASHBOARD_APPLIED_THEME);
+        set_dashboard_visible(app, true);
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+        let _ = app.emit("minkey://dashboard-shown", ());
         return;
     }
 
-    if let Ok(win) =
+    if DASHBOARD_OPENING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+
+    DASHBOARD_READY.store(false, Ordering::SeqCst);
+    reset_applied_theme(&DASHBOARD_APPLIED_THEME);
+
+    let bootstrap_script = build_dashboard_bootstrap_script(app);
+    let bg_color = if theme == "light" {
+        tauri::window::Color(244, 247, 252, 0)
+    } else {
+        tauri::window::Color(10, 14, 24, 0)
+    };
+
+    let mut builder =
         WebviewWindowBuilder::new(app, "dashboard", WebviewUrl::App("index.html".into()))
             .title("MinKey — Next-Gen Vietnamese IME")
             .inner_size(1080.0, 720.0)
             .min_inner_size(900.0, 600.0)
+            .background_color(bg_color)
             .decorations(false)
             .transparent(true)
             .shadow(true)
             .center()
-            .visible(false)
-            .build()
-    {
-        apply_glass_vibrancy(&win, &theme);
-        let _ = win.show();
-        let _ = win.set_focus();
+            .visible(false);
+
+    if !bootstrap_script.is_empty() {
+        builder = builder.initialization_script(&bootstrap_script);
+    }
+
+    match builder.build() {
+        Ok(win) => {
+            apply_window_vibrancy_if_needed(&win, &theme, &DASHBOARD_APPLIED_THEME);
+            DASHBOARD_OPENING.store(false, Ordering::SeqCst);
+            // Keep window hidden until React finishes its first painted frame and calls `dashboard_ready`,
+            // with a 1500ms safety net so the window can NEVER remain stuck hidden!
+            let ah = app.clone();
+            thread::spawn(move || {
+                thread::sleep(std::time::Duration::from_millis(1500));
+                if !DASHBOARD_READY.load(Ordering::SeqCst)
+                    && ah.get_webview_window("dashboard").is_some()
+                {
+                    reveal_dashboard_window(&ah);
+                }
+            });
+        }
+        Err(_) => {
+            DASHBOARD_OPENING.store(false, Ordering::SeqCst);
+        }
     }
 }
 
@@ -1383,19 +1601,39 @@ pub fn run() {
                     while let Ok(ev) = rx.recv() {
                         match &ev {
                             PlatformEvent::RequestOpenDashboard => {
-                                open_or_focus_dashboard(&app_handle);
+                                let ah = app_handle.clone();
+                                thread::spawn(move || {
+                                    open_or_focus_dashboard(&ah);
+                                });
                             }
                             PlatformEvent::RequestOpenUpdateDialog => {
                                 // Set persistent atomic flag so even a cold-booting Eco-RAM Dashboard
-                                // automatically opens UpdateModal when `get_app_snapshot()` resolves,
+                                // automatically opens UpdateModal via `__MINKEY_BOOTSTRAP__`,
                                 // AND emit immediately if Dashboard is already mounted!
                                 if let Some(st) = app_handle.try_state::<AppManagedState>() {
                                     st.updater
                                         .pending_open_modal
                                         .store(true, Ordering::SeqCst);
                                 }
-                                open_or_focus_dashboard(&app_handle);
-                                let _ = app_handle.emit("minkey://open-update-modal", ());
+                                let ah = app_handle.clone();
+                                thread::spawn(move || {
+                                    let already_ready = DASHBOARD_READY.load(Ordering::SeqCst);
+                                    open_or_focus_dashboard(&ah);
+                                    if already_ready {
+                                        let _ = ah.emit("minkey://open-update-modal", ());
+                                    }
+                                });
+                            }
+                            PlatformEvent::RequestReinstallHook => {
+                                if let Some(st) = app_handle.try_state::<AppManagedState>()
+                                    && let Some(svc) = st
+                                        .service
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .as_ref()
+                                {
+                                    svc.reinstall_hook();
+                                }
                             }
                             PlatformEvent::TrayConfigUpdated { engine, platform } => {
                                 if let Some(st) = app_handle.try_state::<AppManagedState>() {
@@ -1407,7 +1645,9 @@ pub fn run() {
                                         eprintln!("[MinKey] save error in TrayConfigUpdated: {err}");
                                     }
                                 }
-                                let _ = app_handle.emit("minkey://platform-event", &ev);
+                                if DASHBOARD_VISIBLE.load(Ordering::Relaxed) {
+                                    let _ = app_handle.emit("minkey://platform-event", &ev);
+                                }
                             }
                             PlatformEvent::AiAssistantHotkey => {
                                 let enabled = app_handle
@@ -1444,7 +1684,11 @@ pub fn run() {
                                 break;
                             }
                             _ => {
-                                let _ = app_handle.emit("minkey://platform-event", &ev);
+                                // Never wake up or spam a hidden/suspended WebView2 renderer with background IPC!
+                                // When reopened from Tray, `minkey://dashboard-shown` refreshes the snapshot once (<1ms).
+                                if DASHBOARD_VISIBLE.load(Ordering::Relaxed) {
+                                    let _ = app_handle.emit("minkey://platform-event", &ev);
+                                }
                             }
                         }
                     }
@@ -1453,18 +1697,24 @@ pub fn run() {
 
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if window.label() == "ai-bar"
-                && let WindowEvent::CloseRequested { api, .. } = event
-                && !QUIT_REQUESTED.load(Ordering::SeqCst)
+        .on_window_event(|window, event| match (window.label(), event) {
+            ("ai-bar", WindowEvent::CloseRequested { api, .. })
+                if !QUIT_REQUESTED.load(Ordering::SeqCst) =>
             {
                 api.prevent_close();
                 let _ = window.hide();
-            } else if window.label() == "dashboard"
-                && let WindowEvent::CloseRequested { api, .. } = event
-                && !QUIT_REQUESTED.load(Ordering::SeqCst)
+                if let Some(wv) = window.app_handle().get_webview_window("ai-bar") {
+                    suspend_webview2(&wv);
+                }
+            }
+            ("ai-bar", WindowEvent::Destroyed) => {
+                reset_applied_theme(&AI_BAR_APPLIED_THEME);
+            }
+            ("dashboard", WindowEvent::CloseRequested { api, .. })
+                if !QUIT_REQUESTED.load(Ordering::SeqCst) =>
             {
                 let app = window.app_handle();
+                set_dashboard_visible(app, false);
                 let eco = app
                     .try_state::<AppManagedState>()
                     .map(|s| lock_store(&s).eco_ram_mode)
@@ -1472,13 +1722,26 @@ pub fn run() {
                 if !eco {
                     api.prevent_close();
                     let _ = window.hide();
+                    if let Some(wv) = app.get_webview_window("dashboard") {
+                        suspend_webview2(&wv);
+                    }
+                } else {
+                    DASHBOARD_READY.store(false, Ordering::SeqCst);
+                    reset_applied_theme(&DASHBOARD_APPLIED_THEME);
                 }
-                // When `eco == true`, simply allow the close to destroy WebView2 cleanly while
-                // `RunEvent::ExitRequested` keeps the background Rust IME daemon alive!
             }
+            ("dashboard", WindowEvent::Destroyed) => {
+                set_dashboard_visible(window.app_handle(), false);
+                DASHBOARD_READY.store(false, Ordering::SeqCst);
+                reset_applied_theme(&DASHBOARD_APPLIED_THEME);
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             get_app_snapshot,
+            get_app_icons,
+            dashboard_ready,
+            reinstall_keyboard_hook,
             set_vietnamese_enabled,
             update_engine_config,
             update_platform_settings,

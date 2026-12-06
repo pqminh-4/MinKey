@@ -167,6 +167,15 @@ export interface AppSnapshot {
   recent_apps: ForegroundAppInfo[];
   app_icons: Record<string, string>;
   last_latency_us: number;
+  hook_reinstall_count?: number;
+  stuck_mod_recoveries?: number;
+  bypass_reason?: string | null;
+}
+
+declare global {
+  interface Window {
+    __MINKEY_BOOTSTRAP__?: AppSnapshot;
+  }
 }
 
 export type NavTabId =
@@ -224,4 +233,14 @@ export type PlatformEventPayload =
       silent: boolean;
     }
   | { type: "update_notification_cleared" }
+  | {
+      type: "bypass_state_changed";
+      bypassed: boolean;
+      reason: string | null;
+    }
+  | {
+      type: "hook_recovered";
+      reason: string;
+      reinstall_count: number;
+    }
   | { type: "hook_error"; message: string };

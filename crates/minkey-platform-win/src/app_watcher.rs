@@ -1,7 +1,8 @@
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, RwLock, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
@@ -38,6 +39,46 @@ const ROLE_SYSTEM_TEXT: i32 = 0x2A;
 const ROLE_SYSTEM_COMBOBOX: i32 = 0x2E;
 
 static GLOBAL_WATCHER_STATE: RwLock<Option<Arc<SharedState>>> = RwLock::new(None);
+static LAST_FG_HWND: AtomicIsize = AtomicIsize::new(0);
+static LAST_FG_IS_FULLSCREEN: AtomicBool = AtomicBool::new(false);
+static LAST_LOC_CHECK_MS: AtomicU64 = AtomicU64::new(0);
+static WATCHER_CLOCK: OnceLock<Instant> = OnceLock::new();
+
+fn watcher_now_ms() -> u64 {
+    WATCHER_CLOCK.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// Coalescing latest-only slot for cross-process browser MSAA `EVENT_OBJECT_FOCUS` probes.
+/// Keeps `minkey-app-watcher` completely immune to hung Chromium/Firefox tabs!
+struct FocusProbeQueue {
+    latest: Mutex<Option<(isize, i32, i32)>>,
+    stopped: AtomicBool,
+    cv: Condvar,
+}
+
+impl FocusProbeQueue {
+    fn new() -> Self {
+        Self {
+            latest: Mutex::new(None),
+            stopped: AtomicBool::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn push(&self, req: (isize, i32, i32)) {
+        if let Ok(mut slot) = self.latest.lock() {
+            *slot = Some(req);
+            self.cv.notify_one();
+        }
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.cv.notify_all();
+    }
+}
+
+static GLOBAL_FOCUS_QUEUE: RwLock<Option<Arc<FocusProbeQueue>>> = RwLock::new(None);
 
 struct ScopedComInit(bool);
 
@@ -86,6 +127,16 @@ pub enum AppInputRule {
     BypassHook,
 }
 
+/// Re-queries the active foreground window immediately and synchronizes `SharedState`.
+/// Called on startup, session unlock, power resume, and manual hook refresh so `bypassed_now`
+/// can never remain stuck after a missed WinEvent!
+pub fn recheck_foreground_app(state: &SharedState) {
+    if let Some(info) = query_foreground_app() {
+        LAST_FG_HWND.store(info.hwnd, Ordering::Relaxed);
+        LAST_FG_IS_FULLSCREEN.store(info.is_fullscreen, Ordering::Relaxed);
+        state.handle_foreground_app_change(info);
+    }
+}
 /// Queries metadata about the currently active foreground window.
 pub fn query_foreground_app() -> Option<ForegroundAppInfo> {
     unsafe {
@@ -150,28 +201,52 @@ unsafe fn inspect_hwnd(hwnd: HWND) -> ForegroundAppInfo {
     }
 }
 
-fn is_non_game_productivity_app(exe_name: &str) -> bool {
-    is_browser_app(exe_name)
+pub fn is_non_game_productivity_app(exe_name: &str) -> bool {
+    let lower = exe_name.to_ascii_lowercase();
+    is_browser_app(&lower)
         || matches!(
-            exe_name,
+            lower.as_str(),
             "code.exe"
                 | "cursor.exe"
                 | "windsurf.exe"
+                | "antigravity.exe"
                 | "devenv.exe"
+                | "idea64.exe"
+                | "pycharm64.exe"
+                | "webstorm64.exe"
+                | "rider64.exe"
+                | "goland64.exe"
+                | "clion64.exe"
+                | "datagrip64.exe"
                 | "windowsterminal.exe"
+                | "wezterm-gui.exe"
+                | "alacritty.exe"
                 | "mstsc.exe"
                 | "powerpnt.exe"
                 | "winword.exe"
                 | "excel.exe"
+                | "onenote.exe"
+                | "outlook.exe"
+                | "olk.exe"
                 | "notepad.exe"
                 | "notepad++.exe"
                 | "obsidian.exe"
                 | "notion.exe"
+                | "figma.exe"
+                | "postman.exe"
                 | "slack.exe"
                 | "discord.exe"
                 | "telegram.exe"
                 | "zalo.exe"
+                | "teams.exe"
+                | "ms-teams.exe"
+                | "lark.exe"
+                | "messenger.exe"
+                | "whatsapp.exe"
                 | "spotify.exe"
+                | "vlc.exe"
+                | "potplayermini64.exe"
+                | "applicationframehost.exe"
         )
 }
 
@@ -461,18 +536,62 @@ unsafe fn is_focused_element_browser_autocomplete(
 /// Background listener for `EVENT_SYSTEM_FOREGROUND`, `EVENT_OBJECT_LOCATIONCHANGE`, and `EVENT_OBJECT_FOCUS`.
 pub struct AppWatcherRunner {
     thread_id: Arc<AtomicU32>,
+    focus_queue: Arc<FocusProbeQueue>,
+    focus_worker: Option<JoinHandle<()>>,
     join_handle: Option<JoinHandle<()>>,
 }
 
 impl AppWatcherRunner {
     pub fn start(state: Arc<SharedState>) -> Self {
-        if let Some(initial) = query_foreground_app() {
-            state.handle_foreground_app_change(initial);
+        recheck_foreground_app(&state);
+
+        let focus_queue = Arc::new(FocusProbeQueue::new());
+        if let Ok(mut slot) = GLOBAL_FOCUS_QUEUE.write() {
+            *slot = Some(Arc::clone(&focus_queue));
         }
 
         if let Ok(mut slot) = GLOBAL_WATCHER_STATE.write() {
             *slot = Some(Arc::clone(&state));
         }
+
+        // Dedicated off-thread COM/MSAA worker so a frozen browser tab can NEVER stall `EVENT_SYSTEM_FOREGROUND`!
+        let fq_worker = Arc::clone(&focus_queue);
+        let state_for_focus = Arc::clone(&state);
+        let focus_worker = thread::Builder::new()
+            .name("minkey-msaa-focus".to_string())
+            .spawn(move || {
+                let _com = ScopedComInit::enter();
+                loop {
+                    let req = {
+                        let mut guard = fq_worker
+                            .latest
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        while guard.is_none() && !fq_worker.stopped.load(Ordering::Relaxed) {
+                            guard = fq_worker
+                                .cv
+                                .wait(guard)
+                                .unwrap_or_else(|p| p.into_inner());
+                        }
+                        if fq_worker.stopped.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        guard.take()
+                    };
+                    if let Some((hwnd_raw, id_object, id_child)) = req
+                        && state_for_focus.is_current_app_browser()
+                    {
+                        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+                        let is_auto = unsafe {
+                            is_focused_element_browser_autocomplete(hwnd, id_object, id_child)
+                        };
+                        if state_for_focus.is_current_app_browser() {
+                            state_for_focus.set_browser_autocomplete_focused(is_auto);
+                        }
+                    }
+                }
+            })
+            .expect("failed to spawn minkey-msaa-focus thread");
 
         let thread_id = Arc::new(AtomicU32::new(0));
         let tid_clone = Arc::clone(&thread_id);
@@ -481,7 +600,6 @@ impl AppWatcherRunner {
         let handle = thread::Builder::new()
             .name("minkey-app-watcher".to_string())
             .spawn(move || unsafe {
-                let _com = ScopedComInit::enter();
                 let current_tid = GetCurrentThreadId();
                 let mut init_msg = MSG::default();
                 let _ = PeekMessageW(&mut init_msg, None, 0, 0, PM_NOREMOVE);
@@ -544,11 +662,17 @@ impl AppWatcherRunner {
 
         Self {
             thread_id,
+            focus_queue,
+            focus_worker: Some(focus_worker),
             join_handle: Some(handle),
         }
     }
 
     pub fn stop(&mut self) {
+        self.focus_queue.stop();
+        if let Ok(mut slot) = GLOBAL_FOCUS_QUEUE.write() {
+            *slot = None;
+        }
         let tid = self.thread_id.swap(0, Ordering::SeqCst);
         if tid != 0 {
             unsafe {
@@ -557,6 +681,16 @@ impl AppWatcherRunner {
         }
         if let Some(handle) = self.join_handle.take() {
             let _ = handle.join();
+        }
+        if let Some(fw) = self.focus_worker.take() {
+            // Bounded wait so a hung external browser COM call can never hang MinKey shutdown!
+            let deadline = Instant::now() + std::time::Duration::from_millis(200);
+            while !fw.is_finished() && Instant::now() < deadline {
+                thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if fw.is_finished() {
+                let _ = fw.join();
+            }
         }
         if let Ok(mut slot) = GLOBAL_WATCHER_STATE.write() {
             *slot = None;
@@ -583,6 +717,22 @@ unsafe extern "system" fn win_event_proc(
         return;
     }
 
+    // Ultra-fast lock-free reject for high-frequency `EVENT_OBJECT_LOCATIONCHANGE` spam (caret/cursor/child moves)
+    if event == EVENT_OBJECT_LOCATIONCHANGE {
+        if id_object != OBJID_WINDOW.0
+            || id_child != 0
+            || hwnd.0 as isize != LAST_FG_HWND.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        let now = watcher_now_ms();
+        let prev = LAST_LOC_CHECK_MS.load(Ordering::Relaxed);
+        if now.saturating_sub(prev) < 250 {
+            return;
+        }
+        LAST_LOC_CHECK_MS.store(now, Ordering::Relaxed);
+    }
+
     let state = {
         let Ok(guard) = GLOBAL_WATCHER_STATE.read() else {
             return;
@@ -594,32 +744,31 @@ unsafe extern "system" fn win_event_proc(
     };
 
     if event == EVENT_SYSTEM_FOREGROUND {
+        LAST_FG_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+        // Reconcile any stale modifier bits dropped across UAC / elevated / RDP window transitions
+        crate::hook::reconcile_modifier_state_from_os();
         let info = unsafe { inspect_hwnd(hwnd) };
+        LAST_FG_IS_FULLSCREEN.store(info.is_fullscreen, Ordering::Relaxed);
         state.handle_foreground_app_change(info);
     } else if event == EVENT_OBJECT_FOCUS {
-        // Only inspect MSAA focus role when the foreground window is a browser
-        let fg = unsafe { GetForegroundWindow() };
-        if fg.0.is_null() {
+        // Zero-lock fast path: skip non-browser windows immediately without touching Mutex or COM!
+        if !state.is_current_app_browser() {
             return;
         }
-        let recent = state.recent_apps();
-        let current_is_browser = recent
-            .first()
-            .is_some_and(|a| a.hwnd == fg.0 as isize && is_browser_app(&a.exe_name));
-        if current_is_browser {
-            let is_auto = unsafe { is_focused_element_browser_autocomplete(hwnd, id_object, id_child) };
-            state.set_browser_autocomplete_focused(is_auto);
-        } else {
-            state.set_browser_autocomplete_focused(false);
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.0.is_null() || fg.0 as isize != state.current_fg_hwnd() {
+            return;
         }
-    } else if event == EVENT_OBJECT_LOCATIONCHANGE && id_object == OBJID_WINDOW.0 && id_child == 0 {
+        if let Ok(guard) = GLOBAL_FOCUS_QUEUE.read()
+            && let Some(queue) = guard.as_ref()
+        {
+            queue.push((hwnd.0 as isize, id_object, id_child));
+        }
+    } else if event == EVENT_OBJECT_LOCATIONCHANGE {
         let fg = unsafe { GetForegroundWindow() };
         if fg == hwnd {
             let info = unsafe { inspect_hwnd(hwnd) };
-            let prev_fs = state
-                .recent_apps()
-                .first()
-                .is_some_and(|a| a.hwnd == info.hwnd && a.is_fullscreen);
+            let prev_fs = LAST_FG_IS_FULLSCREEN.swap(info.is_fullscreen, Ordering::Relaxed);
             if prev_fs != info.is_fullscreen {
                 state.handle_foreground_app_change(info);
             }

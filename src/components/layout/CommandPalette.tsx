@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AnimatePresence, motion } from "framer-motion";
 import {
   Command,
   Cpu,
@@ -8,6 +7,7 @@ import {
   Layers,
   Moon,
   Power,
+  RefreshCw,
   Search,
   Sparkles,
   Sun,
@@ -23,6 +23,7 @@ interface CommandPaletteProps {
   onToggleVietnamese: () => void;
   onToggleTheme: () => void;
   onSelectMethod: (method: InputMethod) => void;
+  onReinstallHook: () => void;
   onQuit: () => void;
 }
 
@@ -42,6 +43,7 @@ export function CommandPalette({
   onToggleVietnamese,
   onToggleTheme,
   onSelectMethod,
+  onReinstallHook,
   onQuit,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
@@ -162,6 +164,13 @@ export function CommandPalette({
         action: () => onNavigate("toolkit"),
       },
       {
+        id: "reinstall-hook",
+        label: "Làm mới bộ gõ (Khởi động lại Hook bàn phím)",
+        hint: "Khắc phục kẹt phím",
+        icon: RefreshCw,
+        action: onReinstallHook,
+      },
+      {
         id: "quit",
         label: "Thoát hoàn toàn MinKey (Gỡ Hook hệ thống)",
         hint: "Exit",
@@ -175,6 +184,7 @@ export function CommandPalette({
       toggleShortcutHint,
       onNavigate,
       onQuit,
+      onReinstallHook,
       onSelectMethod,
       onToggleTheme,
       onToggleVietnamese,
@@ -227,29 +237,20 @@ export function CommandPalette({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [filtered, onClose, open, selectedIdx]);
 
+  if (!open) return null;
+
   return (
-    <AnimatePresence>
-      {open && (
-        <motion.div
-          key="minkey-command-palette"
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: 0.14 }}
-          onClick={onClose}
-          className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 backdrop-blur-sm pt-20 px-4"
-        >
-          <motion.div
-            role="dialog"
-            aria-modal="true"
-            aria-label="Bảng lệnh nhanh MinKey"
-            initial={{ opacity: 0, scale: 0.96, y: -8 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.96, y: -8 }}
-            transition={{ duration: 0.16 }}
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-xl overflow-hidden rounded-2xl border border-white/15 bg-[#0d1322]/95 shadow-2xl"
-          >
+    <div
+      onClick={onClose}
+      className="minkey-fade-in fixed inset-0 z-50 flex items-start justify-center bg-black/60 backdrop-blur-sm pt-20 px-4"
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Bảng lệnh nhanh MinKey"
+        onClick={(e) => e.stopPropagation()}
+        className="minkey-modal-in w-full max-w-xl overflow-hidden rounded-2xl border border-white/15 bg-[#0d1322]/95 shadow-2xl"
+      >
             <div className="flex items-center gap-3 border-b border-white/10 px-4 py-3.5">
               <Search className="h-4 w-4 text-cyan-400 shrink-0" />
               <input
@@ -306,10 +307,8 @@ export function CommandPalette({
                   );
                 })
               )}
-            </div>
-          </motion.div>
-        </motion.div>
-      )}
-    </AnimatePresence>
+          </div>
+        </div>
+      </div>
   );
 }

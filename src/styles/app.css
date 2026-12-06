@@ -160,6 +160,85 @@
   animation: minkey-indeterminate 1.25s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 
+/* Lightweight GPU-friendly Aurora ambient glows (replaces heavy blur-[95px]/blur-[105px] passes) */
+.aurora-ambient-top {
+  background: radial-gradient(
+    circle at 50% 50%,
+    rgba(79, 70, 229, 0.22) 0%,
+    rgba(79, 70, 229, 0.08) 42%,
+    transparent 72%
+  );
+}
+
+.aurora-ambient-bottom {
+  background: radial-gradient(
+    circle at 50% 50%,
+    rgba(6, 182, 212, 0.17) 0%,
+    rgba(6, 182, 212, 0.06) 44%,
+    transparent 72%
+  );
+}
+
+.aurora-orb-glow-vi {
+  background: radial-gradient(
+    circle at 50% 50%,
+    rgba(6, 182, 212, 0.24) 0%,
+    rgba(99, 102, 241, 0.1) 46%,
+    transparent 74%
+  );
+}
+
+.aurora-orb-glow-en {
+  background: radial-gradient(
+    circle at 50% 50%,
+    rgba(100, 116, 139, 0.16) 0%,
+    transparent 72%
+  );
+}
+
+@keyframes minkey-tab-in {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.minkey-tab-in {
+  animation: minkey-tab-in 150ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes minkey-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.minkey-fade-in {
+  animation: minkey-fade-in 130ms ease-out both;
+}
+
+@keyframes minkey-modal-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.minkey-modal-in {
+  animation: minkey-modal-in 150ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
 /* ============================================================================
    Frosted Pearl Light Glassmorphism Theme (`data-theme="light"`)
    All color/surface remappings use clean specificity so primary CTAs, hover

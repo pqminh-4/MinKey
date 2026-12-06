@@ -55,6 +55,7 @@ const CMD_SMART_ENGLISH: usize = 1030;
 const CMD_BROWSER_FIX: usize = 1031;
 const CMD_OPEN_DASHBOARD: usize = 1040;
 const CMD_OPEN_UPDATE: usize = 1041;
+const CMD_REINSTALL_HOOK: usize = 1042;
 const CMD_QUIT: usize = 1099;
 
 static GLOBAL_TRAY_STATE: RwLock<Option<Arc<SharedState>>> = RwLock::new(None);
@@ -63,7 +64,8 @@ static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static HAS_SEGOE_VARIABLE_DISPLAY: OnceLock<bool> = OnceLock::new();
 
 thread_local! {
-    static TRAY_CURRENT_ICON: RefCell<Option<HICON>> = const { RefCell::new(None) };
+    static TRAY_ICON_VI: RefCell<Option<HICON>> = const { RefCell::new(None) };
+    static TRAY_ICON_EN: RefCell<Option<HICON>> = const { RefCell::new(None) };
     static TRAY_ICON_ADDED: RefCell<bool> = const { RefCell::new(false) };
     static TRAY_SUPPRESS_NEXT_LUP: RefCell<bool> = const { RefCell::new(false) };
 }
@@ -103,7 +105,8 @@ impl SystemTrayRunner {
                     }
                     match ev {
                         PlatformEvent::ModeChanged { .. }
-                        | PlatformEvent::TrayConfigUpdated { .. } => {
+                        | PlatformEvent::TrayConfigUpdated { .. }
+                        | PlatformEvent::BypassStateChanged { .. } => {
                             let raw = hwnd_for_events.load(Ordering::SeqCst);
                             if raw != 0 {
                                 unsafe {
@@ -219,7 +222,12 @@ impl SystemTrayRunner {
                 let _ = KillTimer(hwnd, TRAY_CLICK_TIMER_ID);
                 let _ = KillTimer(hwnd, TRAY_RETRY_ADD_TIMER_ID);
                 remove_tray_icon(hwnd);
-                TRAY_CURRENT_ICON.with(|cell| {
+                TRAY_ICON_VI.with(|cell| {
+                    if let Some(ic) = cell.borrow_mut().take() {
+                        let _ = DestroyIcon(ic);
+                    }
+                });
+                TRAY_ICON_EN.with(|cell| {
                     if let Some(ic) = cell.borrow_mut().take() {
                         let _ = DestroyIcon(ic);
                     }
@@ -289,12 +297,25 @@ fn truncate_utf16_no_split_surrogate(s: &str, max_units: usize) -> Vec<u16> {
     out
 }
 
+unsafe fn get_or_create_cached_badge_hicon(vietnamese: bool) -> Option<HICON> {
+    let slot = if vietnamese {
+        &TRAY_ICON_VI
+    } else {
+        &TRAY_ICON_EN
+    };
+    slot.with(|cell| {
+        if let Some(existing) = *cell.borrow() {
+            return Some(existing);
+        }
+        let created = unsafe { create_badge_hicon(vietnamese) };
+        *cell.borrow_mut() = created;
+        created
+    })
+}
+
 unsafe fn refresh_tray_icon_in_tls(hwnd: HWND, state: &SharedState, force_add: bool) -> bool {
-    let old_icon = TRAY_CURRENT_ICON.with(|cell| cell.borrow_mut().take());
     let already_added = TRAY_ICON_ADDED.with(|c| *c.borrow());
-    let (new_icon, ok) =
-        unsafe { add_or_update_tray_icon(hwnd, state, force_add || !already_added, old_icon) };
-    TRAY_CURRENT_ICON.with(|cell| *cell.borrow_mut() = new_icon);
+    let ok = unsafe { add_or_update_tray_icon(hwnd, state, force_add || !already_added) };
     if ok {
         TRAY_ICON_ADDED.with(|c| *c.borrow_mut() = true);
     }
@@ -305,10 +326,9 @@ unsafe fn add_or_update_tray_icon(
     hwnd: HWND,
     state: &SharedState,
     is_initial_add: bool,
-    old_icon: Option<HICON>,
-) -> (Option<HICON>, bool) {
+) -> bool {
     let cfg = state.engine_config();
-    let new_icon = unsafe { create_badge_hicon(cfg.vietnamese_enabled) };
+    let badge_icon = unsafe { get_or_create_cached_badge_hicon(cfg.vietnamese_enabled) };
 
     let method_label = match cfg.input_method {
         InputMethod::Telex => "Telex",
@@ -317,7 +337,9 @@ unsafe fn add_or_update_tray_icon(
         InputMethod::Viqr => "VIQR",
         InputMethod::Custom => "Custom",
     };
-    let mode_str = if cfg.vietnamese_enabled {
+    let mode_str = if let Some(bypass) = state.bypass_reason() {
+        format!("MinKey — Tạm ngắt Hook ({bypass})\nClick phải để làm mới hoặc đổi quy tắc")
+    } else if cfg.vietnamese_enabled {
         format!("MinKey by Quốc Minh — Tiếng Việt ({method_label})\nCtrl+Shift hoặc Alt+Z để chuyển")
     } else {
         "MinKey by Quốc Minh — Tiếng Anh (EN)\nCtrl+Shift hoặc Alt+Z để chuyển".to_string()
@@ -327,30 +349,31 @@ unsafe fn add_or_update_tray_icon(
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
         uID: TRAY_ICON_ID,
-        uFlags: NIF_MESSAGE | NIF_TIP | if new_icon.is_some() { NIF_ICON } else { Default::default() },
+        uFlags: NIF_MESSAGE
+            | NIF_TIP
+            | if badge_icon.is_some() {
+                NIF_ICON
+            } else {
+                Default::default()
+            },
         uCallbackMessage: WM_TRAY_CALLBACK,
-        hIcon: new_icon.unwrap_or_default(),
+        hIcon: badge_icon.unwrap_or_default(),
         ..Default::default()
     };
 
     let tip_utf16 = truncate_utf16_no_split_surrogate(&mode_str, 127);
     nid.szTip[..tip_utf16.len()].copy_from_slice(&tip_utf16);
 
-    let ok = unsafe {
-        let primary = Shell_NotifyIconW(if is_initial_add { NIM_ADD } else { NIM_MODIFY }, &nid).as_bool();
-        let final_ok = if !primary && !is_initial_add {
+    unsafe {
+        let primary =
+            Shell_NotifyIconW(if is_initial_add { NIM_ADD } else { NIM_MODIFY }, &nid).as_bool();
+        if !primary && !is_initial_add {
             // If `NIM_MODIFY` failed (e.g. Explorer restarted or initial add missed), seamlessly fall back to `NIM_ADD`!
             Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
         } else {
             primary
-        };
-        if let Some(old) = old_icon {
-            let _ = DestroyIcon(old);
         }
-        final_ok
-    };
-
-    (new_icon, ok)
+    }
 }
 
 unsafe fn show_update_balloon(hwnd: HWND) {
@@ -612,6 +635,11 @@ unsafe fn show_context_menu(hwnd: HWND, state: &SharedState) {
         plat.injection_mode != InjectionMode::FastAtomic,
     );
     add_sep();
+    add_item(
+        CMD_REINSTALL_HOOK,
+        "Làm mới bộ gõ (Khởi động lại Hook)",
+        false,
+    );
     add_item(CMD_OPEN_DASHBOARD, "Mở Bảng điều khiển MinKey...", false);
     add_item(CMD_QUIT, "Thoát MinKey", false);
 
@@ -687,6 +715,9 @@ unsafe fn show_context_menu(hwnd: HWND, state: &SharedState) {
                     InjectionMode::FastAtomic
                 };
                 state.update_platform_settings_from_tray(p);
+            }
+            CMD_REINSTALL_HOOK => {
+                state.emit(PlatformEvent::RequestReinstallHook);
             }
             CMD_OPEN_DASHBOARD => {
                 state.emit(PlatformEvent::RequestOpenDashboard);
