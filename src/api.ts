@@ -26,11 +26,11 @@ const isTauri = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 const FALLBACK_SNAPSHOT: AppSnapshot = {
-  app_version: "0.3.3",
+  app_version: "0.4.0",
   active_profile_id: "default",
   profiles: [
-    { id: "default", name: "Mặc định (Đa năng)" },
-    { id: "coding", name: "Lập trình (Dev Mode)" },
+    { id: "default", name: "Máº·c Ä‘á»‹nh (Äa nÄƒng)" },
+    { id: "coding", name: "Láº­p trÃ¬nh (Dev Mode)" },
   ],
   eco_ram_mode: false,
   ui_theme: "dark",
@@ -48,7 +48,7 @@ const FALLBACK_SNAPSHOT: AppSnapshot = {
     is_remote_desktop: false,
     recommended_mode: "quality",
     recommendation_reason:
-      "Windows 11 · 16 GB RAM · 12 luồng — Đủ mạnh cho chế độ Đẹp đầy đủ",
+      "Windows 11 Â· 16 GB RAM Â· 12 luá»“ng â€” Äá»§ máº¡nh cho cháº¿ Ä‘á»™ Äáº¹p Ä‘áº§y Ä‘á»§",
   },
   is_admin: false,
   is_portable: false,
@@ -105,29 +105,29 @@ const FALLBACK_SNAPSHOT: AppSnapshot = {
   snippets: [
     {
       trigger: "vn",
-      expansion: "Việt Nam",
-      category: "Địa danh",
+      expansion: "Viá»‡t Nam",
+      category: "Äá»‹a danh",
       enabled: true,
       case_sensitive: true,
     },
     {
       trigger: "ko",
-      expansion: "không",
-      category: "Thông dụng",
+      expansion: "khÃ´ng",
+      category: "ThÃ´ng dá»¥ng",
       enabled: true,
       case_sensitive: false,
     },
     {
       trigger: "dc",
-      expansion: "được",
-      category: "Thông dụng",
+      expansion: "Ä‘Æ°á»£c",
+      category: "ThÃ´ng dá»¥ng",
       enabled: true,
       case_sensitive: false,
     },
     {
       trigger: "hnay",
-      expansion: "hôm nay ({{date:DD/MM/YYYY}})",
-      category: "Động (Dynamic)",
+      expansion: "hÃ´m nay ({{date:DD/MM/YYYY}})",
+      category: "Äá»™ng (Dynamic)",
       enabled: true,
       case_sensitive: false,
     },
@@ -424,7 +424,7 @@ export const minkeyApi = {
   async installAvailableUpdate(): Promise<void> {
     if (!isTauri()) {
       throw new Error(
-        "Chế độ xem trước trình duyệt không hỗ trợ cài đặt bản cập nhật."
+        "Cháº¿ Ä‘á»™ xem trÆ°á»›c trÃ¬nh duyá»‡t khÃ´ng há»— trá»£ cÃ i Ä‘áº·t báº£n cáº­p nháº­t."
       );
     }
     await invoke<void>("install_available_update");

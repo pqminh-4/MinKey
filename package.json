@@ -1,9 +1,9 @@
 {
   "name": "minkey",
   "private": true,
-  "version": "0.3.3",
-  "author": "Quốc Minh",
-  "description": "MinKey — Next-Gen Vietnamese IME by Quốc Minh",
+  "version": "0.4.0",
+  "author": "Quá»‘c Minh",
+  "description": "MinKey â€” Next-Gen Vietnamese IME by Quá»‘c Minh",
   "type": "module",
   "scripts": {
     "dev": "vite",
