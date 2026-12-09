@@ -15,6 +15,12 @@ import {
 } from "lucide-react";
 import { minkeyApi } from "../api";
 import { MinKeyLogo } from "../components/ui/MinKeyLogo";
+import {
+  Button,
+  InlineBanner,
+  Keycap,
+  StatusPill,
+} from "../components/ui/Primitives";
 import type {
   AiAssistantConfig,
   AiExecutionResult,
@@ -71,21 +77,35 @@ const API_PROVIDER_LABELS: Record<string, string> = {
   ollama: "Local Ollama",
 };
 
-function applyAiWindowTheme(theme: string) {
-  const normalized = theme === "light" ? "light" : "dark";
+function applyAiWindowAppearance(
+  theme: string,
+  accent?: string,
+  effectivePerf?: string
+) {
+  const normalizedTheme = theme === "light" ? "light" : "dark";
   const root = document.documentElement;
-  root.dataset.theme = normalized;
-  root.classList.toggle("dark", normalized === "dark");
-  root.classList.toggle("light", normalized === "light");
-  try {
-    window.localStorage.setItem("minkey-theme", normalized);
-  } catch {
-    // Ignore storage errors
+  root.dataset.theme = normalizedTheme;
+  root.classList.toggle("dark", normalizedTheme === "dark");
+  root.classList.toggle("light", normalizedTheme === "light");
+  if (accent) {
+    root.dataset.accent =
+      accent === "indigo" ||
+      accent === "emerald" ||
+      accent === "amber" ||
+      accent === "rose"
+        ? accent
+        : "sapphire";
+  }
+  if (effectivePerf) {
+    root.dataset.perf = effectivePerf === "lite" ? "lite" : "quality";
   }
 }
 
 export function AiCommandBarWindow() {
   const [aiCfg, setAiCfg] = useState<AiAssistantConfig | null>(null);
+  const [isLite, setIsLite] = useState(
+    () => document.documentElement.dataset.perf === "lite"
+  );
   const [inputText, setInputText] = useState("");
   const [targetHwnd, setTargetHwnd] = useState(0);
   const [customPrompt, setCustomPrompt] = useState("");
@@ -122,7 +142,12 @@ export function AiCommandBarWindow() {
     void Promise.all([minkeyApi.getSnapshot(), minkeyApi.getAiSession()])
       .then(([snap, sess]) => {
         if (disposed) return;
-        applyAiWindowTheme(snap.ui_theme);
+        applyAiWindowAppearance(
+          snap.ui_theme,
+          snap.ui_accent,
+          snap.effective_performance_mode
+        );
+        setIsLite(snap.effective_performance_mode === "lite");
         setAiCfg(snap.ai);
         setTargetHwnd(sess.target_hwnd);
         if (sess.selected_text) setInputText(sess.selected_text);
@@ -135,13 +160,17 @@ export function AiCommandBarWindow() {
       minkeyApi.onAiSession((sess) => {
         if (disposed) return;
         clearPendingTimers();
-        // Invalidate any in-flight AI response from a previous session!
         requestSeqRef.current += 1;
         void minkeyApi
           .getSnapshot()
           .then((snap) => {
             if (disposed) return;
-            applyAiWindowTheme(snap.ui_theme);
+            applyAiWindowAppearance(
+              snap.ui_theme,
+              snap.ui_accent,
+              snap.effective_performance_mode
+            );
+            setIsLite(snap.effective_performance_mode === "lite");
             setAiCfg(snap.ai);
           })
           .catch(() => {});
@@ -155,9 +184,19 @@ export function AiCommandBarWindow() {
         setLoading(false);
         setDispatchingWeb(false);
       }),
+      minkeyApi.onAppearanceChanged((payload) => {
+        if (!disposed) {
+          applyAiWindowAppearance(
+            payload.ui_theme,
+            payload.ui_accent,
+            payload.effective_performance_mode
+          );
+          setIsLite(payload.effective_performance_mode === "lite");
+        }
+      }),
       minkeyApi.onThemeChanged((theme) => {
         if (!disposed) {
-          applyAiWindowTheme(theme);
+          applyAiWindowAppearance(theme);
         }
       }),
     ]).then((fns) => {
@@ -227,11 +266,9 @@ export function AiCommandBarWindow() {
       setErrorMsg(null);
       const reqSeq = ++requestSeqRef.current;
 
-      // Ensure any just-clicked provider switch has persisted to Rust before running!
       await pendingProviderSwitchRef.current;
       if (reqSeq !== requestSeqRef.current) return;
 
-      // Web Companion Mode (Direct Google / ChatGPT login — zero API key!)
       if (isWebCompanion) {
         setDispatchingWeb(true);
         try {
@@ -255,7 +292,6 @@ export function AiCommandBarWindow() {
         return;
       }
 
-      // Direct Headless Mode (Gemini CLI, Codex CLI, API Key, or Local Ollama)
       setLoading(true);
       setResult(null);
       try {
@@ -361,75 +397,76 @@ export function AiCommandBarWindow() {
   ]);
 
   return (
-    <div className="relative flex h-screen w-screen flex-col overflow-hidden rounded-2xl border border-cyan-400/25 glass-shell text-slate-100 select-none">
-      <div className="pointer-events-none absolute -top-24 left-1/4 h-48 w-64 rounded-full aurora-orb-glow-vi" />
-
-      {/* Draggable Glass Header with Quick Login-Mode Switcher */}
+    <div className="relative flex h-screen w-screen flex-col overflow-hidden rounded-xl app-shell select-none">
+      {/* Spotlight Header */}
       <header
         data-tauri-drag-region
-        className="relative z-10 flex h-11 shrink-0 items-center justify-between gap-2 border-b border-white/10 bg-black/25 px-3.5"
+        className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] app-chrome px-3"
       >
-        <div data-tauri-drag-region className="flex items-center gap-2 shrink-0">
-          <MinKeyLogo
-            size={24}
-            variant="ai"
-            className="drop-shadow-[0_0_10px_rgba(6,182,212,0.45)]"
-          />
-          <span className="text-xs font-semibold text-white">MinKey AI</span>
+        <div
+          data-tauri-drag-region
+          className="flex items-center gap-2 shrink-0"
+        >
+          <MinKeyLogo size={22} variant="ai" lite={isLite} />
+          <span className="text-[13px] font-semibold text-[var(--text-primary)]">
+            MinKey AI
+          </span>
         </div>
 
-        {/* Instant Provider Pills + Active API/Local Badge */}
+        {/* Provider Segmented Strip */}
         <div className="flex items-center gap-1 overflow-x-auto">
           {customApiBadge && (
-            <span className="rounded-lg border border-indigo-400/45 bg-indigo-500/20 px-2 py-1 text-[10px] font-semibold text-indigo-200 shrink-0">
+            <StatusPill tone="accent" className="shrink-0">
               {customApiBadge}
-            </span>
+            </StatusPill>
           )}
-          {QUICK_PROVIDERS.map((p) => {
-            const active = activeProvider === p.id;
-            return (
-              <button
-                key={p.id}
-                type="button"
-                onClick={() => void switchProvider(p.id)}
-                className={`rounded-lg px-2 py-1 text-[10px] font-semibold transition-all cursor-pointer ${
-                  active
-                    ? "bg-cyan-400/20 text-cyan-200 border border-cyan-400/40"
-                    : "text-slate-400 hover:bg-white/5 hover:text-slate-200 border border-transparent"
-                }`}
-              >
-                {p.label}
-              </button>
-            );
-          })}
+          <div className="inline-flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-recessed)] p-0.5">
+            {QUICK_PROVIDERS.map((p) => {
+              const active = activeProvider === p.id;
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => void switchProvider(p.id)}
+                  className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                    active
+                      ? "bg-[var(--bg-surface)] text-[var(--text-primary)] border border-[var(--border-default)] font-semibold"
+                      : "border border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  {p.label}
+                </button>
+              );
+            })}
+          </div>
         </div>
 
         <button
           type="button"
           onClick={() => void minkeyApi.dismissAiBar()}
           aria-label="Đóng thanh AI"
-          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-white/10 hover:text-white cursor-pointer"
+          className="flex h-6.5 w-6.5 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
         >
           <X className="h-3.5 w-3.5" />
         </button>
       </header>
 
       {/* Main Content */}
-      <div className="relative z-10 flex flex-1 flex-col gap-3 overflow-y-auto p-4 select-text">
+      <div className="flex flex-1 flex-col gap-3 overflow-y-auto p-4 select-text">
         {/* Source Text Box */}
         <div>
-          <label className="mb-1 flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-slate-400">
+          <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-[var(--text-muted)]">
             <span>Văn bản nguồn (tự bắt vùng bôi đen)</span>
-            <span className="font-mono text-slate-500">
+            <span className="font-mono tabular-nums">
               {inputText.length} ký tự
             </span>
-          </label>
+          </div>
           <textarea
             rows={2}
             value={inputText}
             onChange={(e) => setInputText(e.target.value)}
             placeholder="Bôi đen câu văn rồi nhấn Ctrl+Shift+Space, hoặc nhập trực tiếp vào đây..."
-            className="w-full resize-none rounded-xl border border-white/12 bg-black/35 px-3 py-2 text-xs text-white placeholder-slate-500 focus:border-cyan-400/60 focus:outline-none"
+            className="control-input w-full resize-none rounded-lg px-3 py-2 text-[12.5px] leading-relaxed"
           />
         </div>
 
@@ -447,17 +484,18 @@ export function AiCommandBarWindow() {
               }
             }}
             placeholder="Hoặc gõ yêu cầu tuỳ chỉnh (vd: Dịch sang tiếng Nhật, viết thành 3 ý)..."
-            className="flex-1 rounded-xl border border-white/12 bg-white/[0.04] px-3 py-2 text-xs text-white placeholder-slate-400 focus:border-indigo-400 focus:outline-none"
+            className="control-input h-9 flex-1 rounded-lg px-3 text-[12.5px]"
           />
-          <button
-            type="button"
+          <Button
+            size="sm"
+            variant="primary"
+            className="h-9 px-3.5"
             disabled={loading || dispatchingWeb || !customPrompt.trim()}
             onClick={submitCustomPrompt}
-            className="btn-cta-primary flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-indigo-500 to-cyan-500 px-3.5 py-2 text-xs font-semibold text-white disabled:opacity-40 cursor-pointer"
           >
             <Send className="h-3.5 w-3.5" />
             <span>Gửi</span>
-          </button>
+          </Button>
         </div>
 
         {/* 1-Tap Quick Action Grid */}
@@ -470,20 +508,23 @@ export function AiCommandBarWindow() {
                   key={item.shortcut}
                   type="button"
                   onClick={() => void runAction(item.action)}
-                  className="group flex items-start justify-between gap-2 rounded-xl border border-white/[0.08] bg-white/[0.03] p-3 text-left transition-all hover:border-cyan-400/40 hover:bg-indigo-500/15 cursor-pointer"
+                  className="surface-card flex items-start justify-between gap-2 rounded-xl p-3 text-left hover:border-[var(--accent-border)] hover:bg-[var(--bg-surface-hover)] transition-colors cursor-pointer"
                 >
                   <div className="flex items-start gap-2.5 min-w-0">
-                    <Icon className="mt-0.5 h-4 w-4 shrink-0 text-cyan-300" />
+                    <Icon
+                      className="mt-0.5 h-4 w-4 shrink-0"
+                      style={{ color: "var(--accent-text)" }}
+                    />
                     <div className="min-w-0">
-                      <div className="text-xs font-semibold text-white">
+                      <div className="text-[12.5px] font-semibold text-[var(--text-primary)] leading-snug">
                         {item.label}
                       </div>
-                      <div className="mt-0.5 text-[10px] text-slate-400 leading-snug">
+                      <div className="mt-0.5 text-[11px] text-[var(--text-secondary)] leading-snug">
                         {item.desc}
                       </div>
                     </div>
                   </div>
-                  <kbd className="kbd-cap shrink-0">{item.shortcut}</kbd>
+                  <Keycap className="shrink-0">{item.shortcut}</Keycap>
                 </button>
               );
             })}
@@ -492,95 +533,104 @@ export function AiCommandBarWindow() {
 
         {/* Web Companion Handoff Card */}
         {webDispatchedPrompt && (
-          <div className="flex flex-1 flex-col gap-3 rounded-xl border border-cyan-400/35 bg-cyan-950/25 p-3.5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-cyan-200">
-                {activeProvider === "chatgpt_web"
-                  ? "✨ Đã mở ChatGPT Web kèm câu lệnh!"
-                  : "✨ Đã mở Gemini Web & chép sẵn câu lệnh vào Clipboard!"}
-              </span>
-              <button
-                type="button"
-                onClick={() => void minkeyApi.focusWebAiWindow(activeProvider)}
-                className="flex items-center gap-1 text-[11px] text-indigo-300 hover:text-cyan-200 cursor-pointer"
+          <div className="surface-card flex flex-1 flex-col gap-3 rounded-xl p-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <span
+                className="text-[12.5px] font-semibold"
+                style={{ color: "var(--accent-text)" }}
               >
-                <ExternalLink className="h-3 w-3" />
+                {activeProvider === "chatgpt_web"
+                  ? "Đã mở ChatGPT Web kèm câu lệnh"
+                  : "Đã mở Gemini Web & chép sẵn câu lệnh vào Clipboard"}
+              </span>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => void minkeyApi.focusWebAiWindow(activeProvider)}
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
                 <span>Hiện cửa sổ Web</span>
-              </button>
+              </Button>
             </div>
 
-            <p className="whitespace-pre-line text-[11px] text-slate-300 leading-relaxed">
+            <p className="whitespace-pre-line text-[12px] text-[var(--text-secondary)] leading-relaxed">
               {activeProvider === "chatgpt_web"
-                ? "1. Xem câu trả lời trong cửa sổ ChatGPT vừa mở và bấm nút Copy.\n2. Bấm nút bên dưới (hoặc nhấn Enter) để MinKey tự dán ngược vào đúng vị trí bạn đang gõ!"
-                : "1. Trong cửa sổ Gemini vừa mở, nhấn Ctrl + V rồi Enter.\n2. Bấm Copy câu trả lời từ Gemini, sau đó bấm nút bên dưới để MinKey dán thẳng vào ứng dụng gốc!"}
+                ? "1. Xem câu trả lời trong cửa sổ ChatGPT vừa mở và bấm nút Copy.\n2. Bấm nút bên dưới (hoặc nhấn Enter) để MinKey tự dán ngược vào đúng vị trí bạn đang gõ."
+                : "1. Trong cửa sổ Gemini vừa mở, nhấn Ctrl + V rồi Enter.\n2. Bấm Copy câu trả lời từ Gemini, sau đó bấm nút bên dưới để MinKey dán thẳng vào ứng dụng gốc."}
             </p>
 
-            <div className="mt-auto flex items-center justify-between gap-2 pt-2 border-t border-white/10">
-              <button
-                type="button"
+            <div className="mt-auto flex items-center justify-between gap-2 pt-2.5 border-t border-[var(--border-subtle)]">
+              <Button
+                size="sm"
+                variant="ghost"
                 onClick={() => setWebDispatchedPrompt(null)}
-                className="rounded-lg px-2.5 py-1 text-[11px] text-slate-400 hover:bg-white/5 hover:text-white cursor-pointer"
               >
                 ← Chọn lệnh khác
-              </button>
+              </Button>
 
-              <button
-                type="button"
+              <Button
+                size="sm"
+                variant="primary"
                 onClick={() => void handleApply()}
-                className="btn-cta-primary flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-indigo-500 to-cyan-500 px-3.5 py-1.5 text-xs font-semibold text-white shadow-[0_0_16px_rgba(6,182,212,0.3)] cursor-pointer"
               >
                 <ClipboardPaste className="h-3.5 w-3.5" />
-                <span>Dán kết quả vừa Copy vào ứng dụng gốc (Enter)</span>
-              </button>
+                <span>Dán kết quả vừa Copy (Enter)</span>
+              </Button>
             </div>
           </div>
         )}
 
         {/* Loading State */}
         {loading && (
-          <div className="flex flex-1 flex-col items-center justify-center gap-2 rounded-xl border border-cyan-400/25 bg-indigo-950/25 py-8">
-            <Loader2 className="h-6 w-6 animate-spin text-cyan-300" />
-            <div className="text-xs font-medium text-cyan-200">
+          <div className="surface-card flex flex-1 flex-col items-center justify-center gap-2 rounded-xl py-8">
+            <Loader2
+              className="h-5 w-5 mk-spinner"
+              style={{ color: "var(--accent-text)" }}
+            />
+            <div className="text-[12.5px] font-medium text-[var(--text-secondary)]">
               Đang gọi {activeProvider} xử lý ngữ cảnh...
             </div>
           </div>
         )}
 
         {/* Error Banner */}
-        {errorMsg && (
-          <div className="rounded-xl border border-rose-400/35 bg-rose-500/15 px-3.5 py-2.5 text-xs text-rose-200 leading-relaxed">
-            {errorMsg}
-          </div>
-        )}
+        {errorMsg && <InlineBanner tone="err">{errorMsg}</InlineBanner>}
 
-        {/* Headless CLI / API Output Preview & Commit Bar */}
+        {/* Headless CLI / API Output Preview */}
         {result && !loading && (
-          <div className="flex flex-1 flex-col gap-2.5 rounded-xl border border-cyan-400/30 bg-black/35 p-3">
-            <div className="flex items-center justify-between text-[10px] text-slate-400">
-              <span className="font-semibold uppercase tracking-wider text-cyan-300">
+          <div className="surface-card flex flex-1 flex-col gap-2.5 rounded-xl p-3.5">
+            <div className="flex items-center justify-between text-[11px]">
+              <span
+                className="font-semibold uppercase tracking-wider"
+                style={{ color: "var(--accent-text)" }}
+              >
                 Kết quả AI ({result.model})
               </span>
-              <span className="font-mono text-emerald-300">
-                ⚡ {result.elapsed_ms} ms
+              <span
+                className="font-mono tabular-nums font-medium"
+                style={{ color: "var(--status-ok)" }}
+              >
+                {result.elapsed_ms} ms
               </span>
             </div>
 
-            <div className="max-h-28 overflow-y-auto whitespace-pre-wrap text-xs text-white leading-relaxed">
+            <div className="max-h-28 overflow-y-auto whitespace-pre-wrap text-[12.5px] text-[var(--text-primary)] leading-relaxed">
               {result.output_text}
             </div>
 
-            <div className="mt-auto flex items-center justify-between gap-2 pt-2 border-t border-white/10">
-              <button
-                type="button"
+            <div className="mt-auto flex items-center justify-between gap-2 pt-2.5 border-t border-[var(--border-subtle)]">
+              <Button
+                size="sm"
+                variant="ghost"
                 onClick={() => setResult(null)}
-                className="rounded-lg px-2.5 py-1 text-[11px] text-slate-400 hover:bg-white/5 hover:text-white cursor-pointer"
               >
                 ← Chọn lệnh khác
-              </button>
+              </Button>
 
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
+                <Button
+                  size="sm"
+                  variant="secondary"
                   onClick={async () => {
                     try {
                       await navigator.clipboard.writeText(result.output_text);
@@ -596,20 +646,22 @@ export function AiCommandBarWindow() {
                       setErrorMsg(`Không thể sao chép: ${String(err)}`);
                     }
                   }}
-                  className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-white/[0.05] px-3 py-1.5 text-xs text-slate-200 hover:bg-white/10 cursor-pointer"
                 >
                   {copied ? (
-                    <Check className="h-3.5 w-3.5 text-emerald-400" />
+                    <Check
+                      className="h-3.5 w-3.5"
+                      style={{ color: "var(--status-ok)" }}
+                    />
                   ) : (
                     <ClipboardCopy className="h-3.5 w-3.5" />
                   )}
                   <span>{copied ? "Đã copy" : "Sao chép"}</span>
-                </button>
+                </Button>
 
-                <button
-                  type="button"
+                <Button
+                  size="sm"
+                  variant="primary"
                   onClick={() => void handleApply()}
-                  className="btn-cta-primary flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-indigo-500 to-cyan-500 px-3.5 py-1.5 text-xs font-semibold text-white shadow-[0_0_16px_rgba(6,182,212,0.3)] cursor-pointer"
                 >
                   <CornerDownLeft className="h-3.5 w-3.5" />
                   <span>
@@ -617,7 +669,7 @@ export function AiCommandBarWindow() {
                       ? "Thay thế tại chỗ (Enter)"
                       : "Copy & Đóng"}
                   </span>
-                </button>
+                </Button>
               </div>
             </div>
           </div>

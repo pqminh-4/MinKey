@@ -6,15 +6,16 @@ import {
   HardDriveDownload,
   Loader2,
   ShieldCheck,
-  Sparkles,
   X,
 } from "lucide-react";
 import { minkeyApi } from "../../api";
 import type { UpdateInfo, UpdateProgressEvent } from "../../types";
 import { MinKeyLogo } from "./MinKeyLogo";
+import { Button, InlineBanner, StatusPill } from "./Primitives";
 
 interface UpdateModalProps {
   open: boolean;
+  lite?: boolean;
   update: UpdateInfo | null;
   progress: UpdateProgressEvent | null;
   onResetProgress: () => void;
@@ -30,6 +31,7 @@ function formatBytes(bytes: number): string {
 
 export function UpdateModal({
   open,
+  lite = false,
   update,
   progress,
   onResetProgress,
@@ -92,196 +94,202 @@ export function UpdateModal({
   return (
     <div
       onClick={() => !installing && onClose()}
-      className="minkey-fade-in fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-md p-4 select-none"
+      className="modal-scrim mk-fade-in fixed inset-0 z-50 flex items-center justify-center p-4 select-none"
     >
       <div
         role="dialog"
         aria-modal="true"
         aria-labelledby="minkey-update-modal-title"
         onClick={(e) => e.stopPropagation()}
-        className="minkey-modal-in relative w-full max-w-lg overflow-hidden rounded-2xl border border-cyan-400/30 glass-shell p-5 shadow-2xl"
+        className="surface-overlay mk-modal-in relative w-full max-w-lg overflow-hidden rounded-xl p-5"
       >
-            {/* Header */}
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-3">
-                <MinKeyLogo
-                  size={44}
-                  className="drop-shadow-[0_4px_16px_rgba(6,182,212,0.45)]"
-                />
-                <div>
-                  <div className="flex items-center gap-2">
-                    <Sparkles className="h-4 w-4 text-cyan-300" />
-                    <h2
-                      id="minkey-update-modal-title"
-                      className="text-sm font-semibold text-white"
-                    >
-                      Đã có phiên bản MinKey mới!
-                    </h2>
-                  </div>
-                  <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-xs">
-                    <span className="rounded-md border border-white/10 bg-white/[0.05] px-2 py-0.5 text-slate-300">
-                      v{update.current_version}
-                    </span>
-                    <ArrowRight className="h-3.5 w-3.5 text-cyan-400" />
-                    <span className="rounded-md border border-cyan-400/40 bg-cyan-500/20 px-2 py-0.5 font-semibold text-cyan-200">
-                      v{update.latest_version}
-                    </span>
-                    {update.is_portable && (
-                      <span className="rounded-md border border-indigo-400/35 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-semibold text-indigo-200">
-                        Portable
-                      </span>
-                    )}
-                  </div>
-                </div>
+        {/* Header */}
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <MinKeyLogo size={40} lite={lite} />
+            <div>
+              <h2
+                id="minkey-update-modal-title"
+                className="text-[15px] font-semibold text-[var(--text-primary)]"
+              >
+                Đã có phiên bản MinKey mới
+              </h2>
+              <div className="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[11.5px]">
+                <StatusPill tone="neutral">v{update.current_version}</StatusPill>
+                <ArrowRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                <StatusPill tone="accent">v{update.latest_version}</StatusPill>
+                {update.is_portable && (
+                  <StatusPill tone="neutral">Portable</StatusPill>
+                )}
               </div>
-
-              {!installing && (
-                <button
-                  type="button"
-                  onClick={onClose}
-                  aria-label="Đóng thông báo cập nhật"
-                  className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-white/10 hover:text-white cursor-pointer"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              )}
             </div>
+          </div>
 
-            {/* Security Badge */}
-            <div className="mt-3.5 flex items-start gap-2 rounded-xl border border-emerald-400/25 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-200 leading-relaxed">
-              <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+          {!installing && (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Đóng thông báo cập nhật"
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
+        </div>
+
+        {/* Security & Portable Info */}
+        <div className="mt-4 space-y-2">
+          <InlineBanner tone="ok">
+            <div className="flex items-start gap-2 text-[12px]">
+              <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0" />
               <span>
-                Bản phát hành chính chủ từ{" "}
-                <strong className="font-semibold">Quốc Minh</strong> · Tự động
-                xác thực chữ ký số mật mã Ed25519 trước khi cài đặt.
+                Bản phát hành chính chủ từ <strong>Quốc Minh</strong> · Tự động
+                xác thực chữ ký mật mã Ed25519 trước khi cài đặt.
               </span>
             </div>
+          </InlineBanner>
 
-            {update.is_portable && (
-              <div className="mt-2.5 flex items-start gap-2 rounded-xl border border-indigo-400/25 bg-indigo-500/10 px-3 py-2 text-[11px] text-indigo-200 leading-relaxed">
-                <HardDriveDownload className="mt-0.5 h-4 w-4 shrink-0 text-indigo-300" />
+          {update.is_portable && (
+            <InlineBanner tone="accent">
+              <div className="flex items-start gap-2 text-[12px]">
+                <HardDriveDownload
+                  className="mt-0.5 h-4 w-4 shrink-0"
+                  style={{ color: "var(--accent-text)" }}
+                />
                 <span>
-                  Chế độ <strong>Portable tự cập nhật</strong>: MinKey sẽ tải
-                  bản Portable v{update.latest_version} vào cùng thư mục hiện
-                  tại, xác thực chữ ký Ed25519, tự thoát, xoá bản cũ và khởi
-                  chạy bản mới.
+                  Chế độ <strong>Portable tự cập nhật</strong>: MinKey tải bản v
+                  {update.latest_version} vào cùng thư mục hiện tại, xác thực
+                  Ed25519 và tự khởi động lại.
                 </span>
               </div>
-            )}
+            </InlineBanner>
+          )}
+        </div>
 
-            {/* Release Notes */}
-            <div className="mt-3.5">
-              <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                Có gì mới trong phiên bản v{update.latest_version}
-              </div>
-              <div className="max-h-44 overflow-y-auto whitespace-pre-wrap rounded-xl border border-white/10 bg-black/30 p-3 text-xs text-slate-200 leading-relaxed select-text">
-                {update.release_notes}
-              </div>
+        {/* Release Notes */}
+        <div className="mt-4">
+          <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+            Ghi chú phát hành v{update.latest_version}
+          </div>
+          <div className="max-h-44 overflow-y-auto whitespace-pre-wrap rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-recessed)] p-3 text-[12.5px] text-[var(--text-secondary)] leading-relaxed select-text">
+            {update.release_notes}
+          </div>
+        </div>
+
+        {/* Progress */}
+        {installing && (
+          <div className="mt-4 space-y-2 rounded-lg border border-[var(--border-default)] bg-[var(--bg-recessed)] p-3">
+            <div className="flex items-center justify-between gap-2 text-[12px]">
+              <span className="flex items-center gap-2 font-medium text-[var(--text-primary)] min-w-0">
+                <Loader2
+                  className="h-3.5 w-3.5 shrink-0 mk-spinner"
+                  style={{ color: "var(--accent-text)" }}
+                />
+                <span className="truncate">
+                  {progress?.stage === "installing"
+                    ? progress.message ??
+                      "Đang cài đặt bản mới và khởi động lại..."
+                    : progress?.stage === "verifying"
+                      ? progress.message ?? "Đang xác thực chữ ký Ed25519..."
+                      : progress?.message ?? "Đang tải gói cập nhật..."}
+                </span>
+              </span>
+              <span className="shrink-0 font-mono text-[11px] tabular-nums text-[var(--text-secondary)]">
+                {progress?.total_bytes
+                  ? `${formatBytes(progress.downloaded_bytes)} / ${formatBytes(progress.total_bytes)} (${Math.round(pct)}%)`
+                  : progress?.downloaded_bytes
+                    ? formatBytes(progress.downloaded_bytes)
+                    : progress?.stage === "installing"
+                      ? "100%"
+                      : "Đang tải..."}
+              </span>
             </div>
-
-            {/* Live Download / Verify / Install Progress Bar */}
-            {installing && (
-              <div className="mt-4 space-y-2 rounded-xl border border-cyan-400/30 bg-indigo-950/30 p-3.5">
-                <div className="flex items-center justify-between gap-2 text-xs">
-                  <span className="flex items-center gap-2 font-medium text-cyan-200 min-w-0">
-                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-cyan-300" />
-                    <span className="truncate">
-                      {progress?.stage === "installing"
-                        ? progress.message ??
-                          "Đang cài đặt bản mới và khởi động lại..."
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-elevated)]">
+              {isIndeterminate ? (
+                <div
+                  className="h-full rounded-full mk-progress-indeterminate"
+                  style={{ backgroundColor: "var(--accent)" }}
+                />
+              ) : (
+                <div
+                  className="h-full rounded-full transition-[width] duration-150"
+                  style={{
+                    backgroundColor: "var(--accent)",
+                    width: `${
+                      progress?.stage === "installing"
+                        ? 100
                         : progress?.stage === "verifying"
-                          ? progress.message ??
-                            "Đang xác thực chữ ký Ed25519..."
-                          : progress?.message ?? "Đang tải gói cập nhật..."}
-                    </span>
-                  </span>
-                  <span className="shrink-0 font-mono text-[11px] text-cyan-300">
-                    {progress?.total_bytes
-                      ? `${formatBytes(progress.downloaded_bytes)} / ${formatBytes(progress.total_bytes)} (${Math.round(pct)}%)`
-                      : progress?.downloaded_bytes
-                        ? formatBytes(progress.downloaded_bytes)
-                        : progress?.stage === "installing"
-                          ? "100%"
-                          : "Đang tải..."}
-                  </span>
-                </div>
-                <div className="h-2 w-full overflow-hidden rounded-full bg-white/10">
-                  {isIndeterminate ? (
-                    <div className="h-full rounded-full bg-gradient-to-r from-indigo-500 via-cyan-400 to-emerald-400 progress-indeterminate" />
-                  ) : (
-                    <div
-                      className="h-full rounded-full bg-gradient-to-r from-indigo-500 via-cyan-400 to-emerald-400 transition-all duration-150"
-                      style={{
-                        width: `${
-                          progress?.stage === "installing"
-                            ? 100
-                            : progress?.stage === "verifying"
-                              ? 99
-                              : Math.max(4, pct)
-                        }%`,
-                      }}
-                    />
-                  )}
-                </div>
-              </div>
-            )}
+                          ? 99
+                          : Math.max(4, pct)
+                    }%`,
+                  }}
+                />
+              )}
+            </div>
+          </div>
+        )}
 
-            {/* Error Notice + Manual Fallback */}
-            {errorMsg && (
-              <div className="mt-3.5 space-y-2 rounded-xl border border-rose-400/35 bg-rose-500/15 p-3 text-xs text-rose-200 leading-relaxed">
-                <div>{errorMsg}</div>
-                <button
-                  type="button"
+        {errorMsg && (
+          <div className="mt-3.5">
+            <InlineBanner
+              tone="err"
+              rightSlot={
+                <Button
+                  size="sm"
+                  variant="secondary"
                   onClick={() => void minkeyApi.openReleasesPage()}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/10 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-white/20 cursor-pointer"
                 >
                   <ExternalLink className="h-3.5 w-3.5" />
-                  <span>Mở trang GitHub Releases để tải thủ công</span>
-                </button>
-              </div>
-            )}
+                  <span>Tải thủ công</span>
+                </Button>
+              }
+            >
+              {errorMsg}
+            </InlineBanner>
+          </div>
+        )}
 
-            {/* Footer Action Buttons */}
-            <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-white/10 pt-3.5">
-              <button
-                type="button"
-                disabled={installing}
-                onClick={() => onSkipVersion(update.latest_version)}
-                className="rounded-lg px-2.5 py-1.5 text-[11px] text-slate-400 hover:bg-white/5 hover:text-slate-200 disabled:opacity-40 cursor-pointer"
-              >
-                Bỏ qua bản này
-              </button>
+        {/* Footer */}
+        <div className="mt-5 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3.5">
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={installing}
+            onClick={() => onSkipVersion(update.latest_version)}
+          >
+            Bỏ qua bản này
+          </Button>
 
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={installing}
-                  onClick={onClose}
-                  className="rounded-xl border border-white/12 bg-white/[0.04] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/10 disabled:opacity-40 cursor-pointer"
-                >
-                  Để sau
-                </button>
-                <button
-                  type="button"
-                  disabled={installing}
-                  onClick={() => void handleInstallNow()}
-                  className="btn-cta-primary flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-indigo-500 to-cyan-500 px-4 py-2 text-xs font-semibold text-white shadow-[0_0_20px_rgba(6,182,212,0.35)] hover:opacity-95 disabled:opacity-50 cursor-pointer"
-                >
-                  {installing ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <Download className="h-3.5 w-3.5" />
-                  )}
-                  <span>
-                    {installing
-                      ? "Đang cập nhật..."
-                      : update.is_portable
-                        ? "Cập nhật Portable & Mở lại ngay"
-                        : "Cập nhật & Khởi động lại ngay"}
-                  </span>
-                </button>
-              </div>
-            </div>
+          <div className="flex items-center gap-2">
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={installing}
+              onClick={onClose}
+            >
+              Để sau
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={installing}
+              onClick={() => void handleInstallNow()}
+            >
+              {installing ? (
+                <Loader2 className="h-3.5 w-3.5 mk-spinner" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              <span>
+                {installing
+                  ? "Đang cập nhật..."
+                  : update.is_portable
+                    ? "Cập nhật Portable ngay"
+                    : "Cập nhật & Mở lại ngay"}
+              </span>
+            </Button>
+          </div>
+        </div>
       </div>
     </div>
   );

@@ -519,3 +519,42 @@ fn test_fullscreen_productivity_apps_not_bypassed_and_bypass_reason_sync() {
         }
     )));
 }
+
+#[test]
+fn test_hud_styled_light_and_lite_modes_and_hardware_probe() {
+    use minkey_platform_win::{HudVisualStyle, detect_hardware_profile, render_hud_styled};
+
+    let hw = detect_hardware_profile();
+    assert!(hw.logical_cpus >= 1);
+    assert!(hw.recommended_mode == "quality" || hw.recommended_mode == "lite");
+    assert!(!hw.recommendation_reason.is_empty());
+
+    let dark_quality = render_hud_styled(
+        true,
+        minkey_core::InputMethod::Telex,
+        96,
+        HudVisualStyle {
+            light_theme: false,
+            accent_id: 0,
+            lite_mode: false,
+        },
+    );
+    let light_lite = render_hud_styled(
+        true,
+        minkey_core::InputMethod::Telex,
+        96,
+        HudVisualStyle {
+            light_theme: true,
+            accent_id: 2,
+            lite_mode: true,
+        },
+    );
+    assert_eq!(dark_quality.pixels.len(), (dark_quality.width * dark_quality.height) as usize);
+    assert_eq!(light_lite.pixels.len(), (light_lite.width * light_lite.height) as usize);
+    assert_ne!(
+        dark_quality.pixels, light_lite.pixels,
+        "Light/Lite HUD must render distinct pixels from Dark/Quality HUD"
+    );
+    // Lite mode has zero outer shadow outside the card corner `(0, 0)`
+    assert_eq!(light_lite.pixels[0] >> 24, 0);
+}

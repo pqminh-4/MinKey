@@ -1,6 +1,7 @@
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { minkeyApi } from "./api";
 import { AppShell } from "./components/layout/AppShell";
+import { Button } from "./components/ui/Primitives";
 import { OverviewPage } from "./pages/OverviewPage";
 import {
   pushLiveTelemetry,
@@ -12,8 +13,10 @@ import type {
   EngineConfig,
   InputMethod,
   NavTabId,
+  PerformanceMode,
   PlatformSettings,
   SnippetEntry,
+  UiAccent,
   UpdateInfo,
   UpdateProgressEvent,
 } from "./types";
@@ -40,6 +43,11 @@ const ToolkitProfilesPage = lazy(() =>
     default: m.ToolkitProfilesPage,
   }))
 );
+const SystemAppearancePage = lazy(() =>
+  import("./pages/SystemAppearancePage").then((m) => ({
+    default: m.SystemAppearancePage,
+  }))
+);
 const CommandPalette = lazy(() =>
   import("./components/layout/CommandPalette").then((m) => ({
     default: m.CommandPalette,
@@ -51,16 +59,34 @@ const UpdateModal = lazy(() =>
   }))
 );
 
-function applyDocumentTheme(theme: string) {
-  const normalized = theme === "light" ? "light" : "dark";
+export function applyDocumentAppearance(
+  theme: string,
+  accent: string,
+  effectivePerf: string
+) {
+  const normalizedTheme = theme === "light" ? "light" : "dark";
+  const normalizedAccent =
+    accent === "indigo" ||
+    accent === "emerald" ||
+    accent === "amber" ||
+    accent === "rose"
+      ? accent
+      : "sapphire";
+  const normalizedPerf = effectivePerf === "lite" ? "lite" : "quality";
+
   const root = document.documentElement;
-  root.dataset.theme = normalized;
-  root.classList.toggle("dark", normalized === "dark");
-  root.classList.toggle("light", normalized === "light");
+  root.dataset.theme = normalizedTheme;
+  root.dataset.accent = normalizedAccent;
+  root.dataset.perf = normalizedPerf;
+  root.classList.toggle("dark", normalizedTheme === "dark");
+  root.classList.toggle("light", normalizedTheme === "light");
+
   try {
-    window.localStorage.setItem("minkey-theme", normalized);
+    window.localStorage.setItem("minkey-theme", normalizedTheme);
+    window.localStorage.setItem("minkey-accent", normalizedAccent);
+    window.localStorage.setItem("minkey-perf", normalizedPerf);
   } catch {
-    // Ignore storage quota / restriction errors
+    // Ignore storage restriction errors
   }
 }
 
@@ -69,7 +95,11 @@ function readBootstrapSnapshot(): AppSnapshot | null {
   const boot = window.__MINKEY_BOOTSTRAP__;
   if (boot && typeof boot === "object" && boot.engine && boot.platform) {
     delete window.__MINKEY_BOOTSTRAP__;
-    applyDocumentTheme(boot.ui_theme);
+    applyDocumentAppearance(
+      boot.ui_theme,
+      boot.ui_accent,
+      boot.effective_performance_mode
+    );
     setInitialLatencyUs(boot.last_latency_us);
     return boot;
   }
@@ -116,8 +146,6 @@ export function App() {
   const signalDashboardReady = useCallback(() => {
     if (readySignaledRef.current) return;
     readySignaledRef.current = true;
-    // Wait one browser animation frame so the painted DOM is committed to the WebView2 swapchain
-    // BEFORE Rust reveals the window — guarantees ZERO blank/white Acrylic frame!
     window.requestAnimationFrame(() => {
       void minkeyApi.dashboardReady().catch(() => {});
     });
@@ -132,7 +160,11 @@ export function App() {
       setSnapshot(snap);
       setInitialLatencyUs(snap.last_latency_us);
       setPendingUpdate(snap.pending_update);
-      applyDocumentTheme(snap.ui_theme);
+      applyDocumentAppearance(
+        snap.ui_theme,
+        snap.ui_accent,
+        snap.effective_performance_mode
+      );
       if (snap.open_update_modal_requested && snap.pending_update) {
         setPaletteOpen(false);
         setUpdateProgress(null);
@@ -153,7 +185,6 @@ export function App() {
     }
   }, [bootSnap, loadInitialSnapshot, signalDashboardReady]);
 
-  // Refresh lightweight snapshot (<1ms, zero icon I/O) once whenever Dashboard wakes from Smart Suspend
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
@@ -168,7 +199,11 @@ export function App() {
             if (disposed || seq !== snapshotSeqRef.current) return;
             setSnapshot(snap);
             setPendingUpdate(snap.pending_update);
-            applyDocumentTheme(snap.ui_theme);
+            applyDocumentAppearance(
+              snap.ui_theme,
+              snap.ui_accent,
+              snap.effective_performance_mode
+            );
             if (snap.open_update_modal_requested && snap.pending_update) {
               setPaletteOpen(false);
               setUpdateProgress(null);
@@ -188,7 +223,6 @@ export function App() {
     };
   }, []);
 
-  // Listen to background Rust updater events (available update, Tray Balloon click, download progress)
   useEffect(() => {
     let disposed = false;
     const unlisteners: Array<() => void> = [];
@@ -240,11 +274,18 @@ export function App() {
 
   useEffect(() => {
     if (snapshot) {
-      applyDocumentTheme(snapshot.ui_theme);
+      applyDocumentAppearance(
+        snapshot.ui_theme,
+        snapshot.ui_accent,
+        snapshot.effective_performance_mode
+      );
     }
-  }, [snapshot?.ui_theme]);
+  }, [
+    snapshot?.ui_theme,
+    snapshot?.ui_accent,
+    snapshot?.effective_performance_mode,
+  ]);
 
-  // Subscribe to real-time Win32 Hook & App Watcher events (only emitted by Rust while Dashboard is visible!)
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
@@ -276,7 +317,6 @@ export function App() {
               : prev
           );
         } else if (ev.type === "foreground_app_changed") {
-          // Zero-IPC in-place update of `recent_apps` (eliminates full `getSnapshot()` round-trips on Alt+Tab!)
           if (ev.exe_name && !isSelfExeName(ev.exe_name)) {
             const { type: _kind, ...appInfo } = ev;
             setSnapshot((prev) => {
@@ -292,7 +332,6 @@ export function App() {
             });
           }
         } else if (ev.type === "engine_state_updated") {
-          // Push keystroke telemetry into external store: ZERO root App/tab re-renders!
           pushLiveTelemetry(ev.word_surface, ev.breakdown, ev.latency_us);
         } else if (ev.type === "bypass_state_changed") {
           setSnapshot((prev) =>
@@ -334,7 +373,6 @@ export function App() {
     };
   }, []);
 
-  // Global Ctrl+K Command Palette shortcut inside the Dashboard (blocked while UpdateModal is open!)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (updateModalOpen) return;
@@ -359,22 +397,61 @@ export function App() {
     }
   }, [commitSnapshot, snapshot]);
 
-  const handleToggleTheme = useCallback(async () => {
+  const handleUpdatePreferences = useCallback(
+    async (patch: {
+      eco_ram_mode?: boolean;
+      ui_theme?: string;
+      ui_accent?: UiAccent | string;
+      performance_mode?: PerformanceMode | string;
+    }) => {
+      if (!snapshot) return;
+      const prevTheme = snapshot.ui_theme;
+      const prevAccent = snapshot.ui_accent;
+      const prevEffPerf = snapshot.effective_performance_mode;
+
+      const nextEco = patch.eco_ram_mode ?? snapshot.eco_ram_mode;
+      const nextTheme = patch.ui_theme ?? snapshot.ui_theme;
+      const nextAccent = patch.ui_accent ?? snapshot.ui_accent;
+      const nextPerf = patch.performance_mode ?? snapshot.performance_mode;
+      const optimisticEffPerf =
+        nextPerf === "lite"
+          ? "lite"
+          : nextPerf === "quality"
+            ? "quality"
+            : snapshot.hardware_profile.recommended_mode === "lite"
+              ? "lite"
+              : "quality";
+
+      applyDocumentAppearance(nextTheme, nextAccent, optimisticEffPerf);
+      try {
+        const next = await minkeyApi.setAppPreferences(
+          nextEco,
+          nextTheme,
+          nextAccent,
+          nextPerf
+        );
+        commitSnapshot(next);
+      } catch (err) {
+        applyDocumentAppearance(prevTheme, prevAccent, prevEffPerf);
+        setErrorBanner(String(err));
+      }
+    },
+    [commitSnapshot, snapshot]
+  );
+
+  const handleToggleTheme = useCallback(() => {
     if (!snapshot) return;
-    const prevTheme = snapshot.ui_theme;
-    const nextTheme = prevTheme === "light" ? "dark" : "light";
-    applyDocumentTheme(nextTheme);
-    try {
-      const next = await minkeyApi.setAppPreferences(
-        snapshot.eco_ram_mode,
-        nextTheme
-      );
-      commitSnapshot(next);
-    } catch (err) {
-      applyDocumentTheme(prevTheme);
-      setErrorBanner(String(err));
-    }
-  }, [commitSnapshot, snapshot]);
+    void handleUpdatePreferences({
+      ui_theme: snapshot.ui_theme === "light" ? "dark" : "light",
+    });
+  }, [handleUpdatePreferences, snapshot]);
+
+  const handleChangePerformanceMode = useCallback(
+    (mode: PerformanceMode) => {
+      void handleUpdatePreferences({ performance_mode: mode });
+    },
+    [handleUpdatePreferences]
+  );
 
   const handleUpdateEngine = useCallback(
     async (cfg: EngineConfig) => {
@@ -484,31 +561,39 @@ export function App() {
 
   if (!snapshot) {
     return (
-      <div className="flex h-screen w-screen flex-col items-center justify-center gap-3 glass-shell rounded-2xl p-6 text-center">
+      <div className="flex h-screen w-screen flex-col items-center justify-center gap-3 app-shell rounded-xl p-6 text-center">
         {bootError ? (
           <>
-            <div className="text-xs font-semibold text-rose-300">
+            <div
+              className="text-[13px] font-semibold"
+              style={{ color: "var(--status-err)" }}
+            >
               Không thể khởi tạo dữ liệu từ MinKey Engine
             </div>
-            <div className="max-w-md text-[11px] text-slate-400">
+            <div className="max-w-md text-[12px] text-[var(--text-secondary)]">
               {bootError}
             </div>
-            <button
-              type="button"
+            <Button
+              variant="primary"
+              size="sm"
               onClick={() => void loadInitialSnapshot()}
-              className="btn-cta-primary rounded-xl bg-gradient-to-r from-indigo-500 to-cyan-500 px-4 py-1.5 text-xs font-semibold text-white cursor-pointer"
             >
               Thử lại
-            </button>
+            </Button>
           </>
         ) : (
-          <div className="text-xs font-mono text-cyan-300 animate-pulse">
+          <div
+            className="text-[12.5px] font-mono"
+            style={{ color: "var(--accent-text)" }}
+          >
             Đang khởi tạo MinKey Engine...
           </div>
         )}
       </div>
     );
   }
+
+  const isLite = snapshot.effective_performance_mode === "lite";
 
   return (
     <>
@@ -526,7 +611,8 @@ export function App() {
           setUpdateModalOpen(true);
         }}
         onToggleVi={() => void handleToggleVi()}
-        onToggleTheme={() => void handleToggleTheme()}
+        onToggleTheme={handleToggleTheme}
+        onChangePerformanceMode={handleChangePerformanceMode}
         onSwitchProfile={(id) => void handleSwitchProfile(id)}
       >
         {activeTab === "overview" && (
@@ -575,6 +661,13 @@ export function App() {
             <ToolkitProfilesPage
               snapshot={snapshot}
               onSnapshotUpdated={commitSnapshot}
+            />
+          )}
+          {activeTab === "settings" && (
+            <SystemAppearancePage
+              snapshot={snapshot}
+              onUpdatePreferences={handleUpdatePreferences}
+              onSnapshotUpdated={commitSnapshot}
               onUpdateFound={(info) => {
                 setPendingUpdate(info);
                 setPaletteOpen(false);
@@ -591,6 +684,7 @@ export function App() {
         <Suspense fallback={null}>
           <UpdateModal
             open={updateModalOpen}
+            lite={isLite}
             update={pendingUpdate}
             progress={updateProgress}
             onResetProgress={() => setUpdateProgress(null)}
@@ -608,7 +702,8 @@ export function App() {
             snapshot={snapshot}
             onNavigate={setActiveTab}
             onToggleVietnamese={() => void handleToggleVi()}
-            onToggleTheme={() => void handleToggleTheme()}
+            onToggleTheme={handleToggleTheme}
+            onChangePerformanceMode={handleChangePerformanceMode}
             onSelectMethod={handleSelectMethod}
             onReinstallHook={() => void handleReinstallHook()}
             onQuit={() => minkeyApi.quitApp()}

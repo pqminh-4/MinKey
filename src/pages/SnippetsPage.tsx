@@ -12,10 +12,15 @@ import {
 } from "lucide-react";
 import { minkeyApi } from "../api";
 import {
-  GlassCard,
-  GlassToggle,
-  SectionHeader,
-} from "../components/ui/GlassPrimitives";
+  Button,
+  CheckboxField,
+  InlineBanner,
+  PageHeader,
+  SettingGroup,
+  SurfaceCard,
+  Switch,
+  SwitchRow,
+} from "../components/ui/Primitives";
 import type { AppSnapshot, EngineConfig, SnippetEntry } from "../types";
 
 interface SnippetsPageProps {
@@ -178,7 +183,7 @@ export function SnippetsPage({
         await navigator.clipboard.writeText(raw);
         copied = true;
       } catch {
-        // Non-fatal: file download already succeeded
+        // Non-fatal
       }
       flashToast(
         copied
@@ -224,7 +229,7 @@ export function SnippetsPage({
         const file = e.dataTransfer.files?.[0];
         void handleFileSelected(file);
       }}
-      className="space-y-6"
+      className="space-y-5"
     >
       <input
         ref={fileInputRef}
@@ -238,63 +243,63 @@ export function SnippetsPage({
         }}
       />
 
-      <SectionHeader
-        title="Dynamic Snippets Studio (Gõ tắt Thế hệ mới)"
-        subtitle="Hỗ trợ kéo-thả file ukmacro.txt từ UniKey/EVKey, chèn biến động {{clipboard}}, {{date}} và đặt con trỏ {{cursor}}."
+      <PageHeader
+        title="Dynamic Snippets Studio"
+        subtitle="Kéo-thả file ukmacro.txt từ UniKey/EVKey, hỗ trợ biến {{clipboard}}, {{date}} và đặt con trỏ {{cursor}}."
         rightSlot={
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              size="sm"
+              variant="secondary"
               onClick={() => fileInputRef.current?.click()}
-              className="flex items-center gap-1.5 rounded-xl border border-cyan-400/35 bg-cyan-500/15 px-3 py-1.5 text-xs font-medium text-cyan-200 hover:bg-cyan-500/25 transition-colors cursor-pointer"
             >
               <FileUp className="h-3.5 w-3.5" />
-              <span>Chọn file .txt UniKey</span>
-            </button>
-            <button
-              type="button"
+              <span>Nhập .txt UniKey</span>
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
               onClick={() => setShowUnikeyModal(!showUnikeyModal)}
-              className="flex items-center gap-1.5 rounded-xl border border-white/12 bg-white/[0.04] px-3 py-1.5 text-xs text-slate-200 hover:bg-white/10 transition-colors cursor-pointer"
             >
-              <Upload className="h-3.5 w-3.5 text-indigo-400" />
+              <Upload className="h-3.5 w-3.5" />
               <span>Dán bảng mã</span>
-            </button>
-            <button
-              type="button"
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
               onClick={() => void handleExportUnikeyFile()}
-              className="flex items-center gap-1.5 rounded-xl border border-white/12 bg-white/[0.04] px-3 py-1.5 text-xs text-slate-200 hover:bg-white/10 transition-colors cursor-pointer"
             >
-              <Download className="h-3.5 w-3.5 text-emerald-400" />
-              <span>Xuất file UniKey</span>
-            </button>
+              <Download className="h-3.5 w-3.5" />
+              <span>Xuất file</span>
+            </Button>
           </div>
         }
       />
 
       {dragOver && (
-        <div className="rounded-2xl border-2 border-dashed border-cyan-400 bg-cyan-500/15 p-6 text-center text-xs font-semibold text-cyan-200">
+        <div
+          className="rounded-xl border-2 border-dashed p-5 text-center text-[12.5px] font-semibold"
+          style={{
+            borderColor: "var(--accent)",
+            backgroundColor: "var(--accent-soft)",
+            color: "var(--accent-text)",
+          }}
+        >
           Thả file bảng gõ tắt (.txt) của UniKey hoặc EVKey vào đây để nhập tự
-          động!
+          động
         </div>
       )}
 
       {statusToast && (
-        <div
-          className={`rounded-xl border px-4 py-2.5 text-xs font-medium ${
-            statusToast.ok
-              ? "border-emerald-400/30 bg-emerald-500/15 text-emerald-200"
-              : "border-rose-400/35 bg-rose-500/15 text-rose-200"
-          }`}
-        >
+        <InlineBanner tone={statusToast.ok ? "ok" : "err"}>
           {statusToast.text}
-        </div>
+        </InlineBanner>
       )}
 
       {showUnikeyModal && (
-        <GlassCard className="space-y-3 border-cyan-400/30">
-          <div className="text-xs font-semibold text-cyan-200">
-            Dán nội dung file bảng gõ tắt UniKey / EVKey (định dạng
-            từ_tắt:nội_dung)
+        <SurfaceCard className="space-y-3">
+          <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+            Dán nội dung bảng gõ tắt UniKey / EVKey (định dạng từ_tắt:nội_dung)
           </div>
           <textarea
             rows={4}
@@ -303,29 +308,29 @@ export function SnippetsPage({
             placeholder={
               ";DO NOT DELETE THIS LINE*** version=1 ***\ntphcm:Thành phố Hồ Chí Minh\nchxh:Cộng hoà Xã hội Chủ nghĩa Việt Nam"
             }
-            className="w-full rounded-xl border border-white/12 bg-black/40 p-3 font-mono text-xs text-white placeholder-slate-500 focus:border-cyan-400 focus:outline-none"
+            className="control-input w-full rounded-lg p-3 font-mono text-[12px]"
           />
           <div className="flex justify-end gap-2">
-            <button
-              type="button"
+            <Button
+              size="sm"
+              variant="ghost"
               onClick={() => setShowUnikeyModal(false)}
-              className="rounded-lg px-3 py-1.5 text-xs text-slate-400 hover:text-white cursor-pointer"
             >
               Huỷ
-            </button>
-            <button
-              type="button"
+            </Button>
+            <Button
+              size="sm"
+              variant="primary"
               onClick={() => void importUnikeyRawContent(unikeyText)}
-              className="btn-cta-primary rounded-lg bg-gradient-to-r from-indigo-500 to-cyan-500 px-4 py-1.5 text-xs font-semibold text-white cursor-pointer"
             >
               Nhập ngay vào MinKey
-            </button>
+            </Button>
           </div>
-        </GlassCard>
+        </SurfaceCard>
       )}
 
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        <GlassToggle
+      <SettingGroup>
+        <SwitchRow
           checked={engine.snippets_enabled}
           onChange={(next) =>
             onUpdateEngine({ ...engine, snippets_enabled: next })
@@ -333,7 +338,7 @@ export function SnippetsPage({
           label="Kích hoạt Gõ tắt Động"
           description="Tự bung khi nhấn Space, Enter hoặc dấu câu."
         />
-        <GlassToggle
+        <SwitchRow
           checked={engine.snippets_in_english_mode}
           onChange={(next) =>
             onUpdateEngine({ ...engine, snippets_in_english_mode: next })
@@ -341,34 +346,33 @@ export function SnippetsPage({
           label="Cho phép Gõ tắt cả ở chế độ Tiếng Anh (EN)"
           description="Hữu ích cho mẫu email hoặc code snippet dùng chung."
         />
-      </div>
+      </SettingGroup>
 
       {/* Add / Edit Snippet Composer */}
-      <GlassCard className="space-y-4">
+      <SurfaceCard className="space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <Sparkles className="h-4 w-4 text-cyan-400" />
-            <h3 className="text-sm font-semibold text-white">
+            <Sparkles
+              className="h-4 w-4"
+              style={{ color: "var(--accent-text)" }}
+            />
+            <h2 className="text-[13px] font-semibold text-[var(--text-primary)]">
               {editingOriginalTrigger
                 ? `Đang chỉnh sửa mẫu "${editingOriginalTrigger}"`
-                : "Tạo hoặc Cập nhật Mẫu Gõ tắt"}
-            </h3>
+                : "Tạo hoặc cập nhật mẫu gõ tắt"}
+            </h2>
           </div>
           {editingOriginalTrigger && (
-            <button
-              type="button"
-              onClick={resetComposer}
-              className="flex items-center gap-1 rounded-lg border border-white/12 bg-white/[0.04] px-2.5 py-1 text-[11px] text-slate-300 hover:bg-white/10 hover:text-white cursor-pointer"
-            >
-              <X className="h-3 w-3" />
+            <Button size="sm" variant="ghost" onClick={resetComposer}>
+              <X className="h-3.5 w-3.5" />
               <span>Huỷ sửa</span>
-            </button>
+            </Button>
           )}
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <div>
-            <label className="block text-[11px] text-slate-400 mb-1">
+            <label className="block text-[11.5px] font-medium text-[var(--text-muted)] mb-1">
               Từ viết tắt (Trigger)
             </label>
             <input
@@ -376,11 +380,11 @@ export function SnippetsPage({
               value={trigger}
               onChange={(e) => setTrigger(e.target.value)}
               placeholder="Ví dụ: mail, paste, sig"
-              className="w-full rounded-xl border border-white/12 bg-black/35 px-3 py-2 font-mono text-xs text-white placeholder-slate-500 focus:border-cyan-400 focus:outline-none"
+              className="control-input h-9 w-full rounded-lg px-3 font-mono text-[12.5px]"
             />
           </div>
           <div>
-            <label className="block text-[11px] text-slate-400 mb-1">
+            <label className="block text-[11.5px] font-medium text-[var(--text-muted)] mb-1">
               Nhóm phân loại
             </label>
             <input
@@ -388,35 +392,31 @@ export function SnippetsPage({
               value={category}
               onChange={(e) => setCategory(e.target.value)}
               placeholder="Công việc / Email / Code"
-              className="w-full rounded-xl border border-white/12 bg-black/35 px-3 py-2 text-xs text-white placeholder-slate-500 focus:border-cyan-400 focus:outline-none"
+              className="control-input h-9 w-full rounded-lg px-3 text-[12.5px]"
             />
           </div>
-          <div className="flex items-end">
-            <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer pb-2">
-              <input
-                type="checkbox"
-                checked={caseSensitive}
-                onChange={(e) => setCaseSensitive(e.target.checked)}
-                className="rounded border-white/20 bg-slate-900 text-cyan-500"
-              />
-              <span>Phân biệt chính xác HOA/thường</span>
-            </label>
+          <div className="flex items-end pb-2">
+            <CheckboxField
+              checked={caseSensitive}
+              onChange={setCaseSensitive}
+              label="Phân biệt chính xác HOA/thường"
+            />
           </div>
         </div>
 
         <div>
-          <label className="block text-[11px] text-slate-400 mb-1">
-            Nội dung bung ra (Chèn nhanh biến động bên dưới)
+          <label className="block text-[11.5px] font-medium text-[var(--text-muted)] mb-1">
+            Nội dung bung ra
           </label>
           <textarea
             rows={2}
             value={expansion}
             onChange={(e) => setExpansion(e.target.value)}
             placeholder="Ví dụ: Kính gửi {{cursor}}, liên kết: {{clipboard}} ({{date}})"
-            className="w-full rounded-xl border border-white/12 bg-black/35 px-3.5 py-2.5 text-xs text-white placeholder-slate-500 focus:border-cyan-400 focus:outline-none"
+            className="control-input w-full rounded-lg px-3 py-2 text-[12.5px]"
           />
 
-          <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-1.5">
               {VARIABLE_TOKENS.map((v) => (
                 <button
@@ -424,120 +424,124 @@ export function SnippetsPage({
                   type="button"
                   title={v.desc}
                   onClick={() => setExpansion((prev) => `${prev}${v.token}`)}
-                  className="rounded-lg border border-indigo-400/25 bg-indigo-500/10 px-2 py-1 font-mono text-[11px] text-indigo-200 hover:bg-indigo-500/25 transition-colors cursor-pointer"
+                  className="rounded-md border border-[var(--border-default)] bg-[var(--bg-recessed)] px-2 py-1 font-mono text-[11px] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
                 >
                   + {v.token}
                 </button>
               ))}
             </div>
 
-            <button
-              type="button"
+            <Button
+              variant="primary"
+              size="sm"
               disabled={saving || !trigger.trim() || !expansion.trim()}
               onClick={() => void handleSave()}
-              className="btn-cta-primary flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-indigo-500 to-cyan-500 px-4 py-2 text-xs font-semibold text-white shadow-[0_0_16px_rgba(6,182,212,0.3)] hover:opacity-95 disabled:opacity-45 transition-opacity cursor-pointer"
             >
               <Plus className="h-3.5 w-3.5" />
-              <span>{editingOriginalTrigger ? "Cập nhật Snippet" : "Lưu Snippet"}</span>
-            </button>
+              <span>
+                {editingOriginalTrigger ? "Cập nhật Snippet" : "Lưu Snippet"}
+              </span>
+            </Button>
           </div>
         </div>
-      </GlassCard>
+      </SurfaceCard>
 
       {/* Snippet Table */}
-      <GlassCard className="space-y-3">
-        <div className="flex items-center justify-between gap-3">
-          <h3 className="text-sm font-semibold text-white">
-            Danh sách Mẫu Gõ tắt ({filtered.length})
-          </h3>
+      <SurfaceCard className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h2 className="text-[13px] font-semibold text-[var(--text-primary)]">
+            Danh sách mẫu gõ tắt ({filtered.length})
+          </h2>
           <div className="relative w-60">
-            <Search className="absolute left-3 top-2 h-3.5 w-3.5 text-slate-400" />
+            <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[var(--text-muted)]" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Tìm từ tắt hoặc nội dung..."
-              className="w-full rounded-lg border border-white/10 bg-black/30 pl-8 pr-3 py-1.5 text-xs text-white placeholder-slate-500 focus:border-cyan-400 focus:outline-none"
+              className="control-input h-8 w-full rounded-lg pl-8 pr-3 text-[12px]"
             />
           </div>
         </div>
 
-        <div className="space-y-2">
-          {filtered.map((item, idx) => (
-            <div
-              key={`${item.trigger}-${idx}`}
-              className={`flex items-center justify-between gap-4 rounded-xl border border-white/[0.06] bg-white/[0.02] px-4 py-2.5 transition-opacity ${
-                item.enabled ? "opacity-100" : "opacity-55"
-              }`}
-            >
-              <div className="flex items-center gap-3 min-w-0">
-                <button
-                  type="button"
-                  onClick={() =>
-                    void onUpsertSnippet({ ...item, enabled: !item.enabled }).catch(
-                      (err) => flashToast(String(err), false)
-                    )
-                  }
-                  title={item.enabled ? "Tạm tắt mẫu này" : "Bật lại mẫu này"}
-                  aria-label={`Bật hoặc tắt gõ tắt ${item.trigger}`}
-                  className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors cursor-pointer ${
-                    item.enabled
-                      ? "bg-gradient-to-r from-indigo-500 to-cyan-500 border-cyan-300/40"
-                      : "toggle-track-off"
-                  }`}
-                >
-                  <span
-                    className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-sm transition-transform ${
-                      item.enabled ? "translate-x-4" : "translate-x-0.5"
-                    }`}
+        <div className="rounded-xl border border-[var(--border-subtle)] divide-y divide-[var(--border-subtle)] overflow-hidden">
+          {filtered.length === 0 ? (
+            <div className="py-8 text-center text-[12.5px] text-[var(--text-muted)]">
+              Chưa có mẫu gõ tắt phù hợp.
+            </div>
+          ) : (
+            filtered.map((item, idx) => (
+              <div
+                key={`${item.trigger}-${idx}`}
+                className={`perf-list-item flex items-center justify-between gap-3 px-3.5 py-2.5 hover:bg-[var(--bg-surface-hover)] transition-colors ${
+                  item.enabled ? "opacity-100" : "opacity-55"
+                }`}
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <Switch
+                    size="sm"
+                    checked={item.enabled}
+                    ariaLabel={`Bật hoặc tắt gõ tắt ${item.trigger}`}
+                    onChange={(next) =>
+                      void onUpsertSnippet({ ...item, enabled: next }).catch(
+                        (err) => flashToast(String(err), false)
+                      )
+                    }
                   />
-                </button>
-                <span className="rounded-lg border border-cyan-400/30 bg-cyan-500/10 px-2.5 py-1 font-mono text-xs font-bold text-cyan-300 shrink-0">
-                  {item.trigger}
-                </span>
-                <div className="min-w-0">
-                  <div className="truncate text-xs text-slate-100">
-                    {item.expansion}
-                  </div>
-                  <div className="text-[10px] text-slate-500">
-                    {item.category || "Mặc định"} ·{" "}
-                    {item.case_sensitive
-                      ? "Khớp chính xác HOA/thường"
-                      : "Tự đồng bộ HOA/thường"}
+                  <span
+                    className="rounded-md border px-2 py-0.5 font-mono text-[12px] font-semibold shrink-0"
+                    style={{
+                      backgroundColor: "var(--accent-soft)",
+                      borderColor: "var(--accent-border)",
+                      color: "var(--accent-text)",
+                    }}
+                  >
+                    {item.trigger}
+                  </span>
+                  <div className="min-w-0">
+                    <div className="truncate text-[12.5px] text-[var(--text-primary)]">
+                      {item.expansion}
+                    </div>
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      {item.category || "Mặc định"} ·{" "}
+                      {item.case_sensitive
+                        ? "Khớp chính xác HOA/thường"
+                        : "Tự đồng bộ HOA/thường"}
+                    </div>
                   </div>
                 </div>
-              </div>
 
-              <div className="flex items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setTrigger(item.trigger);
-                    setExpansion(item.expansion);
-                    setCategory(item.category);
-                    setCaseSensitive(item.case_sensitive);
-                    setEditingOriginalTrigger(item.trigger);
-                    setEditingOriginalCaseSensitive(item.case_sensitive);
-                    setEditingEnabled(item.enabled);
-                  }}
-                  title="Chỉnh sửa"
-                  className="rounded-lg p-1.5 text-slate-400 hover:bg-white/10 hover:text-white transition-colors cursor-pointer"
-                >
-                  <Pencil className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleDelete(item.trigger)}
-                  title="Xoá"
-                  className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-500/15 hover:text-rose-300 transition-colors cursor-pointer"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTrigger(item.trigger);
+                      setExpansion(item.expansion);
+                      setCategory(item.category);
+                      setCaseSensitive(item.case_sensitive);
+                      setEditingOriginalTrigger(item.trigger);
+                      setEditingOriginalCaseSensitive(item.case_sensitive);
+                      setEditingEnabled(item.enabled);
+                    }}
+                    title="Chỉnh sửa"
+                    className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDelete(item.trigger)}
+                    title="Xoá"
+                    className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--status-err-bg)] hover:text-[var(--status-err)] transition-colors cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
               </div>
-            </div>
-          ))}
+            ))
+          )}
         </div>
-      </GlassCard>
+      </SurfaceCard>
     </div>
   );
 }

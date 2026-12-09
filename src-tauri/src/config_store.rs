@@ -67,6 +67,36 @@ fn default_true() -> bool {
     true
 }
 
+fn default_ui_accent() -> String {
+    "sapphire".to_string()
+}
+
+fn default_performance_mode() -> String {
+    "auto".to_string()
+}
+
+pub fn normalize_ui_theme(theme: &str) -> String {
+    if theme == "light" {
+        "light".to_string()
+    } else {
+        "dark".to_string()
+    }
+}
+
+pub fn normalize_ui_accent(accent: &str) -> String {
+    match accent {
+        "sapphire" | "indigo" | "emerald" | "amber" | "rose" => accent.to_string(),
+        _ => "sapphire".to_string(),
+    }
+}
+
+pub fn normalize_performance_mode(mode: &str) -> String {
+    match mode {
+        "auto" | "quality" | "lite" => mode.to_string(),
+        _ => "auto".to_string(),
+    }
+}
+
 /// Root persistent store written atomically to `%APPDATA%\MinKey\minkey_profiles.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -77,6 +107,12 @@ pub struct PersistentStore {
     pub eco_ram_mode: bool,
     /// UI theme (`"dark"` | `"light"`).
     pub ui_theme: String,
+    /// UI accent palette (`"sapphire"` | `"indigo"` | `"emerald"` | `"amber"` | `"rose"`).
+    #[serde(default = "default_ui_accent")]
+    pub ui_accent: String,
+    /// Visual & runtime performance profile (`"auto"` | `"quality"` | `"lite"`).
+    #[serde(default = "default_performance_mode")]
+    pub performance_mode: String,
     /// When Windows auto-starts MinKey (`--minimized`), keep Dashboard hidden in System Tray.
     #[serde(default = "default_true")]
     pub start_minimized_to_tray: bool,
@@ -126,6 +162,8 @@ impl Default for PersistentStore {
             active_profile_id: "default".to_string(),
             eco_ram_mode: false,
             ui_theme: "dark".to_string(),
+            ui_accent: default_ui_accent(),
+            performance_mode: default_performance_mode(),
             start_minimized_to_tray: true,
             auto_elevate_admin: true,
             auto_check_updates: true,
@@ -163,9 +201,9 @@ impl PersistentStore {
                     {
                         parsed.active_profile_id = parsed.profiles[0].id.clone();
                     }
-                    if parsed.ui_theme != "light" {
-                        parsed.ui_theme = "dark".to_string();
-                    }
+                    parsed.ui_theme = normalize_ui_theme(&parsed.ui_theme);
+                    parsed.ui_accent = normalize_ui_accent(&parsed.ui_accent);
+                    parsed.performance_mode = normalize_performance_mode(&parsed.performance_mode);
                     return parsed;
                 }
                 // Never silently wipe a corrupted/unparseable user config: preserve a `.bak` copy first!
@@ -285,6 +323,9 @@ mod tests {
         assert!(loaded.start_minimized_to_tray);
         assert!(loaded.auto_elevate_admin);
         assert!(loaded.auto_check_updates);
+        assert_eq!(loaded.ui_theme, "dark");
+        assert_eq!(loaded.ui_accent, "sapphire");
+        assert_eq!(loaded.performance_mode, "auto");
         assert_eq!(loaded.skipped_update_version, None);
 
         // 2. Corrupted JSON must be backed up as `.corrupt.*.bak` before restoring defaults

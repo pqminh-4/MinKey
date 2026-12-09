@@ -45,11 +45,20 @@ pub struct RenderedHudFrame {
     pub pixels: Vec<u32>,
 }
 
+#[derive(Hash, PartialEq, Eq, Clone, Copy, Debug, Default)]
+pub struct HudVisualStyle {
+    pub light_theme: bool,
+    /// `0=sapphire, 1=indigo, 2=emerald, 3=amber, 4=rose`
+    pub accent_id: u8,
+    pub lite_mode: bool,
+}
+
 #[derive(Hash, PartialEq, Eq, Clone, Copy)]
 struct HudCacheKey {
     vi: bool,
     method_discriminant: u8,
     dpi: i32,
+    style: HudVisualStyle,
 }
 
 static HUD_SURFACE_CACHE: OnceLock<Mutex<HashMap<HudCacheKey, RenderedHudFrame>>> = OnceLock::new();
@@ -280,10 +289,23 @@ unsafe extern "system" fn hud_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_HUD_SHOW => {
+            let is_lite = GLOBAL_HUD_CTX
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().map(|c| c.state.hud_visual_prefs().0))
+                .unwrap_or(false);
             unsafe {
-                present_animated_frame(hwnd, 200, 4);
-                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                let _ = SetTimer(hwnd, HUD_TIMER_ID, 15, None);
+                let _ = KillTimer(hwnd, HUD_TIMER_ID);
+                if is_lite {
+                    // Low-spec fast path: single instant frame, ZERO 60fps animation timer!
+                    present_animated_frame(hwnd, 255, 0);
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    let _ = SetTimer(hwnd, HUD_TIMER_ID, 850, None);
+                } else {
+                    present_animated_frame(hwnd, 200, 4);
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    let _ = SetTimer(hwnd, HUD_TIMER_ID, 15, None);
+                }
             }
             LRESULT(0)
         }
@@ -302,6 +324,20 @@ unsafe extern "system" fn hud_wnd_proc(
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == HUD_TIMER_ID => {
+            let is_lite = GLOBAL_HUD_CTX
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().map(|c| c.state.hud_visual_prefs().0))
+                .unwrap_or(false);
+
+            if is_lite {
+                unsafe {
+                    let _ = KillTimer(hwnd, HUD_TIMER_ID);
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                return LRESULT(0);
+            }
+
             let elapsed_ms = GLOBAL_HUD_CTX
                 .read()
                 .ok()
@@ -351,11 +387,22 @@ unsafe extern "system" fn hud_wnd_proc(
 }
 
 unsafe fn present_animated_frame(hwnd: HWND, master_alpha: u8, y_offset_96dpi: i32) {
-    let Some((vi, method, base_x, base_y)) = GLOBAL_HUD_CTX.read().ok().and_then(|g| {
+    let Some((vi, method, base_x, base_y, style)) = GLOBAL_HUD_CTX.read().ok().and_then(|g| {
         let c = g.as_ref()?;
         let cfg = c.state.engine_config();
         let (x, y) = unpack_xy(c.target_xy.load(Ordering::Relaxed));
-        Some((cfg.vietnamese_enabled, cfg.input_method, x, y))
+        let (lite_mode, light_theme, accent_id) = c.state.hud_visual_prefs();
+        Some((
+            cfg.vietnamese_enabled,
+            cfg.input_method,
+            x,
+            y,
+            HudVisualStyle {
+                light_theme,
+                accent_id,
+                lite_mode,
+            },
+        ))
     }) else {
         return;
     };
@@ -364,7 +411,7 @@ unsafe fn present_animated_frame(hwnd: HWND, master_alpha: u8, y_offset_96dpi: i
     let scale = (dpi as f32 / 96.0).clamp(1.0, 2.5);
     let y_offset = ((y_offset_96dpi as f32) * scale).round() as i32;
     let screen_dc = unsafe { GetDC(None) };
-    let frame = render_or_get_cached_hud(vi, method, dpi);
+    let frame = render_or_get_cached_hud(vi, method, dpi, style);
 
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -447,12 +494,18 @@ fn method_id(m: InputMethod) -> u8 {
     }
 }
 
-/// Renders (or fetches from memory cache) a 4x supersampled Spatial Glass HUD frame for `dpi`.
-pub fn render_or_get_cached_hud(vi: bool, method: InputMethod, dpi: i32) -> RenderedHudFrame {
+/// Renders (or fetches from memory cache) a HUD frame for `dpi` and visual style.
+pub fn render_or_get_cached_hud(
+    vi: bool,
+    method: InputMethod,
+    dpi: i32,
+    style: HudVisualStyle,
+) -> RenderedHudFrame {
     let key = HudCacheKey {
         vi,
         method_discriminant: method_id(method),
         dpi,
+        style,
     };
     let cache = HUD_SURFACE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
@@ -461,50 +514,114 @@ pub fn render_or_get_cached_hud(vi: bool, method: InputMethod, dpi: i32) -> Rend
         return hit.clone();
     }
 
-    let rendered = render_spatial_glass_hud(vi, method, dpi);
+    let rendered = render_hud_styled(vi, method, dpi, style);
     if let Ok(mut guard) = cache.lock() {
+        // Bound cache growth if user cycles many accents/themes
+        if guard.len() > 64 {
+            guard.clear();
+        }
         guard.insert(key, rendered.clone());
     }
     rendered
 }
 
-/// Full 4x Supersampled Spatial Glass HUD synthesizer (16 subpixel samples/pixel + TrueType typography).
+struct HudAccentPalette {
+    primary: (f32, f32, f32),
+    highlight: (f32, f32, f32),
+    sub_dark: (f32, f32, f32),
+    sub_light: (f32, f32, f32),
+}
+
+/// Accent RGB palette for the 5 MinKey accents.
+fn accent_palette(accent_id: u8) -> HudAccentPalette {
+    match accent_id {
+        1 => HudAccentPalette {
+            // Indigo Linear
+            primary: (99.0, 102.0, 241.0),
+            highlight: (129.0, 140.0, 248.0),
+            sub_dark: (165.0, 180.0, 252.0),
+            sub_light: (79.0, 70.0, 229.0),
+        },
+        2 => HudAccentPalette {
+            // Emerald Jade
+            primary: (16.0, 185.0, 129.0),
+            highlight: (52.0, 211.0, 153.0),
+            sub_dark: (110.0, 231.0, 183.0),
+            sub_light: (5.0, 150.0, 105.0),
+        },
+        3 => HudAccentPalette {
+            // Warm Amber
+            primary: (217.0, 119.0, 6.0),
+            highlight: (245.0, 158.0, 11.0),
+            sub_dark: (252.0, 211.0, 77.0),
+            sub_light: (180.0, 83.0, 9.0),
+        },
+        4 => HudAccentPalette {
+            // Coral Rose
+            primary: (225.0, 29.0, 72.0),
+            highlight: (244.0, 63.0, 94.0),
+            sub_dark: (253.0, 164.0, 175.0),
+            sub_light: (190.0, 18.0, 60.0),
+        },
+        _ => HudAccentPalette {
+            // Sapphire Fluent (default)
+            primary: (37.0, 99.0, 235.0),
+            highlight: (59.0, 130.0, 246.0),
+            sub_dark: (147.0, 197.0, 253.0),
+            sub_light: (37.0, 99.0, 235.0),
+        },
+    }
+}
+
+/// Backwards-compatible default Dark Quality HUD renderer.
 pub fn render_spatial_glass_hud(vi: bool, method: InputMethod, dpi: i32) -> RenderedHudFrame {
+    render_hud_styled(vi, method, dpi, HudVisualStyle::default())
+}
+
+/// Renders the Fluent Modern Floating Caret HUD synced with Dark/Light theme, Accent, and Lite performance mode.
+pub fn render_hud_styled(
+    vi: bool,
+    method: InputMethod,
+    dpi: i32,
+    style: HudVisualStyle,
+) -> RenderedHudFrame {
     let scale = (dpi as f32 / 96.0).clamp(1.0, 2.5);
     let w = ((BASE_HUD_W as f32) * scale).round() as usize;
     let h = ((BASE_HUD_H as f32) * scale).round() as usize;
 
-    // 1. Render 4x supersampled TrueType luminance masks (separate masks for White title/monogram & Accent subtitle)
-    const SS: usize = 4;
-    let sw = w * SS;
-    let sh = h * SS;
-    let s = scale * (SS as f32);
+    // Lite mode uses 2x SSAA (4x faster raster) vs 4x SSAA in Quality mode.
+    let ss: usize = if style.lite_mode { 2 } else { 4 };
+    let sw = w * ss;
+    let sh = h * ss;
+    let s = scale * (ss as f32);
 
     let (primary_mask, sub_mask) = unsafe { rasterize_truetype_masks(sw, sh, s, vi, method) };
 
-    // 2. Evaluate 4x4 subpixel SDF Spatial Glass shader + shadow + glowing gem + specular rim + text masks
     let mut pixels = vec![0u32; w * h];
 
-    // Logical geometry in 96-DPI units (multiplied by `scale` for target DPI):
-    // Card bounds: 150 x 42 centered horizontally, slightly above vertical center for drop shadow room
     let card_cx = (BASE_HUD_W as f32) * 0.5 * scale;
     let card_cy = ((BASE_HUD_H as f32) * 0.5 - 2.0) * scale;
     let card_hw = 75.0 * scale;
     let card_hh = 20.5 * scale;
-    let card_r = 13.5 * scale;
+    let card_r = 12.5 * scale;
 
-    // Left Glowing Keycap Gem: 28x28 rounded squircle (`r = 8.5`) with 7px left inset from card edge
-    // Card left = `91 - 75 = 16`, so `16 + 7 + 14 = 37`!
     let gem_cx = 37.0 * scale;
     let gem_cy = card_cy;
     let gem_hw = 14.0 * scale;
     let gem_hh = 14.0 * scale;
-    let gem_r = 8.5 * scale;
+    let gem_r = 8.0 * scale;
 
-    // Status dot before subtitle: radius `2.5` at `(62.5, card_cy + 8.0)`
     let dot_cx = 62.5 * scale;
     let dot_cy = card_cy + 8.2 * scale;
-    let dot_r = 2.5 * scale;
+    let dot_r = 2.4 * scale;
+    let gem_text_split_x = 54.0 * scale;
+
+    let HudAccentPalette {
+        primary: (acc_r1, acc_g1, acc_b1),
+        highlight: (acc_r2, acc_g2, acc_b2),
+        sub_dark: sub_vi_dark,
+        sub_light: sub_vi_light,
+    } = accent_palette(style.accent_id);
 
     for py in 0..h {
         for px in 0..w {
@@ -513,10 +630,10 @@ pub fn render_spatial_glass_hud(vi: bool, method: InputMethod, dpi: i32) -> Rend
             let mut sum_pb = 0.0_f32;
             let mut sum_a = 0.0_f32;
 
-            for sy in 0..SS {
-                for sx in 0..SS {
-                    let fx = px as f32 + (sx as f32 + 0.5) / (SS as f32);
-                    let fy = py as f32 + (sy as f32 + 0.5) / (SS as f32);
+            for sy in 0..ss {
+                for sx in 0..ss {
+                    let fx = px as f32 + (sx as f32 + 0.5) / (ss as f32);
+                    let fy = py as f32 + (sy as f32 + 0.5) / (ss as f32);
 
                     let mut pr = 0.0_f32;
                     let mut pg = 0.0_f32;
@@ -525,136 +642,146 @@ pub fn render_spatial_glass_hud(vi: bool, method: InputMethod, dpi: i32) -> Rend
 
                     let card_d = sdf_round_rect(fx - card_cx, fy - card_cy, card_hw, card_hh, card_r);
 
-                    // Layer A: Seamless Gaussian ambient drop shadow + Aurora outer glow (zero internal step!)
-                    let shadow_d = sdf_round_rect(
-                        fx - card_cx,
-                        fy - (card_cy + 3.0 * scale),
-                        card_hw - 1.5 * scale,
-                        card_hh - 1.5 * scale,
-                        card_r,
-                    );
-                    let norm = (shadow_d.max(0.0)) / (7.5 * scale);
-                    if norm < 2.2 {
-                        let sh_alpha = (-norm * norm * 2.1).exp() * (1.0 - (norm / 2.2).powi(2)).max(0.0) * 0.36;
-                        blend_over(&mut pr, &mut pg, &mut pb, &mut pa, 4.0, 7.0, 18.0, sh_alpha);
-                    }
-
-                    if vi && card_d > 0.0 {
-                        let glow_norm = ((fx - gem_cx).hypot(fy - gem_cy) / (26.0 * scale)).max(0.0);
-                        if glow_norm < 1.8 {
-                            let aura = (-glow_norm * glow_norm * 2.0).exp() * 0.14;
-                            blend_over(&mut pr, &mut pg, &mut pb, &mut pa, 14.0, 185.0, 242.0, aura);
+                    // Layer A: Subtle ambient elevation shadow (Quality mode only; skipped in Lite mode!)
+                    if !style.lite_mode {
+                        let shadow_d = sdf_round_rect(
+                            fx - card_cx,
+                            fy - (card_cy + 3.0 * scale),
+                            card_hw - 1.5 * scale,
+                            card_hh - 1.5 * scale,
+                            card_r,
+                        );
+                        let norm = (shadow_d.max(0.0)) / (7.5 * scale);
+                        if norm < 2.1 {
+                            let strength = if style.light_theme { 0.16 } else { 0.34 };
+                            let sh_alpha = (-norm * norm * 2.2).exp()
+                                * (1.0 - (norm / 2.1).powi(2)).max(0.0)
+                                * strength;
+                            blend_over(&mut pr, &mut pg, &mut pb, &mut pa, 8.0, 12.0, 22.0, sh_alpha);
                         }
                     }
 
-                    // Layer B: Spatial Frosted Obsidian-Sapphire Glass Card
+                    // Layer B: Fluent Modern Card Surface (Obsidian Graphite Dark / Porcelain Light)
                     if card_d <= 0.0 {
-                        let u = ((fx - (card_cx - card_hw)) / (2.0 * card_hw)).clamp(0.0, 1.0);
                         let v = ((fy - (card_cy - card_hh)) / (2.0 * card_hh)).clamp(0.0, 1.0);
+                        let (br, bg, bb, ba) = if style.light_theme {
+                            if style.lite_mode {
+                                (255.0, 255.0, 255.0, 1.0)
+                            } else {
+                                (
+                                    255.0 - 5.0 * v,
+                                    255.0 - 4.0 * v,
+                                    255.0 - 2.0 * v,
+                                    0.97,
+                                )
+                            }
+                        } else if style.lite_mode {
+                            (23.0, 28.0, 38.0, 1.0)
+                        } else {
+                            (
+                                24.0 * (1.0 - v) + 17.0 * v,
+                                29.0 * (1.0 - v) + 21.0 * v,
+                                39.0 * (1.0 - v) + 30.0 * v,
+                                0.96,
+                            )
+                        };
+                        blend_over(&mut pr, &mut pg, &mut pb, &mut pa, br, bg, bb, ba);
 
-                        // Rich dark glass base
-                        let mut br = 13.0 * (1.0 - v) + 8.0 * v;
-                        let mut bg = 19.0 * (1.0 - v) + 12.0 * v;
-                        let mut bb = 34.0 * (1.0 - v) + 23.0 * v;
-
-                        // Internal Aurora radial ambient bloom behind the left gem in VI mode
-                        if vi {
-                            let gd = (fx - gem_cx).hypot(fy - gem_cy) / (46.0 * scale);
-                            let bloom = (1.0 - gd).clamp(0.0, 1.0).powi(2) * 0.32;
-                            br += 28.0 * bloom;
-                            bg += 110.0 * bloom;
-                            bb += 175.0 * bloom;
-                        }
-
-                        // Subtle diagonal top-left specular glass sheen
-                        let sheen = (1.0 - (v * 1.45 + u * 0.35)).clamp(0.0, 1.0) * 0.08;
-                        br = br + (255.0 - br) * sheen;
-                        bg = bg + (255.0 - bg) * sheen;
-                        bb = bb + (255.0 - bb) * sheen;
-
-                        blend_over(&mut pr, &mut pg, &mut pb, &mut pa, br, bg, bb, 0.94);
-
-                        // Layer C: Machined 1.15px Specular Rim Bezel (bright top light catch, soft bottom rim)
-                        let border_w = 1.15 * scale;
+                        // Layer C: Crisp 1px Hairline Border
+                        let border_w = 1.05 * scale;
                         if card_d > -border_w {
                             let rim_t = ((card_d + border_w) / border_w).clamp(0.0, 1.0);
-                            let top_light = (1.0 - v * 0.85).clamp(0.18, 1.0);
-                            let (rr, rg, rb, ra) = if vi {
-                                // Ice-Cyan top-left -> Soft Lavender-Indigo right
-                                let r = 145.0 * (1.0 - u) + 129.0 * u;
-                                let g = 242.0 * (1.0 - u) + 140.0 * u;
-                                let b = 255.0 * (1.0 - u) + 248.0 * u;
-                                (r, g, b, 0.72 * top_light * rim_t)
+                            let (rr, rg, rb, ra) = if style.light_theme {
+                                if vi {
+                                    (acc_r1, acc_g1, acc_b1, 0.32 * rim_t)
+                                } else {
+                                    (15.0, 23.0, 42.0, 0.14 * rim_t)
+                                }
+                            } else if vi {
+                                (acc_r2, acc_g2, acc_b2, 0.42 * rim_t)
                             } else {
-                                (226.0, 232.0, 240.0, 0.36 * top_light * rim_t)
+                                (255.0, 255.0, 255.0, 0.14 * rim_t)
                             };
                             blend_over(&mut pr, &mut pg, &mut pb, &mut pa, rr, rg, rb, ra);
                         }
 
-                        // Layer D: Left Glowing Keycap Gem (`28x28` squircle)
+                        // Layer D: Left Squircle Badge (`V` accent / `E` neutral)
                         let gem_d = sdf_round_rect(fx - gem_cx, fy - gem_cy, gem_hw, gem_hh, gem_r);
                         if gem_d <= 0.0 {
-                            let gu = ((fx - (gem_cx - gem_hw)) / (2.0 * gem_hw)).clamp(0.0, 1.0);
                             let gv = ((fy - (gem_cy - gem_hh)) / (2.0 * gem_hh)).clamp(0.0, 1.0);
-                            let gt = (gu * 0.55 + gv * 0.45).clamp(0.0, 1.0);
-
                             let (mut gr, mut gg, mut gb) = if vi {
-                                // Vibrant Royal Indigo (#4F46E5) -> Electric Cyan (#06B6D4)
-                                (
-                                    79.0 * (1.0 - gt) + 6.0 * gt,
-                                    70.0 * (1.0 - gt) + 182.0 * gt,
-                                    229.0 * (1.0 - gt) + 212.0 * gt,
-                                )
+                                if style.lite_mode {
+                                    (acc_r1, acc_g1, acc_b1)
+                                } else {
+                                    (
+                                        acc_r2 * (1.0 - gv) + acc_r1 * gv,
+                                        acc_g2 * (1.0 - gv) + acc_g1 * gv,
+                                        acc_b2 * (1.0 - gv) + acc_b1 * gv,
+                                    )
+                                }
+                            } else if style.light_theme {
+                                (226.0, 232.0, 240.0)
                             } else {
-                                // Brushed Graphite Slate (#475569 -> #1E293B)
-                                (
-                                    71.0 * (1.0 - gt) + 30.0 * gt,
-                                    85.0 * (1.0 - gt) + 41.0 * gt,
-                                    105.0 * (1.0 - gt) + 59.0 * gt,
-                                )
+                                (51.0, 60.0, 76.0)
                             };
 
-                            // 1px inner top highlight on the gem
-                            if gem_d > -scale {
-                                let hl = (1.0 - gv).clamp(0.1, 1.0) * 0.42;
-                                gr = gr + (255.0 - gr) * hl;
-                                gg = gg + (255.0 - gg) * hl;
-                                gb = gb + (255.0 - gb) * hl;
+                            if !style.lite_mode && gem_d > -scale && vi {
+                                let hl = (1.0 - gv).clamp(0.08, 1.0) * 0.28;
+                                gr += (255.0 - gr) * hl;
+                                gg += (255.0 - gg) * hl;
+                                gb += (255.0 - gb) * hl;
                             }
 
-                            blend_over(&mut pr, &mut pg, &mut pb, &mut pa, gr, gg, gb, 0.98);
+                            blend_over(&mut pr, &mut pg, &mut pb, &mut pa, gr, gg, gb, 1.0);
                         }
 
-                        // Layer E: Glowing Status Indicator Dot
+                        // Layer E: Crisp Status Dot
                         let dd = (fx - dot_cx).hypot(fy - dot_cy) - dot_r;
                         if dd <= 0.0 {
                             let (dr, dg, db) = if vi {
-                                (52.0, 211.0, 153.0) // Vivid Emerald (#34D399)
+                                (16.0, 185.0, 129.0) // Clean Emerald
+                            } else if style.light_theme {
+                                (148.0, 163.0, 184.0)
                             } else {
-                                (148.0, 163.0, 184.0) // Muted Slate
+                                (108.0, 119.0, 139.0)
                             };
                             blend_over(&mut pr, &mut pg, &mut pb, &mut pa, dr, dg, db, 1.0);
-                        } else if vi && dd < 2.5 * scale {
-                            let glow = (1.0 - dd / (2.5 * scale)).powi(2) * 0.35;
-                            blend_over(&mut pr, &mut pg, &mut pb, &mut pa, 52.0, 211.0, 153.0, glow);
                         }
                     }
 
-                    // Layer F: Composite 4x TrueType Primary Text (Pure Crisp White) & Subtitle Text
-                    let s_idx = (py * SS + sy) * sw + (px * SS + sx);
+                    // Layer F: TrueType Text Masks (gem monogram vs title & subtitle)
+                    let s_idx = (py * ss + sy) * sw + (px * ss + sx);
                     let m_pri = f32::from(primary_mask[s_idx]) / 255.0;
                     if m_pri > 0.004 {
-                        blend_over(&mut pr, &mut pg, &mut pb, &mut pa, 248.0, 250.0, 252.0, m_pri);
+                        let (tr, tg, tb) = if fx < gem_text_split_x {
+                            // Gem monogram (`V`/`E`)
+                            if !vi && style.light_theme {
+                                (30.0, 41.0, 59.0)
+                            } else {
+                                (255.0, 255.0, 255.0)
+                            }
+                        } else if style.light_theme {
+                            (17.0, 24.0, 39.0)
+                        } else {
+                            (243.0, 245.0, 248.0)
+                        };
+                        blend_over(&mut pr, &mut pg, &mut pb, &mut pa, tr, tg, tb, m_pri);
                     }
 
                     let m_sub = f32::from(sub_mask[s_idx]) / 255.0;
                     if m_sub > 0.004 {
                         let (sr, sg, sb) = if vi {
-                            (125.0, 211.0, 252.0) // Sky-Cyan (#7DD3FC)
+                            if style.light_theme {
+                                sub_vi_light
+                            } else {
+                                sub_vi_dark
+                            }
+                        } else if style.light_theme {
+                            (100.0, 116.0, 139.0)
                         } else {
-                            (148.0, 163.0, 184.0) // Cool Slate (#94A3B8)
+                            (155.0, 166.0, 184.0)
                         };
-                        blend_over(&mut pr, &mut pg, &mut pb, &mut pa, sr, sg, sb, m_sub * 0.95);
+                        blend_over(&mut pr, &mut pg, &mut pb, &mut pa, sr, sg, sb, m_sub * 0.96);
                     }
 
                     sum_pr += pr;
@@ -664,7 +791,7 @@ pub fn render_spatial_glass_hud(vi: bool, method: InputMethod, dpi: i32) -> Rend
                 }
             }
 
-            let inv = 1.0 / ((SS * SS) as f32);
+            let inv = 1.0 / ((ss * ss) as f32);
             let out_a = ((sum_a * inv) * 255.0).round().clamp(0.0, 255.0) as u32;
             let out_r = ((sum_pr * inv) * 255.0).round().clamp(0.0, 255.0) as u32;
             let out_g = ((sum_pg * inv) * 255.0).round().clamp(0.0, 255.0) as u32;

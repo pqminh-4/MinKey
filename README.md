@@ -53,10 +53,11 @@ Nhấn **`Ctrl + Shift + Space`** ở bất kỳ ứng dụng nào để thêm d
   <img src="docs/assets/ai-command-bar-preview.png" alt="MinKey AI Command Bar" width="580" />
 </p>
 
-### 4. Siêu nhẹ, Mở Tức Thì & Tự Bảo Vệ Bộ Gõ 24/7 (`v0.3.3`)
-- **Smart WebView2 Suspend & Mở từ System Tray tức thì (<0.1s, không màn hình trống)**: Khi ẩn cửa sổ về khay hệ thống, MinKey tự đóng băng WebView2 bằng API `TrySuspend()` + `SetMemoryUsageTargetLevel(LOW)` và ngắt 100% IPC nền (CPU = 0%, giảm 60–80% RAM), giữ nguyên hiệu ứng kính mờ Acrylic không gọi lặp. Chế độ **Eco RAM** và lần mở đầu dùng `Bootstrap Injection` + `Ready-to-Show` + tách chunk lazy giúp xoá hoàn toàn hiện tượng cửa sổ trống 2–3 giây.
-- **Sửa triệt để lỗi mất gõ tiếng Việt sau `Win+L` / UAC / Sleep & Watchdog tự phục hồi Hook**: Tự động chữa lành bit phím bổ trợ bị kẹt (`PHYS_MOD_MASK`) sau khi rơi `WM_KEYUP` trên Secure Desktop, tách chuột khỏi luồng hook sang Raw Input bất đồng bộ (`WM_INPUT`), tự động phát hiện và cài lại `WH_KEYBOARD_LL` khi Windows âm thầm gỡ hook hoặc sau mở khoá/Sleep, kèm nút **"Làm mới bộ gõ"** 1 chạm dưới System Tray và Dashboard.
-- **Tự khởi động ẩn quyền Administrator (`--minimized`) & Tự động cập nhật Ed25519**: Đăng ký Task Scheduler 2.0 COM (`MinKeyAutoStart_<SID>`) không hỏi UAC, dọn sạch mục trùng lặp `HKCU\...\Run`, và tự cập nhật OTA có xác thực chữ ký mật mã Ed25519 cho cả bản NSIS/MSI lẫn Portable.
+### 4. Giao diện Fluent Modern, Chế độ Máy cấu hình yếu & Tự Bảo Vệ Bộ Gõ 24/7 (`v0.4.0`)
+- **Giao diện Fluent Modern / Linear-style (Dark & Light + 5 màu nhấn Accent)**: Hệ thống Design Tokens chuẩn hóa cho chế độ Tối (*Obsidian Graphite*) và Sáng (*Porcelain Studio*), hỗ trợ chọn 5 màu nhấn (Sapphire, Indigo, Emerald, Amber, Rose) đồng bộ xuyên suốt Dashboard, AI Command Bar, Command Palette, Update Modal và Floating Caret HUD.
+- **Chế độ Hiệu năng 3 mức (`Tự động` / `Đẹp đầy đủ` / `Siêu nhẹ cho Máy yếu`)**: Tự nhận diện RAM, luồng CPU, Windows 10/11, hiệu ứng OS & RDP để tối ưu tức thì. Chế độ **Đẹp đầy đủ** ưu tiên **Windows 11 Mica** mượt mà; chế độ **Siêu nhẹ (Lite)** tắt 100% DWM blur (nền đặc 60fps khi kéo cửa sổ), tắt toàn bộ animation/shadow (0ms), chuyển Floating HUD sang vẽ 1-frame không timer 60fps, hạ mức RAM WebView2 và ngắt IPC soi phím khi không gõ Sandbox — kèm nút chuyển nhanh 1 chạm ngay trên thanh tiêu đề.
+- **Smart WebView2 Suspend & Mở từ System Tray tức thì (<0.1s, không màn hình trống)**: Khi ẩn cửa sổ về khay hệ thống, MinKey tự đóng băng WebView2 bằng API `TrySuspend()` + `SetMemoryUsageTargetLevel(LOW)` và ngắt 100% IPC nền (CPU = 0%, giảm 60–80% RAM). Chế độ **Eco RAM** và lần mở đầu dùng `Bootstrap Injection` + `Ready-to-Show` + tách chunk lazy.
+- **Tự bảo vệ Hook 24/7, Tự khởi động ẩn quyền Admin (`--minimized`) & Tự cập nhật Ed25519**: Tự chữa lành kẹt phím bổ trợ sau `Win+L` / UAC / Sleep, Watchdog tự khôi phục `WH_KEYBOARD_LL`, Task Scheduler 2.0 COM không UAC, và tự cập nhật OTA có xác thực chữ ký mật mã Ed25519 cho cả bản NSIS/MSI lẫn Portable.
 
 ---
 
@@ -103,7 +104,7 @@ pnpm install
 # 2. Chạy môi trường phát triển (Hot Reload)
 pnpm tauri dev
 
-# 3. Kiểm tra tĩnh & chạy toàn bộ bộ kiểm thử tự động (35/35 tests)
+# 3. Kiểm tra tĩnh & chạy toàn bộ bộ kiểm thử tự động (44/44 tests)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 pnpm run typecheck

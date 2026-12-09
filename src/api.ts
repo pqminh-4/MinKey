@@ -5,16 +5,19 @@ import type {
   AiAssistantConfig,
   AiExecutionResult,
   AiQuickAction,
+  AppearancePayload,
   AppSnapshot,
   CapturedSelection,
   Charset,
   CliLoginStatus,
   EngineConfig,
+  PerformanceMode,
   PlatformEventPayload,
   PlatformSettings,
   SandboxInspection,
   SnippetEntry,
   TextCaseTransform,
+  UiAccent,
   UpdateInfo,
   UpdateProgressEvent,
 } from "./types";
@@ -31,6 +34,22 @@ const FALLBACK_SNAPSHOT: AppSnapshot = {
   ],
   eco_ram_mode: false,
   ui_theme: "dark",
+  ui_accent: "sapphire",
+  performance_mode: "auto",
+  effective_performance_mode: "quality",
+  hardware_profile: {
+    total_ram_mb: 16384,
+    logical_cpus: 12,
+    os_build: 22631,
+    is_windows_11: true,
+    supports_mica: true,
+    windows_transparency_enabled: true,
+    windows_animations_enabled: true,
+    is_remote_desktop: false,
+    recommended_mode: "quality",
+    recommendation_reason:
+      "Windows 11 · 16 GB RAM · 12 luồng — Đủ mạnh cho chế độ Đẹp đầy đủ",
+  },
   is_admin: false,
   is_portable: false,
   can_use_elevated_auto_start: true,
@@ -191,18 +210,42 @@ export const minkeyApi = {
     return invoke<AppSnapshot>("update_ai_settings", { ai });
   },
 
+  async setLiveTelemetryDemand(active: boolean): Promise<void> {
+    if (isTauri()) {
+      await invoke<void>("set_live_telemetry_demand", { active });
+    }
+  },
+
   async setAppPreferences(
     ecoRamMode: boolean,
-    uiTheme: string
+    uiTheme: string,
+    uiAccent?: UiAccent | string,
+    performanceMode?: PerformanceMode | string
   ): Promise<AppSnapshot> {
     if (!isTauri()) {
       mockState.eco_ram_mode = ecoRamMode;
-      mockState.ui_theme = uiTheme;
+      mockState.ui_theme = uiTheme === "light" ? "light" : "dark";
+      if (uiAccent) {
+        mockState.ui_accent = uiAccent;
+      }
+      if (performanceMode) {
+        mockState.performance_mode = performanceMode;
+        mockState.effective_performance_mode =
+          performanceMode === "lite"
+            ? "lite"
+            : performanceMode === "quality"
+              ? "quality"
+              : mockState.hardware_profile.recommended_mode === "lite"
+                ? "lite"
+                : "quality";
+      }
       return structuredClone(mockState);
     }
     return invoke<AppSnapshot>("set_app_preferences", {
       ecoRamMode,
       uiTheme,
+      uiAccent: uiAccent ?? null,
+      performanceMode: performanceMode ?? null,
     });
   },
 
@@ -602,6 +645,15 @@ export const minkeyApi = {
   async onThemeChanged(handler: (theme: string) => void): Promise<UnlistenFn> {
     if (!isTauri()) return () => {};
     return listen<string>("minkey://theme-changed", (event) => {
+      handler(event.payload);
+    });
+  },
+
+  async onAppearanceChanged(
+    handler: (payload: AppearancePayload) => void
+  ): Promise<UnlistenFn> {
+    if (!isTauri()) return () => {};
+    return listen<AppearancePayload>("minkey://appearance-changed", (event) => {
       handler(event.payload);
     });
   },

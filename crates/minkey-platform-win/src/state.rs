@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 
 use minkey_core::{
@@ -121,6 +121,10 @@ pub struct SharedState {
     last_latency_us: AtomicU64,
     hook_reinstall_count: AtomicU64,
     stuck_mod_recoveries: AtomicU64,
+    /// Visual preferences mirrored lock-free to the native Floating Caret HUD.
+    hud_lite_mode: AtomicBool,
+    hud_light_theme: AtomicBool,
+    hud_accent_id: AtomicU8,
 }
 
 impl Default for SharedState {
@@ -156,6 +160,9 @@ impl SharedState {
             last_latency_us: AtomicU64::new(0),
             hook_reinstall_count: AtomicU64::new(0),
             stuck_mod_recoveries: AtomicU64::new(0),
+            hud_lite_mode: AtomicBool::new(false),
+            hud_light_theme: AtomicBool::new(false),
+            hud_accent_id: AtomicU8::new(0),
         }
     }
 
@@ -202,6 +209,20 @@ impl SharedState {
 
     pub fn is_telemetry_active(&self) -> bool {
         self.telemetry_active.load(Ordering::Relaxed)
+    }
+
+    pub fn set_hud_visual_prefs(&self, lite_mode: bool, light_theme: bool, accent_id: u8) {
+        self.hud_lite_mode.store(lite_mode, Ordering::Relaxed);
+        self.hud_light_theme.store(light_theme, Ordering::Relaxed);
+        self.hud_accent_id.store(accent_id, Ordering::Relaxed);
+    }
+
+    pub fn hud_visual_prefs(&self) -> (bool, bool, u8) {
+        (
+            self.hud_lite_mode.load(Ordering::Relaxed),
+            self.hud_light_theme.load(Ordering::Relaxed),
+            self.hud_accent_id.load(Ordering::Relaxed),
+        )
     }
 
     pub fn current_fg_hwnd(&self) -> isize {

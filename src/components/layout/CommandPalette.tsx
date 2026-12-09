@@ -2,18 +2,27 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Command,
   Cpu,
+  Feather,
   FileCode2,
+  Gauge,
   Keyboard,
   Layers,
   Moon,
   Power,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Sun,
   Zap,
 } from "lucide-react";
-import type { AppSnapshot, InputMethod, NavTabId } from "../../types";
+import { Keycap } from "../ui/Primitives";
+import type {
+  AppSnapshot,
+  InputMethod,
+  NavTabId,
+  PerformanceMode,
+} from "../../types";
 
 interface CommandPaletteProps {
   open: boolean;
@@ -22,6 +31,7 @@ interface CommandPaletteProps {
   onNavigate: (tab: NavTabId) => void;
   onToggleVietnamese: () => void;
   onToggleTheme: () => void;
+  onChangePerformanceMode: (mode: PerformanceMode) => void;
   onSelectMethod: (method: InputMethod) => void;
   onReinstallHook: () => void;
   onQuit: () => void;
@@ -42,6 +52,7 @@ export function CommandPalette({
   onNavigate,
   onToggleVietnamese,
   onToggleTheme,
+  onChangePerformanceMode,
   onSelectMethod,
   onReinstallHook,
   onQuit,
@@ -78,10 +89,31 @@ export function CommandPalette({
         action: onToggleVietnamese,
       },
       {
+        id: "perf-lite",
+        label: "Bật Chế độ Siêu nhẹ cho Máy cấu hình yếu (Lite Mode)",
+        hint: "Hiệu năng",
+        icon: Feather,
+        action: () => onChangePerformanceMode("lite"),
+      },
+      {
+        id: "perf-quality",
+        label: "Bật Chế độ Đẹp đầy đủ (Mica & Hiệu ứng mượt)",
+        hint: "Hiệu năng",
+        icon: Sparkles,
+        action: () => onChangePerformanceMode("quality"),
+      },
+      {
+        id: "perf-auto",
+        label: "Đặt Hiệu năng về Tự động theo cấu hình máy",
+        hint: "Hiệu năng",
+        icon: Gauge,
+        action: () => onChangePerformanceMode("auto"),
+      },
+      {
         id: "toggle-theme",
         label: isLight
-          ? "Chuyển sang giao diện Tối (Dark Glass)"
-          : "Chuyển sang giao diện Sáng (Light Glass)",
+          ? "Chuyển sang giao diện Tối (Obsidian Graphite)"
+          : "Chuyển sang giao diện Sáng (Porcelain Studio)",
         hint: "Giao diện",
         icon: isLight ? Moon : Sun,
         action: onToggleTheme,
@@ -89,79 +121,86 @@ export function CommandPalette({
       {
         id: "method-telex",
         label: "Đổi sang kiểu gõ Telex",
-        hint: "Input Method",
+        hint: "Kiểu gõ",
         icon: Keyboard,
         action: () => onSelectMethod("telex"),
       },
       {
         id: "method-simple-telex",
         label: "Đổi sang kiểu gõ Simple Telex",
-        hint: "Input Method",
+        hint: "Kiểu gõ",
         icon: Keyboard,
         action: () => onSelectMethod("simple_telex"),
       },
       {
         id: "method-vni",
         label: "Đổi sang kiểu gõ VNI",
-        hint: "Input Method",
+        hint: "Kiểu gõ",
         icon: Keyboard,
         action: () => onSelectMethod("vni"),
       },
       {
         id: "method-viqr",
         label: "Đổi sang kiểu gõ VIQR",
-        hint: "Input Method",
+        hint: "Kiểu gõ",
         icon: Keyboard,
         action: () => onSelectMethod("viqr"),
       },
       {
         id: "method-custom",
         label: "Đổi sang kiểu gõ Tự định nghĩa (Custom)",
-        hint: "Input Method",
+        hint: "Kiểu gõ",
         icon: Keyboard,
         action: () => onSelectMethod("custom"),
       },
       {
         id: "nav-overview",
-        label: "Mở Trung tâm Điều khiển & Live Sandbox",
-        hint: "Tổng quan",
+        label: "Mở Tổng quan & Gõ thử Trực tiếp",
+        hint: "Điều hướng",
         icon: Cpu,
         action: () => onNavigate("overview"),
       },
       {
         id: "nav-engine",
         label: "Cấu hình Bộ gõ, Đặt dấu & Khôi phục Tiếng Anh",
-        hint: "Bộ gõ",
+        hint: "Điều hướng",
         icon: Keyboard,
         action: () => onNavigate("engine"),
       },
       {
         id: "nav-perapp",
         label: "Quản lý Smart Per-App & Game Mode",
-        hint: "Ứng dụng",
+        hint: "Điều hướng",
         icon: Layers,
         action: () => onNavigate("per-app"),
       },
       {
         id: "nav-snippets",
-        label: "Mở Dynamic Snippets Studio (Gõ tắt thông minh)",
-        hint: "Snippets",
+        label: "Mở Kho Gõ tắt Động (Snippets)",
+        hint: "Điều hướng",
         icon: FileCode2,
         action: () => onNavigate("snippets"),
       },
       {
         id: "nav-ai",
-        label: "Cấu hình AI Inline Assistant (Gemini / ChatGPT / Ollama)",
-        hint: "AI",
+        label: "Cấu hình Trợ lý AI Tại chỗ",
+        hint: "Điều hướng",
         icon: Sparkles,
         action: () => onNavigate("ai"),
       },
       {
         id: "nav-toolkit",
-        label: "Công cụ Chuyển mã Văn bản & Quản lý Hồ sơ",
-        hint: "Toolkit",
+        label: "Chuyển mã Văn bản & Quản lý Hồ sơ",
+        hint: "Điều hướng",
         icon: Command,
         action: () => onNavigate("toolkit"),
+      },
+      {
+        id: "nav-settings",
+        label: "Mở Giao diện, Màu nhấn & Chế độ Máy yếu",
+        hint: "Hệ thống",
+        icon: SlidersHorizontal,
+        action: () => onNavigate("settings"),
       },
       {
         id: "reinstall-hook",
@@ -182,6 +221,7 @@ export function CommandPalette({
       isLight,
       snapshot.engine.vietnamese_enabled,
       toggleShortcutHint,
+      onChangePerformanceMode,
       onNavigate,
       onQuit,
       onReinstallHook,
@@ -210,7 +250,6 @@ export function CommandPalette({
     }
   }, [open, selectedIdx, filtered.length]);
 
-  // Global keyboard handler while palette is open
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -242,73 +281,77 @@ export function CommandPalette({
   return (
     <div
       onClick={onClose}
-      className="minkey-fade-in fixed inset-0 z-50 flex items-start justify-center bg-black/60 backdrop-blur-sm pt-20 px-4"
+      className="modal-scrim mk-fade-in fixed inset-0 z-50 flex items-start justify-center pt-20 px-4"
     >
       <div
         role="dialog"
         aria-modal="true"
         aria-label="Bảng lệnh nhanh MinKey"
         onClick={(e) => e.stopPropagation()}
-        className="minkey-modal-in w-full max-w-xl overflow-hidden rounded-2xl border border-white/15 bg-[#0d1322]/95 shadow-2xl"
+        className="surface-overlay mk-modal-in w-full max-w-xl overflow-hidden rounded-xl"
       >
-            <div className="flex items-center gap-3 border-b border-white/10 px-4 py-3.5">
-              <Search className="h-4 w-4 text-cyan-400 shrink-0" />
-              <input
-                autoFocus
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="Tìm nhanh lệnh, kiểu gõ, giao diện MinKey..."
-                className="w-full bg-transparent text-sm text-white placeholder-slate-400 focus:outline-none"
-              />
-              <kbd className="kbd-cap">ESC</kbd>
-            </div>
+        <div className="flex items-center gap-3 border-b border-[var(--border-subtle)] px-4 py-3">
+          <Search
+            className="h-4 w-4 shrink-0"
+            style={{ color: "var(--accent-text)" }}
+          />
+          <input
+            autoFocus
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Tìm nhanh lệnh, kiểu gõ, chế độ máy yếu..."
+            className="w-full bg-transparent text-[13.5px] text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none"
+          />
+          <Keycap>ESC</Keycap>
+        </div>
 
-            <div className="max-h-80 overflow-y-auto p-2">
-              {filtered.length === 0 ? (
-                <div className="py-8 text-center text-xs text-slate-400">
-                  Không tìm thấy lệnh phù hợp với &ldquo;{query}&rdquo;
-                </div>
-              ) : (
-                filtered.map((item, idx) => {
-                  const Icon = item.icon;
-                  const active = idx === selectedIdx;
-                  return (
-                    <button
-                      key={item.id}
-                      ref={(el) => {
-                        itemRefs.current[idx] = el;
+        <div className="max-h-80 overflow-y-auto p-1.5">
+          {filtered.length === 0 ? (
+            <div className="py-8 text-center text-[12.5px] text-[var(--text-muted)]">
+              Không tìm thấy lệnh phù hợp với &ldquo;{query}&rdquo;
+            </div>
+          ) : (
+            filtered.map((item, idx) => {
+              const Icon = item.icon;
+              const active = idx === selectedIdx;
+              return (
+                <button
+                  key={item.id}
+                  ref={(el) => {
+                    itemRefs.current[idx] = el;
+                  }}
+                  type="button"
+                  onMouseEnter={() => setSelectedIdx(idx)}
+                  onClick={() => {
+                    item.action();
+                    onClose();
+                  }}
+                  className={`flex w-full items-center justify-between gap-3 rounded-lg px-3 py-2 text-left text-[12.5px] transition-colors cursor-pointer ${
+                    active
+                      ? "bg-[var(--bg-elevated)] text-[var(--text-primary)]"
+                      : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <Icon
+                      className="h-4 w-4 shrink-0"
+                      style={{
+                        color: active
+                          ? "var(--accent-text)"
+                          : "var(--text-muted)",
                       }}
-                      type="button"
-                      onMouseEnter={() => setSelectedIdx(idx)}
-                      onClick={() => {
-                        item.action();
-                        onClose();
-                      }}
-                      className={`flex w-full items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 text-left text-xs transition-colors cursor-pointer ${
-                        active
-                          ? "bg-gradient-to-r from-indigo-500/25 to-cyan-500/15 text-white border border-indigo-400/30"
-                          : "text-slate-300 border border-transparent hover:bg-white/5"
-                      }`}
-                    >
-                      <div className="flex items-center gap-3 min-w-0">
-                        <Icon
-                          className={`h-4 w-4 shrink-0 ${
-                            active ? "text-cyan-300" : "text-slate-400"
-                          }`}
-                        />
-                        <span className="truncate font-medium">
-                          {item.label}
-                        </span>
-                      </div>
-                      <span className="shrink-0 font-mono text-[11px] text-slate-400">
-                        {item.hint}
-                      </span>
-                    </button>
-                  );
-                })
-              )}
-          </div>
+                    />
+                    <span className="truncate font-medium">{item.label}</span>
+                  </div>
+                  <span className="shrink-0 font-mono text-[11px] text-[var(--text-muted)]">
+                    {item.hint}
+                  </span>
+                </button>
+              );
+            })
+          )}
         </div>
       </div>
+    </div>
   );
 }

@@ -1,18 +1,24 @@
 import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
-  CheckCircle2,
   Eraser,
   Gauge,
   Layers,
   RefreshCw,
   ShieldCheck,
-  Sparkles,
   TerminalSquare,
   Zap,
 } from "lucide-react";
 import { minkeyApi } from "../api";
-import { GlassCard } from "../components/ui/GlassPrimitives";
+import {
+  Button,
+  InlineBanner,
+  Keycap,
+  SegmentedControl,
+  SelectField,
+  StatusPill,
+  SurfaceCard,
+} from "../components/ui/Primitives";
 import { useLiveTelemetry } from "../stores/liveTelemetry";
 import type {
   AppSnapshot,
@@ -29,31 +35,32 @@ interface OverviewPageProps {
   onReinstallHook: () => void;
 }
 
-const INPUT_METHODS: Array<{ id: InputMethod; label: string; badge: string }> =
-  [
-    { id: "telex", label: "Telex", badge: "aw ow s f" },
-    { id: "simple_telex", label: "Simple Telex", badge: "Không w->ư" },
-    { id: "vni", label: "VNI", badge: "1..5 6 7 8 9" },
-    { id: "viqr", label: "VIQR", badge: "^ + ( ' `" },
-    { id: "custom", label: "Custom", badge: "Tuỳ biến" },
-  ];
+const INPUT_METHOD_OPTIONS: Array<{ value: InputMethod; label: string }> = [
+  { value: "telex", label: "Telex" },
+  { value: "simple_telex", label: "Simple Telex" },
+  { value: "vni", label: "VNI" },
+  { value: "viqr", label: "VIQR" },
+  { value: "custom", label: "Custom" },
+];
 
-const CHARSETS: Array<{ id: Charset; label: string }> = [
-  { id: "unicode", label: "Unicode (Chuẩn NFC)" },
-  { id: "unicode_composite", label: "Unicode Tổ hợp (NFD)" },
-  { id: "vni_windows", label: "VNI Windows" },
-  { id: "tcvn3", label: "TCVN3 (ABC)" },
-  { id: "cp1258", label: "Windows CP1258" },
+const CHARSET_OPTIONS: Array<{ value: Charset; label: string }> = [
+  { value: "unicode", label: "Unicode (Chuẩn NFC)" },
+  { value: "unicode_composite", label: "Unicode Tổ hợp (NFD)" },
+  { value: "vni_windows", label: "VNI Windows" },
+  { value: "tcvn3", label: "TCVN3 (ABC)" },
+  { value: "cp1258", label: "Windows CP1258" },
 ];
 
 const TONE_LABELS: Record<string, string> = {
-  ngang: "Thanh Ngang (—)",
-  sac: "Thanh Sắc (´)",
-  huyen: "Thanh Huyền (`)",
-  hoi: "Thanh Hỏi (ˀ)",
-  nga: "Thanh Ngã (~)",
-  nang: "Thanh Nặng (.)",
+  ngang: "Ngang (—)",
+  sac: "Sắc (´)",
+  huyen: "Huyền (`)",
+  hoi: "Hỏi (ˀ)",
+  nga: "Ngã (~)",
+  nang: "Nặng (.)",
 };
+
+const QUICK_TEST_SAMPLES = ["nghieeng", "thuowr", "thuowngr", "window", "hnay"];
 
 export function OverviewPage({
   snapshot,
@@ -68,7 +75,9 @@ export function OverviewPage({
   const [hookRefreshedFlash, setHookRefreshedFlash] = useState(false);
   const sandboxSeqRef = useRef(0);
   const hookTimerRef = useRef<number | null>(null);
+
   const isVi = snapshot.engine.vietnamese_enabled;
+  const isLite = snapshot.effective_performance_mode === "lite";
   const measuredLatency = live.latencyUs || snapshot.last_latency_us;
 
   useEffect(() => {
@@ -76,6 +85,7 @@ export function OverviewPage({
       if (hookTimerRef.current !== null) {
         window.clearTimeout(hookTimerRef.current);
       }
+      void minkeyApi.setLiveTelemetryDemand(false).catch(() => {});
     };
   }, []);
 
@@ -103,115 +113,109 @@ export function OverviewPage({
     }
   };
 
+  const triggerReinstallHook = () => {
+    onReinstallHook();
+    setHookRefreshedFlash(true);
+    if (hookTimerRef.current !== null) {
+      window.clearTimeout(hookTimerRef.current);
+    }
+    hookTimerRef.current = window.setTimeout(
+      () => setHookRefreshedFlash(false),
+      1800
+    );
+  };
+
   const liveVisible = live.revision > clearedAtRevision;
   const activeAst = inspected ?? (liveVisible ? live.breakdown : null);
   const activeLiveWord = liveVisible ? live.word : "";
 
   return (
-    <div className="space-y-5">
-      {/* Hero Energy Orb & Instant Mode Bar */}
-      <GlassCard className="relative overflow-hidden p-6">
-        <div
-          className={`pointer-events-none absolute -right-16 -top-16 h-72 w-72 rounded-full transition-opacity duration-300 ${
-            isVi ? "aurora-orb-glow-vi opacity-100" : "aurora-orb-glow-en opacity-60"
-          }`}
-        />
-
-        <div className="relative z-10 flex flex-col md:flex-row md:items-center justify-between gap-6">
-          <div className="flex items-center gap-5">
+    <div className="space-y-4">
+      {/* Primary Hero Control Strip */}
+      <SurfaceCard className="p-5">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-5">
+          {/* Left: Mode Toggle + Input Method Switcher */}
+          <div className="flex items-start sm:items-center gap-4 min-w-0">
             <button
               type="button"
               onClick={onToggleVi}
-              className={`relative flex h-20 w-20 shrink-0 items-center justify-center rounded-2xl border transition-all duration-150 hover:scale-[1.04] active:scale-[0.96] cursor-pointer ${
+              title="Nhấn để chuyển nhanh chế độ Tiếng Việt / Tiếng Anh"
+              className="flex h-16 w-16 shrink-0 flex-col items-center justify-center rounded-2xl border transition-transform active:scale-[0.97] cursor-pointer"
+              style={
                 isVi
-                  ? "btn-cta-primary border-cyan-300/40 bg-gradient-to-br from-indigo-600 via-indigo-500 to-cyan-400 shadow-[0_0_36px_rgba(6,182,212,0.4)]"
-                  : "border-white/15 bg-slate-800/90 shadow-inner"
-              }`}
+                  ? {
+                      backgroundColor: "var(--accent)",
+                      borderColor: "var(--accent)",
+                      color: "var(--accent-fg)",
+                    }
+                  : {
+                      backgroundColor: "var(--bg-elevated)",
+                      borderColor: "var(--border-default)",
+                      color: "var(--text-primary)",
+                    }
+              }
             >
-              <span
-                className={`font-mono text-3xl font-bold ${
-                  isVi ? "preserve-white text-white" : "text-white"
-                }`}
-              >
+              <span className="font-mono text-2xl font-bold leading-none">
                 {isVi ? "VI" : "EN"}
               </span>
-              <span
-                className={`absolute -bottom-1.5 rounded-full px-2 py-0.5 text-[9px] font-semibold uppercase tracking-wider ${
-                  isVi
-                    ? "bg-emerald-400 text-slate-950"
-                    : "badge-en-neutral"
-                }`}
-              >
-                {isVi ? "Active" : "Bypass"}
+              <span className="mt-1 flex items-center gap-1 text-[9.5px] font-semibold uppercase tracking-wider opacity-90">
+                <span
+                  className="h-1.5 w-1.5 rounded-full"
+                  style={{
+                    backgroundColor: isVi ? "#86efac" : "var(--text-muted)",
+                  }}
+                />
+                {isVi ? "Bật" : "Tắt"}
               </span>
             </button>
 
-            <div>
-              <div className="flex items-center gap-2.5">
-                <h2 className="text-lg font-bold text-white">
+            <div className="min-w-0 space-y-2.5">
+              <div>
+                <h1 className="text-[16.5px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] leading-snug">
                   {isVi
-                    ? "Chế độ Tiếng Việt Đang Hoạt Động"
-                    : "Chế độ Tiếng Anh (Tạm Ngắt Dấu)"}
-                </h2>
+                    ? "Đang bật gõ Tiếng Việt"
+                    : "Đang ở chế độ Tiếng Anh"}
+                </h1>
+                <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
+                  Nhấn <Keycap>Ctrl + Shift</Keycap> hoặc{" "}
+                  <Keycap>Alt + Z</Keycap> để chuyển nhanh ở mọi ứng dụng.
+                </p>
               </div>
-              <p className="mt-1 text-xs text-slate-300 max-w-md leading-relaxed">
-                Nhấn <kbd className="kbd-cap">Ctrl + Shift</kbd> hoặc{" "}
-                <kbd className="kbd-cap">Alt + Z</kbd> ở bất kỳ ứng dụng nào để
-                chuyển nhanh, hoặc click trực tiếp vào biểu tượng dưới System
-                Tray.
-              </p>
 
-              <div className="mt-3 flex flex-wrap items-center gap-2">
-                {INPUT_METHODS.map((m) => {
-                  const selected = snapshot.engine.input_method === m.id;
-                  return (
-                    <button
-                      key={m.id}
-                      type="button"
-                      onClick={() =>
-                        onUpdateEngine({
-                          ...snapshot.engine,
-                          input_method: m.id,
-                        })
-                      }
-                      className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition-all cursor-pointer ${
-                        selected
-                          ? "border-cyan-400/45 bg-cyan-400/15 text-cyan-200 shadow-[0_0_12px_rgba(6,182,212,0.2)]"
-                          : "border-white/10 bg-white/[0.03] text-slate-400 hover:border-white/20 hover:text-slate-200"
-                      }`}
-                    >
-                      {m.label}
-                    </button>
-                  );
-                })}
-              </div>
+              <SegmentedControl
+                size="sm"
+                ariaLabel="Chọn kiểu gõ nhanh"
+                value={snapshot.engine.input_method}
+                onChange={(method) =>
+                  onUpdateEngine({ ...snapshot.engine, input_method: method })
+                }
+                options={INPUT_METHOD_OPTIONS}
+              />
             </div>
           </div>
 
-          {/* Charset & Orthography Selector */}
-          <div className="flex flex-col gap-2.5 min-w-[210px]">
-            <label className="text-[11px] font-medium text-slate-400">
-              Bảng mã xuất toàn hệ thống
-            </label>
-            <select
-              value={snapshot.engine.charset}
-              onChange={(e) =>
-                onUpdateEngine({
-                  ...snapshot.engine,
-                  charset: e.target.value as Charset,
-                })
-              }
-              className="rounded-xl border border-white/12 bg-slate-900/90 px-3 py-2 text-xs font-medium text-white focus:border-cyan-400 focus:outline-none"
-            >
-              {CHARSETS.map((c) => (
-                <option key={c.id} value={c.id} className="bg-slate-900">
-                  {c.label}
-                </option>
-              ))}
-            </select>
+          {/* Right: System Charset & Tone Rule */}
+          <div className="flex flex-col gap-2 lg:w-60 shrink-0 lg:border-l lg:border-[var(--border-subtle)] lg:pl-5">
+            <div>
+              <div className="mb-1 text-[11px] font-medium text-[var(--text-muted)]">
+                Bảng mã toàn hệ thống
+              </div>
+              <SelectField
+                size="sm"
+                align="right"
+                ariaLabel="Chọn bảng mã xuất toàn hệ thống"
+                value={snapshot.engine.charset}
+                onChange={(charset) =>
+                  onUpdateEngine({ ...snapshot.engine, charset })
+                }
+                options={CHARSET_OPTIONS}
+              />
+            </div>
 
-            <div className="flex items-center justify-between rounded-xl border border-white/[0.07] bg-white/[0.02] px-3 py-1.5 text-[11px]">
-              <span className="text-slate-400">Quy tắc dấu:</span>
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-recessed)] px-2.5 py-1.5 text-[11.5px]">
+              <span className="text-[var(--text-muted)] shrink-0">
+                Đặt dấu
+              </span>
               <button
                 type="button"
                 onClick={() =>
@@ -223,7 +227,8 @@ export function OverviewPage({
                         : "modern",
                   })
                 }
-                className="font-semibold text-indigo-300 hover:text-cyan-300 transition-colors cursor-pointer"
+                className="font-medium hover:underline cursor-pointer truncate"
+                style={{ color: "var(--accent-text)" }}
               >
                 {snapshot.engine.tone_style === "modern"
                   ? "Chuẩn mới (hoà, thuỷ)"
@@ -232,218 +237,239 @@ export function OverviewPage({
             </div>
           </div>
         </div>
-      </GlassCard>
+      </SurfaceCard>
 
+      {/* Active Bypass Notice */}
       {snapshot.bypass_reason && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-400/35 bg-amber-500/12 px-4 py-2.5 text-xs text-amber-100">
+        <InlineBanner
+          tone="warn"
+          rightSlot={
+            <Button size="sm" variant="secondary" onClick={triggerReinstallHook}>
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span>Làm mới Hook</span>
+            </Button>
+          }
+        >
           <div className="flex items-center gap-2">
-            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-300" />
+            <AlertTriangle className="h-4 w-4 shrink-0" />
             <span>
               Bộ gõ đang tạm ngắt Hook vì{" "}
-              <strong className="text-amber-200">{snapshot.bypass_reason}</strong>.
+              <strong>{snapshot.bypass_reason}</strong>.
             </span>
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              onReinstallHook();
-              setHookRefreshedFlash(true);
-              if (hookTimerRef.current !== null) window.clearTimeout(hookTimerRef.current);
-              hookTimerRef.current = window.setTimeout(() => setHookRefreshedFlash(false), 2000);
-            }}
-            className="flex items-center gap-1.5 rounded-lg border border-amber-300/40 bg-amber-400/20 px-2.5 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-400/30 cursor-pointer"
-          >
-            <RefreshCw className="h-3 w-3" />
-            <span>Làm mới Hook ngay</span>
-          </button>
-        </div>
+        </InlineBanner>
       )}
 
-      {/* 4 Telemetry Metrics */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
-        <GlassCard className="p-4">
-          <div className="flex items-center justify-between text-slate-400">
-            <span className="text-[11px] font-medium">Độ trễ Hook & Watchdog</span>
-            <button
-              type="button"
-              title="Làm mới Hook bàn phím (khắc phục nếu Windows vừa khoá/Sleep)"
-              onClick={() => {
-                onReinstallHook();
-                setHookRefreshedFlash(true);
-                if (hookTimerRef.current !== null) window.clearTimeout(hookTimerRef.current);
-                hookTimerRef.current = window.setTimeout(() => setHookRefreshedFlash(false), 2000);
-              }}
-              className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium text-emerald-300 hover:bg-emerald-500/15 transition-colors cursor-pointer"
-            >
-              <RefreshCw className={`h-3 w-3 ${hookRefreshedFlash ? "animate-spin" : ""}`} />
-              <span>{hookRefreshedFlash ? "Đã làm mới" : "Làm mới"}</span>
-            </button>
-          </div>
-          <div className="mt-2 font-mono text-lg font-bold text-white flex items-center gap-2">
-            <Gauge className="h-4 w-4 text-emerald-400 shrink-0" />
-            <span>{measuredLatency > 0 ? `${measuredLatency} µs` : "Sẵn sàng"}</span>
-          </div>
-          <div className="mt-0.5 text-[10px] text-emerald-400">
-            {((snapshot.hook_reinstall_count ?? 0) > 0 || (snapshot.stuck_mod_recoveries ?? 0) > 0)
-              ? `Tự phục hồi: ${snapshot.hook_reinstall_count ?? 0} hook · ${snapshot.stuck_mod_recoveries ?? 0} kẹt phím`
-              : "Watchdog tự bảo vệ Hook 24/7"}
-          </div>
-        </GlassCard>
-
-        <GlassCard className="p-4">
-          <div className="flex items-center justify-between text-slate-400">
-            <span className="text-[11px] font-medium">Khôi phục Tiếng Anh</span>
-            <ShieldCheck className="h-4 w-4 text-cyan-400" />
-          </div>
-          <div className="mt-2 text-lg font-bold text-white">
-            {snapshot.engine.smart_english_restore ? "Đang Bật" : "Đang Tắt"}
-          </div>
-          <div className="mt-0.5 text-[10px] text-slate-400">
-            Bảo toàn window, raw, code...
-          </div>
-        </GlassCard>
-
-        <GlassCard className="p-4">
-          <div className="flex items-center justify-between text-slate-400">
-            <span className="text-[11px] font-medium">Kho Gõ Tắt Động</span>
-            <Zap className="h-4 w-4 text-indigo-400" />
-          </div>
-          <div className="mt-2 font-mono text-lg font-bold text-white">
-            {snapshot.snippets.filter((s) => s.enabled).length} mẫu
-          </div>
-          <div className="mt-0.5 text-[10px] text-slate-400">
-            Hỗ trợ biến ngày giờ & con trỏ
-          </div>
-        </GlassCard>
-
-        <GlassCard className="p-4">
-          <div className="flex items-center justify-between text-slate-400">
-            <span className="text-[11px] font-medium">Smart Per-App</span>
-            <Layers className="h-4 w-4 text-violet-400" />
-          </div>
-          <div className="mt-2 text-lg font-bold text-white">
-            {snapshot.platform.smart_per_app_enabled ? "Tự Động" : "Thủ Công"}
-          </div>
-          <div className="mt-0.5 text-[10px] text-slate-400">
-            {snapshot.recent_apps.length} ứng dụng đã nhận diện
-          </div>
-        </GlassCard>
-      </div>
-
-      {/* Interactive Live Sandbox + Morphological Syllable AST Inspector */}
-      <GlassCard className="p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5">
-            <TerminalSquare className="h-4 w-4 text-cyan-400" />
-            <div>
-              <h3 className="text-sm font-semibold text-white">
-                Không gian Gõ thử Trực tiếp & Bộ soi Hình vị Âm tiết
-              </h3>
-              <p className="text-[11px] text-slate-400">
-                Gõ trực tiếp bên dưới để kiểm tra cảm giác phím thực tế và quan
-                sát cấu trúc phân tách âm tiết tiếng Việt thời gian thực.
-              </p>
-            </div>
-          </div>
-
-          {(sandboxText || activeAst) && (
-            <button
-              type="button"
-              onClick={() => {
-                sandboxSeqRef.current += 1;
-                setSandboxText("");
-                setInspected(null);
-                setClearedAtRevision(live.revision);
-              }}
-              className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] text-slate-300 hover:bg-white/10 transition-colors cursor-pointer"
-            >
-              <Eraser className="h-3.5 w-3.5" />
-              <span>Xoá khung thử</span>
-            </button>
-          )}
-        </div>
-
-        <textarea
-          rows={3}
-          value={sandboxText}
-          onChange={(e) => void handleSandboxChange(e.target.value)}
-          placeholder="Gõ thử tại đây: Xin chaof Tieengs Vieetj! Minhf ddang code function xuwr lys string trong window vaof hnay..."
-          className="w-full resize-none rounded-xl border border-white/12 bg-black/35 px-4 py-3 text-sm text-white placeholder-slate-500 focus:border-cyan-400/60 focus:outline-none leading-relaxed"
-        />
-
-        {/* Morphological 5-Slot Syllable AST Bar */}
-        <div className="rounded-xl border border-white/[0.07] bg-black/25 p-3.5">
-          <div className="flex items-center justify-between mb-2.5">
-            <div className="flex items-center gap-2 text-[11px] font-medium text-slate-300">
-              <Sparkles className="h-3.5 w-3.5 text-indigo-400" />
-              <span>Phân tích cấu trúc âm tiết (Phonological AST)</span>
-            </div>
-            {activeLiveWord && (
-              <span className="rounded-md bg-indigo-500/20 border border-indigo-400/30 px-2 py-0.5 font-mono text-[11px] text-indigo-200">
-                Đang gõ: {activeLiveWord}
+      {/* Unified 4-Column Telemetry Strip (replaces 4 heavy stacked cards) */}
+      <SurfaceCard padded={false} className="overflow-hidden">
+        <div className="grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 divide-x divide-[var(--border-subtle)]">
+          {/* Hook Latency */}
+          <div className="p-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-muted)]">
+                <Gauge
+                  className="h-3.5 w-3.5"
+                  style={{ color: "var(--status-ok)" }}
+                />
+                <span>Độ trễ Hook</span>
               </span>
+              <button
+                type="button"
+                title="Làm mới Hook bàn phím (khắc phục nếu Windows vừa khoá/Sleep)"
+                onClick={triggerReinstallHook}
+                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium transition-colors hover:bg-[var(--bg-elevated)] cursor-pointer"
+                style={{ color: "var(--accent-text)" }}
+              >
+                <RefreshCw
+                  className={`h-3 w-3 ${hookRefreshedFlash ? "mk-spinner" : ""}`}
+                />
+                <span>{hookRefreshedFlash ? "Đã làm mới" : "Làm mới"}</span>
+              </button>
+            </div>
+            <div className="mt-1.5 text-[16px] font-semibold text-[var(--text-primary)]">
+              {measuredLatency > 0 ? (
+                <span className="font-mono tabular-nums">
+                  {measuredLatency} µs
+                </span>
+              ) : (
+                "Sẵn sàng"
+              )}
+            </div>
+            <div className="mt-0.5 text-[11px] text-[var(--text-muted)] truncate">
+              {(snapshot.hook_reinstall_count ?? 0) > 0 ||
+              (snapshot.stuck_mod_recoveries ?? 0) > 0
+                ? `Tự hồi: ${snapshot.hook_reinstall_count ?? 0} hook · ${snapshot.stuck_mod_recoveries ?? 0} phím`
+                : "Watchdog bảo vệ 24/7"}
+            </div>
+          </div>
+
+          {/* Smart English */}
+          <div className="p-3.5">
+            <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-muted)]">
+              <ShieldCheck
+                className="h-3.5 w-3.5"
+                style={{ color: "var(--accent-text)" }}
+              />
+              <span>Khôi phục Tiếng Anh</span>
+            </div>
+            <div className="mt-1.5 text-[16px] font-semibold text-[var(--text-primary)]">
+              {snapshot.engine.smart_english_restore ? "Đang bật" : "Đang tắt"}
+            </div>
+            <div className="mt-0.5 text-[11px] text-[var(--text-muted)] truncate">
+              Bảo toàn window, raw, code...
+            </div>
+          </div>
+
+          {/* Snippets */}
+          <div className="p-3.5">
+            <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-muted)]">
+              <Zap
+                className="h-3.5 w-3.5"
+                style={{ color: "var(--accent-text)" }}
+              />
+              <span>Kho gõ tắt động</span>
+            </div>
+            <div className="mt-1.5 text-[16px] font-semibold text-[var(--text-primary)]">
+              <span className="font-mono tabular-nums">
+                {snapshot.snippets.filter((s) => s.enabled).length}
+              </span>{" "}
+              mẫu
+            </div>
+            <div className="mt-0.5 text-[11px] text-[var(--text-muted)] truncate">
+              Hỗ trợ biến ngày giờ & con trỏ
+            </div>
+          </div>
+
+          {/* Smart Per-App */}
+          <div className="p-3.5">
+            <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-muted)]">
+              <Layers
+                className="h-3.5 w-3.5"
+                style={{ color: "var(--accent-text)" }}
+              />
+              <span>Smart Per-App</span>
+            </div>
+            <div className="mt-1.5 text-[16px] font-semibold text-[var(--text-primary)]">
+              {snapshot.platform.smart_per_app_enabled
+                ? "Tự động"
+                : "Thủ công"}
+            </div>
+            <div className="mt-0.5 text-[11px] text-[var(--text-muted)] truncate">
+              {snapshot.recent_apps.length} ứng dụng đã nhận diện
+            </div>
+          </div>
+        </div>
+      </SurfaceCard>
+
+      {/* Integrated Live Sandbox & Phonological AST Inspector */}
+      <SurfaceCard padded={false} className="overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4 py-3">
+          <div className="flex items-center gap-2 min-w-0">
+            <TerminalSquare
+              className="h-4 w-4 shrink-0"
+              style={{ color: "var(--accent-text)" }}
+            />
+            <h2 className="text-[13px] font-semibold text-[var(--text-primary)] truncate">
+              Gõ thử trực tiếp & Phân tích âm tiết
+            </h2>
+            {activeLiveWord && (
+              <StatusPill tone="accent" className="font-mono">
+                {activeLiveWord}
+              </StatusPill>
             )}
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
-            {[
-              {
-                title: "Âm đầu",
-                val: activeAst?.initial || "—",
-                accent: "text-cyan-300",
-              },
-              {
-                title: "Âm đệm",
-                val: activeAst?.medial || "—",
-                accent: "text-sky-300",
-              },
-              {
-                title: "Âm chính",
-                val: activeAst?.nucleus || "—",
-                accent: "text-indigo-300",
-              },
-              {
-                title: "Âm cuối",
-                val: activeAst?.coda || "—",
-                accent: "text-violet-300",
-              },
-              {
-                title: "Thanh điệu",
-                val: activeAst ? TONE_LABELS[activeAst.tone] : "—",
-                accent: "text-emerald-300",
-              },
-            ].map((slot) => (
-              <div
-                key={slot.title}
-                className="rounded-lg border border-white/[0.06] bg-white/[0.02] px-3 py-2 text-center"
+          <div className="flex items-center gap-2">
+            {isLite && (
+              <span className="hidden sm:inline text-[11px] text-[var(--text-muted)]">
+                Chỉ bật soi phím khi trỏ vào khung
+              </span>
+            )}
+            {(sandboxText || activeAst) && (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => {
+                  sandboxSeqRef.current += 1;
+                  setSandboxText("");
+                  setInspected(null);
+                  setClearedAtRevision(live.revision);
+                }}
               >
-                <div className="text-[10px] uppercase tracking-wider text-slate-500">
-                  {slot.title}
-                </div>
-                <div
-                  className={`mt-1 font-mono text-xs font-semibold ${slot.accent}`}
-                >
-                  {slot.val}
-                </div>
-              </div>
-            ))}
-          </div>
-
-          <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
-            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
-            <span>
-              Gợi ý thử nghiệm nhanh:{" "}
-              <code className="text-slate-200">nghieeng</code>,{" "}
-              <code className="text-slate-200">luwu</code>,{" "}
-              <code className="text-slate-200">thuowr</code> vs{" "}
-              <code className="text-slate-200">thuowngr</code>,{" "}
-              <code className="text-slate-200">la2 + Backspace + f</code>,{" "}
-              <code className="text-slate-200">window / worry / issue</code>,{" "}
-              <code className="text-slate-200">vn / ko / hnay + Space</code>.
-            </span>
+                <Eraser className="h-3.5 w-3.5" />
+                <span>Xoá</span>
+              </Button>
+            )}
           </div>
         </div>
-      </GlassCard>
+
+        <div className="p-4">
+          <textarea
+            rows={3}
+            value={sandboxText}
+            onFocus={() => {
+              if (isLite) {
+                void minkeyApi.setLiveTelemetryDemand(true).catch(() => {});
+              }
+            }}
+            onBlur={() => {
+              if (isLite) {
+                void minkeyApi.setLiveTelemetryDemand(false).catch(() => {});
+              }
+            }}
+            onChange={(e) => void handleSandboxChange(e.target.value)}
+            placeholder="Gõ thử tại đây: Xin chaof Tieengs Vieetj! Minhf ddang code function xuwr lys string trong window vaof hnay..."
+            className="control-input w-full resize-none rounded-lg px-3.5 py-2.5 text-[13.5px] leading-relaxed"
+          />
+
+          <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[11.5px] text-[var(--text-muted)]">
+            <span>Thử nhanh:</span>
+            {QUICK_TEST_SAMPLES.map((sample) => (
+              <button
+                key={sample}
+                type="button"
+                onClick={() => void handleSandboxChange(sample)}
+                className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-recessed)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+              >
+                {sample}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Clean Hairline 5-Slot Phonological AST Strip */}
+        <div className="grid grid-cols-2 sm:grid-cols-5 border-t border-[var(--border-subtle)] bg-[var(--bg-recessed)] divide-y sm:divide-y-0 divide-x divide-[var(--border-subtle)]">
+          {[
+            { title: "Âm đầu", val: activeAst?.initial || "—" },
+            { title: "Âm đệm", val: activeAst?.medial || "—" },
+            { title: "Âm chính", val: activeAst?.nucleus || "—" },
+            { title: "Âm cuối", val: activeAst?.coda || "—" },
+            {
+              title: "Thanh điệu",
+              val: activeAst ? TONE_LABELS[activeAst.tone] : "—",
+            },
+          ].map((slot, idx) => (
+            <div key={slot.title} className="px-3 py-2.5 text-center">
+              <div className="text-[10px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
+                {slot.title}
+              </div>
+              <div
+                className="mt-0.5 font-mono text-[12.5px] font-semibold truncate"
+                style={{
+                  color:
+                    slot.val !== "—"
+                      ? idx === 4
+                        ? "var(--status-ok)"
+                        : "var(--accent-text)"
+                      : "var(--text-muted)",
+                }}
+              >
+                {slot.val}
+              </div>
+            </div>
+          ))}
+        </div>
+      </SurfaceCard>
     </div>
   );
 }

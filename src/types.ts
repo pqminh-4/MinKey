@@ -20,6 +20,31 @@ export type TextCaseTransform =
   | "sentence_case";
 export type ToneName = "ngang" | "sac" | "huyen" | "hoi" | "nga" | "nang";
 
+export type UiTheme = "dark" | "light";
+export type UiAccent = "sapphire" | "indigo" | "emerald" | "amber" | "rose";
+export type PerformanceMode = "auto" | "quality" | "lite";
+export type EffectivePerformanceMode = "quality" | "lite";
+
+export interface HardwareProfile {
+  total_ram_mb: number;
+  logical_cpus: number;
+  os_build: number;
+  is_windows_11: boolean;
+  supports_mica: boolean;
+  windows_transparency_enabled: boolean;
+  windows_animations_enabled: boolean;
+  is_remote_desktop: boolean;
+  recommended_mode: EffectivePerformanceMode | string;
+  recommendation_reason: string;
+}
+
+export interface AppearancePayload {
+  ui_theme: UiTheme | string;
+  ui_accent: UiAccent | string;
+  performance_mode: PerformanceMode | string;
+  effective_performance_mode: EffectivePerformanceMode | string;
+}
+
 export interface CustomKeymap {
   tone_sac: string;
   tone_huyen: string;
@@ -145,7 +170,11 @@ export interface AppSnapshot {
   active_profile_id: string;
   profiles: ProfileBrief[];
   eco_ram_mode: boolean;
-  ui_theme: string;
+  ui_theme: UiTheme | string;
+  ui_accent: UiAccent | string;
+  performance_mode: PerformanceMode | string;
+  effective_performance_mode: EffectivePerformanceMode | string;
+  hardware_profile: HardwareProfile;
   is_admin: boolean;
   is_portable: boolean;
   can_use_elevated_auto_start: boolean;
@@ -175,6 +204,7 @@ export interface AppSnapshot {
 declare global {
   interface Window {
     __MINKEY_BOOTSTRAP__?: AppSnapshot;
+    __MINKEY_APPEARANCE__?: AppearancePayload;
   }
 }
 
@@ -184,7 +214,8 @@ export type NavTabId =
   | "per-app"
   | "snippets"
   | "ai"
-  | "toolkit";
+  | "toolkit"
+  | "settings";
 
 export type AiQuickAction =
   | { kind: "restore_accents_and_fix" }

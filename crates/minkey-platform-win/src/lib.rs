@@ -8,6 +8,7 @@ pub mod inline_capture;
 pub mod single_instance;
 pub mod startup;
 pub mod state;
+pub mod system_perf;
 pub mod tray;
 pub mod vk_mapper;
 
@@ -27,7 +28,7 @@ pub use hook::{
     HookRunner, MOD_LALT, MOD_LCTRL, MOD_LSHIFT, MOD_LWIN, MOD_RALT, MOD_RCTRL, MOD_RSHIFT,
     MOD_RWIN, STALE_MODIFIER_GRACE_MS, reconcile_modifier_mask, reconcile_modifier_state_from_os,
 };
-pub use hud_overlay::{FloatingHudRunner, render_spatial_glass_hud};
+pub use hud_overlay::{FloatingHudRunner, HudVisualStyle, render_hud_styled, render_spatial_glass_hud};
 pub use icon_extractor::get_app_icon_data_url;
 pub use injector::{
     InjectionMode, MINKEY_EXTRA_INFO, inject_replacement, inject_replacement_with_context,
@@ -47,6 +48,10 @@ pub use startup::{
     try_handle_autostart_helper_cli, update_run_registry_minimized_only,
 };
 pub use state::{PlatformEvent, PlatformSettings, SharedState};
+pub use system_perf::{
+    HardwareProfile, accent_name_to_id, compute_recommendation, detect_hardware_profile,
+    resolve_effective_performance_mode,
+};
 pub use tray::{SystemTrayRunner, render_tray_badge_bgra};
 
 /// All-in-one Windows IME background service combining `WH_KEYBOARD_LL`, `AppWatcherRunner`,

@@ -18,10 +18,15 @@ import {
 } from "lucide-react";
 import { minkeyApi } from "../api";
 import {
-  GlassCard,
-  GlassToggle,
-  SectionHeader,
-} from "../components/ui/GlassPrimitives";
+  Button,
+  InlineBanner,
+  Keycap,
+  PageHeader,
+  SettingGroup,
+  StatusPill,
+  SurfaceCard,
+  SwitchRow,
+} from "../components/ui/Primitives";
 import type {
   AiAssistantConfig,
   AppSnapshot,
@@ -39,31 +44,27 @@ const LOGIN_PROVIDERS = [
     id: "gemini_web",
     title: "Gemini Web (Đăng nhập Google)",
     tag: "Không cần API Key",
-    mode: "web" as const,
     modelDefault: "default",
-    desc: "Đăng nhập tài khoản Google 1 lần trong cửa sổ nổi Companion. Dùng miễn phí hoặc gói Google AI Pro.",
+    desc: "Đăng nhập tài khoản Google 1 lần trong cửa sổ Companion. Dùng miễn phí hoặc gói Google AI Pro.",
   },
   {
     id: "chatgpt_web",
     title: "ChatGPT Web (Đăng nhập ChatGPT)",
     tag: "Không cần API Key",
-    mode: "web" as const,
     modelDefault: "default",
-    desc: "Đăng nhập tài khoản ChatGPT (Free / Plus). Tự động điền & gửi prompt qua đường dẫn chính thức.",
+    desc: "Đăng nhập tài khoản ChatGPT (Free / Plus). Tự điền & gửi prompt qua đường dẫn chính thức.",
   },
   {
     id: "gemini_cli",
-    title: "Gemini / Antigravity CLI (Google OAuth · Ngầm)",
-    tag: "Thay thế tự động 1-chạm",
-    mode: "cli" as const,
+    title: "Gemini / Antigravity CLI (OAuth · Ngầm)",
+    tag: "Thay thế 1-chạm",
     modelDefault: "default",
-    desc: "Tự nhận diện Google Antigravity CLI (agy) đăng nhập tài khoản Google — trả kết quả thẳng vào AI Bar.",
+    desc: "Tự nhận diện Google Antigravity CLI (agy) — trả kết quả thẳng vào AI Bar.",
   },
   {
     id: "codex_cli",
     title: "Codex CLI (ChatGPT OAuth · Ngầm)",
-    tag: "Thay thế tự động 1-chạm",
-    mode: "cli" as const,
+    tag: "Thay thế 1-chạm",
     modelDefault: "default",
     desc: "Dùng công cụ chính chủ @openai/codex đăng nhập ChatGPT Plus/Pro — chạy ngầm không cần mở Web.",
   },
@@ -75,7 +76,6 @@ const API_PROVIDERS = [
     title: "Google Gemini API",
     modelDefault: "gemini-2.5-flash",
     endpointDefault: "",
-    needsKey: true,
     desc: "Tốc độ phản hồi cực nhanh bằng API Key riêng.",
   },
   {
@@ -83,15 +83,13 @@ const API_PROVIDERS = [
     title: "OpenAI / OpenRouter API",
     modelDefault: "gpt-4o-mini",
     endpointDefault: "https://api.openai.com/v1",
-    needsKey: true,
-    desc: "Tương thích OpenAI, OpenRouter và các proxy chuẩn REST.",
+    desc: "Tương thích OpenAI, OpenRouter và các proxy REST.",
   },
   {
     id: "ollama",
     title: "Local AI (Ollama / LM Studio)",
     modelDefault: "qwen2.5:7b",
     endpointDefault: "http://localhost:11434/v1",
-    needsKey: false,
     desc: "Chạy 100% Offline trên máy, không cần mạng hay API Key.",
   },
 ];
@@ -105,7 +103,7 @@ const BUILTIN_ACTIONS = [
   {
     key: "2",
     title: "Dịch nhanh Song ngữ Việt ↔ Anh",
-    desc: "Tự động nhận diện ngôn ngữ đoạn văn đang chọn và dịch tức thì ngay tại ô nhập liệu.",
+    desc: "Tự nhận diện ngôn ngữ đoạn văn đang chọn và dịch tức thì ngay tại ô nhập liệu.",
   },
   {
     key: "3",
@@ -248,7 +246,7 @@ export function AiAssistantPage({
       const st = await minkeyApi.getCliLoginStatus();
       setCliStatus(st);
     } catch {
-      // Ignore transient CLI detection error
+      // Ignore transient error
     }
   };
 
@@ -256,7 +254,8 @@ export function AiAssistantPage({
     void refreshCliStatus();
   }, []);
 
-  const isWebMode = ai.provider === "gemini_web" || ai.provider === "chatgpt_web";
+  const isWebMode =
+    ai.provider === "gemini_web" || ai.provider === "chatgpt_web";
   const isCliMode = ai.provider === "gemini_cli" || ai.provider === "codex_cli";
   const isApiOrLocal = !isWebMode && !isCliMode;
 
@@ -315,13 +314,14 @@ export function AiAssistantPage({
       : cliStatus?.codex_cli_path;
 
   return (
-    <div className="space-y-6">
-      <SectionHeader
-        title="AI Inline Assistant (Trợ lý Ngôn ngữ Tại chỗ)"
+    <div className="space-y-5">
+      <PageHeader
+        title="AI Inline Assistant"
         subtitle="Đăng nhập trực tiếp tài khoản Gemini / ChatGPT không cần API Key, hoặc kết nối CLI chính chủ / Local Ollama."
         rightSlot={
-          <button
-            type="button"
+          <Button
+            size="sm"
+            variant="primary"
             onClick={() =>
               void minkeyApi
                 .openAiCommandBar(
@@ -331,29 +331,21 @@ export function AiAssistantPage({
                   setStatusBanner({ ok: false, text: String(err) })
                 )
             }
-            className="btn-cta-primary flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-indigo-500 to-cyan-500 px-3.5 py-1.5 text-xs font-semibold text-white shadow-[0_0_16px_rgba(6,182,212,0.3)] hover:opacity-95 cursor-pointer"
           >
             <Play className="h-3.5 w-3.5" />
             <span>Mở thử AI Command Bar</span>
-          </button>
+          </Button>
         }
       />
 
       {statusBanner && (
-        <div
-          className={`rounded-xl border px-4 py-2.5 text-xs font-medium leading-relaxed ${
-            statusBanner.ok
-              ? "border-emerald-400/35 bg-emerald-500/15 text-emerald-200"
-              : "border-rose-400/35 bg-rose-500/15 text-rose-200"
-          }`}
-        >
+        <InlineBanner tone={statusBanner.ok ? "ok" : "err"}>
           {statusBanner.text}
-        </div>
+        </InlineBanner>
       )}
 
-      {/* Tier 1: Login-Based (Zero API Key) */}
-      <GlassCard className="space-y-4">
-        <GlassToggle
+      <SettingGroup>
+        <SwitchRow
           checked={ai.enabled}
           onChange={(next) =>
             void persistAi({
@@ -365,22 +357,25 @@ export function AiAssistantPage({
           }
           label={`Kích hoạt Phím tắt AI Toàn cục (${ai.hotkey_label})`}
           description="Bôi đen bất kỳ đoạn văn bản nào và bấm Ctrl + Shift + Space để gọi trợ lý AI tức thì."
-          badge="Live"
         />
+      </SettingGroup>
 
-        <div className="flex items-center justify-between pt-1">
+      {/* Tier 1: Login-Based Providers */}
+      <SurfaceCard className="space-y-3.5">
+        <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <LogIn className="h-4 w-4 text-cyan-400" />
-            <h3 className="text-sm font-semibold text-white">
-              Đăng nhập Tài khoản trực tiếp (Không cần API Key)
-            </h3>
+            <LogIn
+              className="h-4 w-4"
+              style={{ color: "var(--accent-text)" }}
+            />
+            <h2 className="text-[13px] font-semibold text-[var(--text-primary)]">
+              Đăng nhập tài khoản trực tiếp (Không cần API Key)
+            </h2>
           </div>
-          <span className="rounded-full bg-cyan-500/15 border border-cyan-400/30 px-2.5 py-0.5 text-[10px] font-semibold text-cyan-200">
-            Khuyên dùng
-          </span>
+          <StatusPill tone="accent">Khuyên dùng</StatusPill>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
           {LOGIN_PROVIDERS.map((p) => {
             const active = ai.provider === p.id;
             return (
@@ -388,25 +383,35 @@ export function AiAssistantPage({
                 key={p.id}
                 type="button"
                 onClick={() => selectProvider(p.id, p.modelDefault)}
-                className={`rounded-xl border p-4 text-left transition-all cursor-pointer ${
+                className="rounded-xl border p-3.5 text-left transition-colors cursor-pointer"
+                style={
                   active
-                    ? "border-cyan-400/50 bg-gradient-to-br from-indigo-500/20 to-cyan-500/12 shadow-[0_0_20px_rgba(6,182,212,0.14)]"
-                    : "border-white/[0.08] bg-white/[0.02] hover:border-white/20"
-                }`}
+                    ? {
+                        backgroundColor: "var(--accent-soft)",
+                        borderColor: "var(--accent-border)",
+                      }
+                    : {
+                        backgroundColor: "var(--bg-recessed)",
+                        borderColor: "var(--border-subtle)",
+                      }
+                }
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-white">
+                  <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">
                     {p.title}
                   </span>
                   {active ? (
-                    <Check className="h-4 w-4 text-cyan-300 shrink-0" />
+                    <Check
+                      className="h-4 w-4 shrink-0"
+                      style={{ color: "var(--accent-text)" }}
+                    />
                   ) : (
-                    <span className="rounded-md bg-white/[0.06] px-2 py-0.5 text-[10px] text-slate-300">
+                    <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] text-[var(--text-muted)] shrink-0">
                       {p.tag}
                     </span>
                   )}
                 </div>
-                <p className="mt-1.5 text-[11px] text-slate-400 leading-relaxed">
+                <p className="mt-1 text-[11.5px] text-[var(--text-secondary)] leading-relaxed">
                   {p.desc}
                 </p>
               </button>
@@ -414,55 +419,52 @@ export function AiAssistantPage({
           })}
         </div>
 
-        {/* Contextual Action Panel for Web Companion Login */}
+        {/* Web Companion Setup */}
         {isWebMode && (
-          <div className="rounded-xl border border-cyan-400/30 bg-cyan-950/20 p-4 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <div className="text-xs font-semibold text-cyan-100">
-                  {ai.provider === "chatgpt_web"
-                    ? "Đăng nhập ChatGPT Web Companion"
-                    : "Đăng nhập Google Gemini Web Companion"}
-                </div>
-                <p className="mt-1 text-[11px] text-slate-300 leading-relaxed">
-                  Bấm nút bên cạnh để mở cửa sổ đăng nhập chính chủ (phiên đăng
-                  nhập được lưu vĩnh viễn trong WebView2 của bạn). Sau khi đăng
-                  nhập xong, bạn có thể đóng cửa sổ đó lại và dùng{" "}
-                  <kbd className="kbd-cap">Ctrl + Shift + Space</kbd> bất cứ lúc
-                  nào!
-                </p>
+          <div className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-recessed)] p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                {ai.provider === "chatgpt_web"
+                  ? "Đăng nhập ChatGPT Web Companion"
+                  : "Đăng nhập Google Gemini Web Companion"}
               </div>
-
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={async () => {
-                    try {
-                      await minkeyApi.openWebAiLogin(ai.provider);
-                    } catch (err) {
-                      setStatusBanner({ ok: false, text: String(err) });
-                    }
-                  }}
-                  className="btn-cta-primary flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-indigo-500 to-cyan-500 px-4 py-2 text-xs font-semibold text-white shadow-[0_0_16px_rgba(6,182,212,0.3)] hover:opacity-95 cursor-pointer"
-                >
-                  <ExternalLink className="h-3.5 w-3.5" />
-                  <span>
-                    {ai.provider === "chatgpt_web"
-                      ? "Mở & Đăng nhập ChatGPT"
-                      : "Mở & Đăng nhập Gemini"}
-                  </span>
-                </button>
-              </div>
+              <p className="mt-1 text-[12px] text-[var(--text-secondary)] leading-relaxed">
+                Phiên đăng nhập được lưu cục bộ trong WebView2. Sau khi đăng
+                nhập xong, bạn có thể đóng cửa sổ đó lại và gọi{" "}
+                <Keycap>Ctrl + Shift + Space</Keycap> bất cứ lúc nào.
+              </p>
             </div>
+
+            <Button
+              size="sm"
+              variant="primary"
+              onClick={async () => {
+                try {
+                  await minkeyApi.openWebAiLogin(ai.provider);
+                } catch (err) {
+                  setStatusBanner({ ok: false, text: String(err) });
+                }
+              }}
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              <span>
+                {ai.provider === "chatgpt_web"
+                  ? "Mở & Đăng nhập ChatGPT"
+                  : "Mở & Đăng nhập Gemini"}
+              </span>
+            </Button>
           </div>
         )}
 
-        {/* Contextual Action Panel for Official CLI OAuth Login */}
+        {/* CLI OAuth Setup */}
         {isCliMode && (
-          <div className="rounded-xl border border-indigo-400/30 bg-indigo-950/25 p-4 space-y-3">
+          <div className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-recessed)] p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-xs font-semibold text-white">
-                <Terminal className="h-4 w-4 text-cyan-300" />
+              <div className="flex items-center gap-2 text-[12.5px] font-semibold text-[var(--text-primary)]">
+                <Terminal
+                  className="h-4 w-4"
+                  style={{ color: "var(--accent-text)" }}
+                />
                 <span>
                   {ai.provider === "gemini_cli"
                     ? "Google Gemini / Antigravity CLI (agy)"
@@ -470,59 +472,57 @@ export function AiAssistantPage({
                 </span>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5">
                 {cliInstalled ? (
-                  <span className="flex items-center gap-1 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
-                    <ShieldCheck className="h-3.5 w-3.5" />
-                    <span>Đã cài sẵn trên máy</span>
-                  </span>
+                  <StatusPill tone="ok">
+                    <ShieldCheck className="h-3 w-3" />
+                    <span>Đã cài trên máy</span>
+                  </StatusPill>
                 ) : (
-                  <span className="rounded-full border border-amber-400/35 bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-medium text-amber-200">
-                    Chưa cài đặt
-                  </span>
+                  <StatusPill tone="warn">Chưa cài đặt</StatusPill>
                 )}
-                <button
-                  type="button"
-                  onClick={() => void refreshCliStatus()}
+                <Button
+                  size="sm"
+                  variant="ghost"
                   title="Kiểm tra lại trạng thái cài đặt CLI"
-                  className="rounded-lg p-1.5 text-slate-400 hover:bg-white/10 hover:text-white cursor-pointer"
+                  onClick={() => void refreshCliStatus()}
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
-                </button>
+                </Button>
               </div>
             </div>
 
             {cliPath && (
-              <div className="font-mono text-[10px] text-slate-400 truncate">
+              <div className="font-mono text-[11px] text-[var(--text-muted)] truncate">
                 Đường dẫn: {cliPath}
               </div>
             )}
 
-            <p className="text-[11px] text-slate-300 leading-relaxed">
-              Nhấn nút bên dưới để mở cửa sổ Terminal cài đặt tự động (nếu chưa
-              có) và mở trình duyệt đăng nhập bằng tài khoản{" "}
+            <p className="text-[12px] text-[var(--text-secondary)] leading-relaxed">
+              Mở cửa sổ Terminal cài đặt tự động (nếu chưa có) và xác thực bằng
+              tài khoản{" "}
               <strong>
                 {ai.provider === "gemini_cli" ? "Google" : "ChatGPT Plus / Pro"}
               </strong>{" "}
-              chính chủ. Sau khi đăng nhập xong, MinKey sẽ chạy ngầm và thay thế
-              chữ tại chỗ hoàn toàn tự động!
+              chính chủ. Sau khi đăng nhập xong, MinKey chạy ngầm và thay thế
+              văn bản tại chỗ hoàn toàn tự động.
             </p>
 
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
+              <Button
+                size="sm"
+                variant="primary"
                 onClick={async () => {
                   try {
                     await minkeyApi.launchCliLogin(ai.provider);
                     setStatusBanner({
                       ok: true,
-                      text: "Đã mở cửa sổ PowerShell đăng nhập (Standard User). Sau khi đăng nhập xong trên trình duyệt, hãy bấm 'Kiểm tra kết nối'!",
+                      text: "Đã mở cửa sổ PowerShell đăng nhập. Sau khi đăng nhập xong trên trình duyệt, hãy bấm 'Kiểm tra kết nối CLI'!",
                     });
                   } catch (err) {
                     setStatusBanner({ ok: false, text: String(err) });
                   }
                 }}
-                className="btn-cta-primary flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-indigo-500 to-cyan-500 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
               >
                 <LogIn className="h-3.5 w-3.5" />
                 <span>
@@ -534,36 +534,39 @@ export function AiAssistantPage({
                       ? "Cài đặt & Đăng nhập Google CLI"
                       : "Cài đặt & Đăng nhập ChatGPT CLI"}
                 </span>
-              </button>
+              </Button>
 
-              <button
-                type="button"
+              <Button
+                size="sm"
+                variant="secondary"
                 disabled={testing}
                 onClick={() => void handleTestConnection()}
-                className="flex items-center gap-1.5 rounded-xl border border-indigo-400/35 bg-indigo-500/20 px-3.5 py-2 text-xs font-semibold text-indigo-200 hover:bg-indigo-500/30 disabled:opacity-50 cursor-pointer"
               >
                 {testing ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <Loader2 className="h-3.5 w-3.5 mk-spinner" />
                 ) : (
                   <Sparkles className="h-3.5 w-3.5" />
                 )}
                 <span>Kiểm tra kết nối CLI</span>
-              </button>
+              </Button>
             </div>
           </div>
         )}
-      </GlassCard>
+      </SurfaceCard>
 
-      {/* Tier 2: Advanced API Key & Local Ollama */}
-      <GlassCard className="space-y-4">
+      {/* Tier 2: API Key & Local Ollama */}
+      <SurfaceCard className="space-y-3.5">
         <div className="flex items-center gap-2">
-          <KeyRound className="h-4 w-4 text-indigo-400" />
-          <h3 className="text-sm font-semibold text-white">
-            Tuỳ chọn Nâng cao: API Key hoặc Local Ollama Offline
-          </h3>
+          <KeyRound
+            className="h-4 w-4"
+            style={{ color: "var(--accent-text)" }}
+          />
+          <h2 className="text-[13px] font-semibold text-[var(--text-primary)]">
+            Tuỳ chọn nâng cao: API Key hoặc Local Ollama Offline
+          </h2>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
           {API_PROVIDERS.map((p) => {
             const active = ai.provider === p.id;
             return (
@@ -573,19 +576,31 @@ export function AiAssistantPage({
                 onClick={() =>
                   selectProvider(p.id, p.modelDefault, p.endpointDefault)
                 }
-                className={`rounded-xl border p-3.5 text-left transition-all cursor-pointer ${
+                className="rounded-xl border p-3.5 text-left transition-colors cursor-pointer"
+                style={
                   active
-                    ? "border-cyan-400/45 bg-gradient-to-br from-indigo-500/20 to-cyan-500/10"
-                    : "border-white/[0.07] bg-white/[0.02] hover:border-white/20"
-                }`}
+                    ? {
+                        backgroundColor: "var(--accent-soft)",
+                        borderColor: "var(--accent-border)",
+                      }
+                    : {
+                        backgroundColor: "var(--bg-recessed)",
+                        borderColor: "var(--border-subtle)",
+                      }
+                }
               >
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-white">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">
                     {p.title}
                   </span>
-                  {active && <Check className="h-4 w-4 text-cyan-300" />}
+                  {active && (
+                    <Check
+                      className="h-4 w-4 shrink-0"
+                      style={{ color: "var(--accent-text)" }}
+                    />
+                  )}
                 </div>
-                <p className="mt-1 text-[11px] text-slate-400 leading-relaxed">
+                <p className="mt-1 text-[11.5px] text-[var(--text-secondary)] leading-relaxed">
                   {p.desc}
                 </p>
               </button>
@@ -594,14 +609,14 @@ export function AiAssistantPage({
         </div>
 
         {isApiOrLocal && (
-          <>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+          <div className="space-y-3 pt-1">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="block text-[11px] text-slate-400 mb-1">
-                  Tên Mô hình (Model ID)
+                <label className="block text-[11.5px] font-medium text-[var(--text-muted)] mb-1">
+                  Tên mô hình (Model ID)
                 </label>
                 <div className="relative">
-                  <Bot className="absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-400" />
+                  <Bot className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
                   <input
                     type="text"
                     value={modelDraft}
@@ -611,17 +626,17 @@ export function AiAssistantPage({
                       scheduleAiFieldSave(val, endpointDraft);
                     }}
                     onBlur={() => void flushAiFieldSave()}
-                    className="w-full rounded-xl border border-white/12 bg-black/35 pl-9 pr-3 py-2 font-mono text-xs text-white focus:border-cyan-400 focus:outline-none"
+                    className="control-input h-9 w-full rounded-lg pl-9 pr-3 font-mono text-[12px]"
                   />
                 </div>
               </div>
 
               <div>
-                <label className="block text-[11px] text-slate-400 mb-1">
+                <label className="block text-[11.5px] font-medium text-[var(--text-muted)] mb-1">
                   Endpoint URL (Ollama / Custom HTTPS Proxy)
                 </label>
                 <div className="relative">
-                  <Globe className="absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-400" />
+                  <Globe className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
                   <input
                     type="text"
                     value={endpointDraft}
@@ -632,29 +647,32 @@ export function AiAssistantPage({
                     }}
                     onBlur={() => void flushAiFieldSave()}
                     placeholder="Để trống dùng Endpoint chính thức"
-                    className="w-full rounded-xl border border-white/12 bg-black/35 pl-9 pr-3 py-2 font-mono text-xs text-white placeholder-slate-500 focus:border-cyan-400 focus:outline-none"
+                    className="control-input h-9 w-full rounded-lg pl-9 pr-3 font-mono text-[12px]"
                   />
                 </div>
               </div>
             </div>
 
-            <div className="rounded-xl border border-white/10 bg-black/30 p-4 space-y-3">
+            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-recessed)] p-3.5 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-xs font-semibold text-white">
-                  <Lock className="h-4 w-4 text-emerald-400" />
-                  <span>Kho lưu khoá bảo mật (Windows Credential Manager)</span>
+                <div className="flex items-center gap-2 text-[12.5px] font-semibold text-[var(--text-primary)]">
+                  <Lock
+                    className="h-4 w-4"
+                    style={{ color: "var(--status-ok)" }}
+                  />
+                  <span>Windows Credential Manager Vault</span>
                 </div>
                 {ai.has_api_key && (
-                  <span className="flex items-center gap-1.5 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
-                    <ShieldCheck className="h-3.5 w-3.5" />
+                  <StatusPill tone="ok">
+                    <ShieldCheck className="h-3 w-3" />
                     <span>Đã lưu an toàn</span>
-                  </span>
+                  </StatusPill>
                 )}
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
                 <div className="relative flex-1 min-w-[200px]">
-                  <KeyRound className="absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-400" />
+                  <KeyRound className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
                   <input
                     type="password"
                     value={apiKeyDraft}
@@ -665,73 +683,76 @@ export function AiAssistantPage({
                         ? "Nhập khoá mới để thay thế..."
                         : "Dán API Key vào đây (không cần nếu dùng Ollama)..."
                     }
-                    className="w-full rounded-xl border border-white/12 bg-black/40 pl-9 pr-3 py-2 font-mono text-xs text-white placeholder-slate-500 focus:border-cyan-400 focus:outline-none"
+                    className="control-input h-9 w-full rounded-lg pl-9 pr-3 font-mono text-[12px]"
                   />
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void handleSaveKey()}
+                <Button
+                  size="sm"
+                  variant="primary"
                   disabled={!apiKeyDraft.trim()}
-                  className="rounded-xl border border-cyan-400/35 bg-cyan-500/20 px-3.5 py-2 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/30 disabled:opacity-40 cursor-pointer"
+                  onClick={() => void handleSaveKey()}
                 >
                   Lưu vào Vault
-                </button>
+                </Button>
                 {ai.has_api_key && (
-                  <button
-                    type="button"
-                    onClick={() => void handleDeleteKey()}
+                  <Button
+                    size="sm"
+                    variant="danger"
                     title="Xoá API Key"
-                    className="rounded-xl border border-rose-400/25 bg-rose-500/10 p-2 text-rose-300 hover:bg-rose-500/20 cursor-pointer"
+                    onClick={() => void handleDeleteKey()}
                   >
-                    <Trash2 className="h-4 w-4" />
-                  </button>
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </Button>
                 )}
-                <button
-                  type="button"
+                <Button
+                  size="sm"
+                  variant="secondary"
                   disabled={testing}
                   onClick={() => void handleTestConnection()}
-                  className="flex items-center gap-1.5 rounded-xl border border-indigo-400/35 bg-indigo-500/20 px-3.5 py-2 text-xs font-semibold text-indigo-200 hover:bg-indigo-500/30 disabled:opacity-50 cursor-pointer"
                 >
                   {testing ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <Loader2 className="h-3.5 w-3.5 mk-spinner" />
                   ) : (
                     <Sparkles className="h-3.5 w-3.5" />
                   )}
                   <span>Kiểm tra kết nối</span>
-                </button>
+                </Button>
               </div>
             </div>
-          </>
+          </div>
         )}
-      </GlassCard>
+      </SurfaceCard>
 
-      {/* Builtin Quick Actions Preview */}
-      <GlassCard className="space-y-3">
+      {/* Quick Actions Reference */}
+      <SurfaceCard className="space-y-3">
         <div className="flex items-center gap-2">
-          <Wand2 className="h-4 w-4 text-indigo-400" />
-          <h3 className="text-sm font-semibold text-white">
-            Phím tắt Một-Chạm bên trong AI Command Bar
-          </h3>
+          <Wand2
+            className="h-4 w-4"
+            style={{ color: "var(--accent-text)" }}
+          />
+          <h2 className="text-[13px] font-semibold text-[var(--text-primary)]">
+            Phím tắt một chạm bên trong AI Command Bar
+          </h2>
         </div>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
           {BUILTIN_ACTIONS.map((act) => (
             <div
               key={act.title}
-              className="rounded-xl border border-white/[0.07] bg-white/[0.02] p-3.5"
+              className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-recessed)] p-3"
             >
               <div className="flex items-center justify-between gap-2">
-                <div className="text-xs font-semibold text-cyan-200">
+                <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
                   {act.title}
                 </div>
-                <kbd className="kbd-cap">{act.key}</kbd>
+                <Keycap>{act.key}</Keycap>
               </div>
-              <p className="mt-1.5 text-[11px] text-slate-400 leading-relaxed">
+              <p className="mt-1 text-[11.5px] text-[var(--text-secondary)] leading-relaxed">
                 {act.desc}
               </p>
             </div>
           ))}
         </div>
-      </GlassCard>
+      </SurfaceCard>
     </div>
   );
 }

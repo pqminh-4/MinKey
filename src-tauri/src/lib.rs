@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
 use std::thread;
 
-use config_store::{AiAssistantConfig, PersistentStore, UserProfile};
+use config_store::{
+    AiAssistantConfig, PersistentStore, UserProfile, normalize_performance_mode,
+    normalize_ui_accent, normalize_ui_theme,
+};
 use minkey_ai::{
     AiExecutionResult, AiQuickAction, AiRuntimeConfig, CliLoginStatus,
     build_web_companion_prompt, build_web_companion_url, delete_api_key, detect_cli_status,
@@ -18,15 +21,16 @@ use minkey_core::{
     TextCaseTransform, convert_text,
 };
 use minkey_platform_win::{
-    AutoStartStatus, CapturedSelection, ForegroundAppInfo, PlatformEvent, PlatformService,
-    PlatformSettings, SharedState, SingleInstanceGuard, can_use_elevated_auto_start,
-    capture_inline_selection, clamp_hud_to_monitor_sized, commit_inline_replacement,
-    disable_windows_restart_manager, get_app_icon_data_url, get_monitor_dpi_at_point,
-    is_running_as_admin, open_url_unelevated, query_auto_start_status, query_caret_or_cursor_point,
-    read_clipboard_text, reconcile_auto_start_silent, refocus_window, request_relaunch_as_admin,
-    request_relaunch_as_admin_with_args, set_auto_start_configured,
-    signal_existing_instance_open_dashboard, try_handle_autostart_helper_cli,
-    update_run_registry_minimized_only, write_clipboard_text,
+    AutoStartStatus, CapturedSelection, ForegroundAppInfo, HardwareProfile, PlatformEvent,
+    PlatformService, PlatformSettings, SharedState, SingleInstanceGuard, accent_name_to_id,
+    can_use_elevated_auto_start, capture_inline_selection, clamp_hud_to_monitor_sized,
+    commit_inline_replacement, detect_hardware_profile, disable_windows_restart_manager,
+    get_app_icon_data_url, get_monitor_dpi_at_point, is_running_as_admin, open_url_unelevated,
+    query_auto_start_status, query_caret_or_cursor_point, read_clipboard_text,
+    reconcile_auto_start_silent, refocus_window, request_relaunch_as_admin,
+    request_relaunch_as_admin_with_args, resolve_effective_performance_mode,
+    set_auto_start_configured, signal_existing_instance_open_dashboard,
+    try_handle_autostart_helper_cli, update_run_registry_minimized_only, write_clipboard_text,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{
@@ -49,8 +53,17 @@ static PROFILE_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 static DASHBOARD_VISIBLE: AtomicBool = AtomicBool::new(false);
 static DASHBOARD_READY: AtomicBool = AtomicBool::new(false);
 static DASHBOARD_OPENING: AtomicBool = AtomicBool::new(false);
-static DASHBOARD_APPLIED_THEME: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-static AI_BAR_APPLIED_THEME: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static SANDBOX_TELEMETRY_DEMAND: AtomicBool = AtomicBool::new(false);
+static DASHBOARD_APPLIED_SURFACE: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
+static AI_BAR_APPLIED_SURFACE: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppearancePayload {
+    pub ui_theme: String,
+    pub ui_accent: String,
+    pub performance_mode: String,
+    pub effective_performance_mode: String,
+}
 
 const MAX_PROFILES: usize = 32;
 const MAX_PROFILE_NAME_CHARS: usize = 64;
@@ -63,18 +76,44 @@ fn cached_can_use_elevated_auto_start() -> bool {
     *CACHED_CAN_ELEVATE_AUTOSTART.get_or_init(can_use_elevated_auto_start)
 }
 
-fn set_dashboard_visible(app: &AppHandle, visible: bool) {
-    DASHBOARD_VISIBLE.store(visible, Ordering::SeqCst);
-    if let Some(st) = app.try_state::<AppManagedState>() {
-        st.shared.set_telemetry_active(visible);
-    }
+fn sync_telemetry_gate(app: &AppHandle) {
+    let visible = DASHBOARD_VISIBLE.load(Ordering::SeqCst);
+    let Some(st) = app.try_state::<AppManagedState>() else {
+        return;
+    };
+    let effective_lite = {
+        let store = lock_store(&st);
+        let hw = detect_hardware_profile();
+        resolve_effective_performance_mode(&store.performance_mode, &hw) == "lite"
+    };
+    let active = visible && (!effective_lite || SANDBOX_TELEMETRY_DEMAND.load(Ordering::SeqCst));
+    st.shared.set_telemetry_active(active);
 }
 
-fn reset_applied_theme(slot: &OnceLock<Mutex<Option<String>>>) {
+fn set_dashboard_visible(app: &AppHandle, visible: bool) {
+    DASHBOARD_VISIBLE.store(visible, Ordering::SeqCst);
+    if !visible {
+        SANDBOX_TELEMETRY_DEMAND.store(false, Ordering::SeqCst);
+    }
+    sync_telemetry_gate(app);
+}
+
+fn reset_applied_surface(slot: &OnceLock<Mutex<Option<(String, String)>>>) {
     *slot
         .get_or_init(|| Mutex::new(None))
         .lock()
         .unwrap_or_else(|p| p.into_inner()) = None;
+}
+
+fn sync_shared_hud_visuals(shared: &SharedState, theme: &str, accent: &str, perf_mode: &str) -> String {
+    let hw = detect_hardware_profile();
+    let effective = resolve_effective_performance_mode(perf_mode, &hw).to_string();
+    shared.set_hud_visual_prefs(
+        effective == "lite",
+        theme == "light",
+        accent_name_to_id(accent),
+    );
+    effective
 }
 
 pub struct AppManagedState {
@@ -176,6 +215,10 @@ pub struct AppSnapshot {
     pub profiles: Vec<ProfileBrief>,
     pub eco_ram_mode: bool,
     pub ui_theme: String,
+    pub ui_accent: String,
+    pub performance_mode: String,
+    pub effective_performance_mode: String,
+    pub hardware_profile: HardwareProfile,
     pub is_admin: bool,
     pub is_portable: bool,
     pub can_use_elevated_auto_start: bool,
@@ -223,6 +266,8 @@ fn build_snapshot(managed: &AppManagedState, consume_open_modal: bool) -> AppSna
         profiles,
         eco_ram_mode,
         ui_theme,
+        ui_accent,
+        performance_mode,
         start_minimized_to_tray,
         auto_elevate_admin,
         auto_check_updates,
@@ -242,12 +287,17 @@ fn build_snapshot(managed: &AppManagedState, consume_open_modal: bool) -> AppSna
             profiles,
             store.eco_ram_mode,
             store.ui_theme.clone(),
+            store.ui_accent.clone(),
+            store.performance_mode.clone(),
             store.start_minimized_to_tray,
             store.auto_elevate_admin,
             store.auto_check_updates,
             store.active_profile().ai.clone(),
         )
     };
+    let hardware_profile = detect_hardware_profile();
+    let effective_performance_mode =
+        resolve_effective_performance_mode(&performance_mode, &hardware_profile).to_string();
 
     let auto_start_status = managed
         .auto_start_cache
@@ -285,6 +335,10 @@ fn build_snapshot(managed: &AppManagedState, consume_open_modal: bool) -> AppSna
         profiles,
         eco_ram_mode,
         ui_theme,
+        ui_accent,
+        performance_mode,
+        effective_performance_mode,
+        hardware_profile,
         is_admin: cached_is_admin(),
         is_portable: is_portable_runtime(),
         can_use_elevated_auto_start: can_elevate_autostart,
@@ -414,32 +468,72 @@ fn update_ai_settings(
 }
 
 #[tauri::command]
+fn set_live_telemetry_demand(app: AppHandle, active: bool) {
+    SANDBOX_TELEMETRY_DEMAND.store(active, Ordering::SeqCst);
+    sync_telemetry_gate(&app);
+}
+
+#[tauri::command]
 fn set_app_preferences(
     app: AppHandle,
     eco_ram_mode: bool,
     ui_theme: String,
+    ui_accent: Option<String>,
+    performance_mode: Option<String>,
     state: State<'_, AppManagedState>,
 ) -> AppSnapshot {
-    let normalized_theme = if ui_theme == "light" {
-        "light".to_string()
-    } else {
-        "dark".to_string()
-    };
-    {
+    let normalized_theme = normalize_ui_theme(&ui_theme);
+    let (normalized_accent, normalized_perf) = {
         let mut store = lock_store(&state);
+        let next_accent = ui_accent
+            .as_deref()
+            .map(normalize_ui_accent)
+            .unwrap_or_else(|| normalize_ui_accent(&store.ui_accent));
+        let next_perf = performance_mode
+            .as_deref()
+            .map(normalize_performance_mode)
+            .unwrap_or_else(|| normalize_performance_mode(&store.performance_mode));
         store.eco_ram_mode = eco_ram_mode;
         store.ui_theme = normalized_theme.clone();
+        store.ui_accent = next_accent.clone();
+        store.performance_mode = next_perf.clone();
         if let Err(err) = store.save() {
             eprintln!("[MinKey] save error in set_app_preferences: {err}");
         }
-    }
+        (next_accent, next_perf)
+    };
+
+    let effective_perf = sync_shared_hud_visuals(
+        &state.shared,
+        &normalized_theme,
+        &normalized_accent,
+        &normalized_perf,
+    );
+    sync_telemetry_gate(&app);
+
     if let Some(win) = app.get_webview_window("dashboard") {
-        apply_window_vibrancy_if_needed(&win, &normalized_theme, &DASHBOARD_APPLIED_THEME);
+        apply_window_surface_if_needed(
+            &win,
+            &normalized_theme,
+            &effective_perf,
+            &DASHBOARD_APPLIED_SURFACE,
+        );
     }
     if let Some(win) = app.get_webview_window("ai-bar") {
-        apply_window_vibrancy_if_needed(&win, &normalized_theme, &AI_BAR_APPLIED_THEME);
+        apply_window_surface_if_needed(
+            &win,
+            &normalized_theme,
+            &effective_perf,
+            &AI_BAR_APPLIED_SURFACE,
+        );
     }
-    // Notify any open secondary windows (e.g. `ai-bar`) so their DOM theme syncs instantaneously!
+    let payload = AppearancePayload {
+        ui_theme: normalized_theme.clone(),
+        ui_accent: normalized_accent,
+        performance_mode: normalized_perf,
+        effective_performance_mode: effective_perf,
+    };
+    let _ = app.emit("minkey://appearance-changed", &payload);
     let _ = app.emit("minkey://theme-changed", &normalized_theme);
     build_snapshot(&state, false)
 }
@@ -680,11 +774,9 @@ fn import_backup_json(
         }
     }
 
-    parsed.ui_theme = if parsed.ui_theme == "light" {
-        "light".to_string()
-    } else {
-        "dark".to_string()
-    };
+    parsed.ui_theme = normalize_ui_theme(&parsed.ui_theme);
+    parsed.ui_accent = normalize_ui_accent(&parsed.ui_accent);
+    parsed.performance_mode = normalize_performance_mode(&parsed.performance_mode);
 
     if !parsed
         .profiles
@@ -694,14 +786,19 @@ fn import_backup_json(
         parsed.active_profile_id = parsed.profiles[0].id.clone();
     }
 
-    let (active, imported_theme) = {
+    let (active, imported_theme, imported_accent, imported_perf) = {
         let mut store = lock_store(&state);
         // Preserve local OS privilege/auto-start preferences rather than letting an untrusted backup flip them
         parsed.auto_elevate_admin = store.auto_elevate_admin;
         parsed.start_minimized_to_tray = store.start_minimized_to_tray;
         *store = parsed;
         store.save()?;
-        (store.active_profile().clone(), store.ui_theme.clone())
+        (
+            store.active_profile().clone(),
+            store.ui_theme.clone(),
+            store.ui_accent.clone(),
+            store.performance_mode.clone(),
+        )
     };
 
     state.shared.update_engine_config(active.engine);
@@ -709,12 +806,37 @@ fn import_backup_json(
     state.shared.set_snippets(active.snippets);
     state.shared.set_ai_hotkey_enabled(active.ai.enabled);
 
+    let effective_perf = sync_shared_hud_visuals(
+        &state.shared,
+        &imported_theme,
+        &imported_accent,
+        &imported_perf,
+    );
+    sync_telemetry_gate(&app);
+
     if let Some(win) = app.get_webview_window("dashboard") {
-        apply_window_vibrancy_if_needed(&win, &imported_theme, &DASHBOARD_APPLIED_THEME);
+        apply_window_surface_if_needed(
+            &win,
+            &imported_theme,
+            &effective_perf,
+            &DASHBOARD_APPLIED_SURFACE,
+        );
     }
     if let Some(win) = app.get_webview_window("ai-bar") {
-        apply_window_vibrancy_if_needed(&win, &imported_theme, &AI_BAR_APPLIED_THEME);
+        apply_window_surface_if_needed(
+            &win,
+            &imported_theme,
+            &effective_perf,
+            &AI_BAR_APPLIED_SURFACE,
+        );
     }
+    let payload = AppearancePayload {
+        ui_theme: imported_theme.clone(),
+        ui_accent: imported_accent,
+        performance_mode: imported_perf,
+        effective_performance_mode: effective_perf,
+    };
+    let _ = app.emit("minkey://appearance-changed", &payload);
     let _ = app.emit("minkey://theme-changed", &imported_theme);
 
     Ok(build_snapshot(&state, false))
@@ -727,7 +849,7 @@ fn close_dashboard_window(app: AppHandle, state: State<'_, AppManagedState>) {
     if let Some(win) = app.get_webview_window("dashboard") {
         if eco {
             DASHBOARD_READY.store(false, Ordering::SeqCst);
-            reset_applied_theme(&DASHBOARD_APPLIED_THEME);
+            reset_applied_surface(&DASHBOARD_APPLIED_SURFACE);
             let _ = win.destroy();
         } else {
             let _ = win.hide();
@@ -1253,45 +1375,100 @@ fn position_ai_bar_near_anchor(win: &WebviewWindow, anchor: (i32, i32)) {
     let _ = win.set_position(PhysicalPosition::new(clamped_x, clamped_y));
 }
 
-fn current_ui_theme(app: &AppHandle) -> String {
-    app.try_state::<AppManagedState>()
-        .map(|s| lock_store(&s).ui_theme.clone())
-        .unwrap_or_else(|| "dark".to_string())
+fn current_appearance_payload(app: &AppHandle) -> AppearancePayload {
+    let hw = detect_hardware_profile();
+    let (ui_theme, ui_accent, performance_mode) = app
+        .try_state::<AppManagedState>()
+        .map(|s| {
+            let store = lock_store(&s);
+            (
+                store.ui_theme.clone(),
+                store.ui_accent.clone(),
+                store.performance_mode.clone(),
+            )
+        })
+        .unwrap_or_else(|| {
+            (
+                "dark".to_string(),
+                "sapphire".to_string(),
+                "auto".to_string(),
+            )
+        });
+    let effective_performance_mode =
+        resolve_effective_performance_mode(&performance_mode, &hw).to_string();
+    AppearancePayload {
+        ui_theme,
+        ui_accent,
+        performance_mode,
+        effective_performance_mode,
+    }
+}
+
+fn build_appearance_bootstrap_script(app: &AppHandle) -> String {
+    let appearance = current_appearance_payload(app);
+    match serde_json::to_string(&appearance) {
+        Ok(json) => {
+            let safe = json
+                .replace('<', "\\u003c")
+                .replace('\u{2028}', "\\u2028")
+                .replace('\u{2029}', "\\u2029");
+            format!("window.__MINKEY_APPEARANCE__ = {safe};")
+        }
+        Err(_) => String::new(),
+    }
 }
 
 pub fn show_or_create_ai_bar(app: &AppHandle, capture: &CapturedSelection) {
-    let theme = current_ui_theme(app);
+    let appearance = current_appearance_payload(app);
+    let is_lite = appearance.effective_performance_mode == "lite";
     if let Some(win) = app.get_webview_window("ai-bar") {
-        resume_webview2(&win);
+        resume_webview2(&win, is_lite);
         position_ai_bar_near_anchor(&win, capture.anchor_point);
-        apply_window_vibrancy_if_needed(&win, &theme, &AI_BAR_APPLIED_THEME);
+        apply_window_surface_if_needed(
+            &win,
+            &appearance.ui_theme,
+            &appearance.effective_performance_mode,
+            &AI_BAR_APPLIED_SURFACE,
+        );
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
-        let _ = app.emit("minkey://theme-changed", &theme);
+        let _ = app.emit("minkey://appearance-changed", &appearance);
+        let _ = app.emit("minkey://theme-changed", &appearance.ui_theme);
         let _ = app.emit("minkey://ai-session", capture);
         return;
     }
 
-    if let Ok(win) = WebviewWindowBuilder::new(app, "ai-bar", WebviewUrl::App("index.html".into()))
+    let bg_color = window_bg_color(&appearance.ui_theme, is_lite);
+    let bootstrap = build_appearance_bootstrap_script(app);
+    let mut builder = WebviewWindowBuilder::new(app, "ai-bar", WebviewUrl::App("index.html".into()))
         .title("MinKey AI Inline Assistant")
-        .inner_size(620.0, 460.0)
-        .background_color(tauri::window::Color(10, 14, 24, 0))
+        .inner_size(620.0, 468.0)
+        .background_color(bg_color)
         .resizable(false)
         .decorations(false)
         .transparent(true)
         .shadow(true)
         .always_on_top(true)
         .skip_taskbar(true)
-        .visible(false)
-        .build()
-    {
-        reset_applied_theme(&AI_BAR_APPLIED_THEME);
+        .visible(false);
+    if !bootstrap.is_empty() {
+        builder = builder.initialization_script(&bootstrap);
+    }
+
+    if let Ok(win) = builder.build() {
+        reset_applied_surface(&AI_BAR_APPLIED_SURFACE);
         position_ai_bar_near_anchor(&win, capture.anchor_point);
-        apply_window_vibrancy_if_needed(&win, &theme, &AI_BAR_APPLIED_THEME);
+        apply_window_surface_if_needed(
+            &win,
+            &appearance.ui_theme,
+            &appearance.effective_performance_mode,
+            &AI_BAR_APPLIED_SURFACE,
+        );
         let _ = win.show();
         let _ = win.set_focus();
-        let _ = app.emit("minkey://theme-changed", &theme);
+        let _ = app.emit("minkey://appearance-changed", &appearance);
+        let _ = app.emit("minkey://theme-changed", &appearance.ui_theme);
         let _ = app.emit("minkey://ai-session", capture);
     }
 }
@@ -1330,9 +1507,35 @@ fn suspend_webview2(win: &WebviewWindow) {
 fn suspend_webview2(_win: &WebviewWindow) {}
 
 #[cfg(target_os = "windows")]
-fn resume_webview2(win: &WebviewWindow) {
-    let _ = win.with_webview(|webview| unsafe {
+fn set_webview2_memory_target(win: &WebviewWindow, low: bool) {
+    let _ = win.with_webview(move |webview| unsafe {
         use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, ICoreWebView2_19,
+        };
+        use windows_core::Interface;
+
+        if let Ok(core) = webview.controller().CoreWebView2()
+            && let Ok(wv19) = core.cast::<ICoreWebView2_19>()
+        {
+            let level = if low {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+            } else {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+            };
+            let _ = wv19.SetMemoryUsageTargetLevel(level);
+        }
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_webview2_memory_target(_win: &WebviewWindow, _low: bool) {}
+
+#[cfg(target_os = "windows")]
+fn resume_webview2(win: &WebviewWindow, low_memory_mode: bool) {
+    let _ = win.with_webview(move |webview| unsafe {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
             COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, ICoreWebView2_3, ICoreWebView2_19,
         };
         use windows_core::Interface;
@@ -1344,47 +1547,78 @@ fn resume_webview2(win: &WebviewWindow) {
                 let _ = wv3.Resume();
             }
             if let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
-                let _ =
-                    wv19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
+                let level = if low_memory_mode {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                } else {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                };
+                let _ = wv19.SetMemoryUsageTargetLevel(level);
             }
         }
     });
 }
 
 #[cfg(not(target_os = "windows"))]
-fn resume_webview2(_win: &WebviewWindow) {}
+fn resume_webview2(_win: &WebviewWindow, _low_memory_mode: bool) {}
 
-fn apply_glass_vibrancy(win: &WebviewWindow, theme: &str) {
+fn window_bg_color(theme: &str, is_lite: bool) -> tauri::window::Color {
+    let alpha = if is_lite { 255 } else { 0 };
+    if theme == "light" {
+        tauri::window::Color(244, 246, 249, alpha)
+    } else {
+        tauri::window::Color(14, 17, 23, alpha)
+    }
+}
+
+fn apply_window_surface(win: &WebviewWindow, theme: &str, effective_perf: &str) {
+    let is_lite = effective_perf == "lite";
+    let _ = win.set_background_color(Some(window_bg_color(theme, is_lite)));
+    set_webview2_memory_target(win, is_lite);
+
     #[cfg(target_os = "windows")]
     {
         let is_light = theme == "light";
-        let tint = if is_light {
-            Some((244, 247, 252, 215))
+        if is_lite {
+            // Low-spec mode: completely disable DWM live backdrop blur for 60fps drag/resize!
+            let _ = window_vibrancy::clear_acrylic(win);
+            let _ = window_vibrancy::clear_mica(win);
         } else {
-            Some((10, 14, 24, 200))
-        };
-        if window_vibrancy::apply_acrylic(win, tint).is_err() {
-            let _ = window_vibrancy::apply_mica(win, Some(!is_light));
+            // Quality mode: prefer native Windows 11 Mica (far lighter & cleaner than Acrylic), fallback to subtle Acrylic.
+            let hw = detect_hardware_profile();
+            let mica_ok = hw.supports_mica
+                && window_vibrancy::apply_mica(win, Some(!is_light)).is_ok();
+            if !mica_ok {
+                let tint = if is_light {
+                    Some((244, 246, 249, 224))
+                } else {
+                    Some((14, 17, 23, 212))
+                };
+                if window_vibrancy::apply_acrylic(win, tint).is_err() {
+                    let _ = window_vibrancy::apply_mica(win, Some(!is_light));
+                }
+            }
         }
     }
 }
 
-/// Applies Windows Acrylic vibrancy ONLY on initial window creation or when the UI theme actually changed
-/// — preventing redundant DWM composition resets and blank repaints every time the window reopens from Tray!
-fn apply_window_vibrancy_if_needed(
+/// Applies Windows DWM surface (Mica/Acrylic vs Solid Opaque Lite) ONLY on initial creation or when
+/// theme / effective performance mode actually changes.
+fn apply_window_surface_if_needed(
     win: &WebviewWindow,
     theme: &str,
-    applied_slot: &OnceLock<Mutex<Option<String>>>,
+    effective_perf: &str,
+    applied_slot: &OnceLock<Mutex<Option<(String, String)>>>,
 ) {
     let mut guard = applied_slot
         .get_or_init(|| Mutex::new(None))
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    if guard.as_deref() == Some(theme) {
+    let key = (theme.to_string(), effective_perf.to_string());
+    if guard.as_ref() == Some(&key) {
         return;
     }
-    apply_glass_vibrancy(win, theme);
-    *guard = Some(theme.to_string());
+    apply_window_surface(win, theme, effective_perf);
+    *guard = Some(key);
 }
 
 fn reveal_dashboard_window(app: &AppHandle) {
@@ -1415,15 +1649,21 @@ fn build_dashboard_bootstrap_script(app: &AppHandle) -> String {
 }
 
 pub fn open_or_focus_dashboard(app: &AppHandle) {
-    let theme = current_ui_theme(app);
+    let appearance = current_appearance_payload(app);
+    let is_lite = appearance.effective_performance_mode == "lite";
     if let Some(win) = app.get_webview_window("dashboard") {
         // If the window is still cold-booting, let `dashboard_ready` reveal it once painted
-        // so we NEVER flash an empty Acrylic frame on rapid double-clicks!
+        // so we NEVER flash an empty frame on rapid double-clicks!
         if !DASHBOARD_READY.load(Ordering::SeqCst) {
             return;
         }
-        resume_webview2(&win);
-        apply_window_vibrancy_if_needed(&win, &theme, &DASHBOARD_APPLIED_THEME);
+        resume_webview2(&win, is_lite);
+        apply_window_surface_if_needed(
+            &win,
+            &appearance.ui_theme,
+            &appearance.effective_performance_mode,
+            &DASHBOARD_APPLIED_SURFACE,
+        );
         set_dashboard_visible(app, true);
         let _ = win.show();
         let _ = win.unminimize();
@@ -1440,14 +1680,10 @@ pub fn open_or_focus_dashboard(app: &AppHandle) {
     }
 
     DASHBOARD_READY.store(false, Ordering::SeqCst);
-    reset_applied_theme(&DASHBOARD_APPLIED_THEME);
+    reset_applied_surface(&DASHBOARD_APPLIED_SURFACE);
 
     let bootstrap_script = build_dashboard_bootstrap_script(app);
-    let bg_color = if theme == "light" {
-        tauri::window::Color(244, 247, 252, 0)
-    } else {
-        tauri::window::Color(10, 14, 24, 0)
-    };
+    let bg_color = window_bg_color(&appearance.ui_theme, is_lite);
 
     let mut builder =
         WebviewWindowBuilder::new(app, "dashboard", WebviewUrl::App("index.html".into()))
@@ -1467,7 +1703,12 @@ pub fn open_or_focus_dashboard(app: &AppHandle) {
 
     match builder.build() {
         Ok(win) => {
-            apply_window_vibrancy_if_needed(&win, &theme, &DASHBOARD_APPLIED_THEME);
+            apply_window_surface_if_needed(
+                &win,
+                &appearance.ui_theme,
+                &appearance.effective_performance_mode,
+                &DASHBOARD_APPLIED_SURFACE,
+            );
             DASHBOARD_OPENING.store(false, Ordering::SeqCst);
             // Keep window hidden until React finishes its first painted frame and calls `dashboard_ready`,
             // with a 1500ms safety net so the window can NEVER remain stuck hidden!
@@ -1563,6 +1804,12 @@ pub fn run() {
     ));
     shared.set_snippets(initial_profile.snippets);
     shared.set_ai_hotkey_enabled(initial_profile.ai.enabled);
+    sync_shared_hud_visuals(
+        &shared,
+        &store.ui_theme,
+        &store.ui_accent,
+        &store.performance_mode,
+    );
 
     let (tx, rx) = mpsc::channel();
     shared.subscribe(tx);
@@ -1708,7 +1955,7 @@ pub fn run() {
                 }
             }
             ("ai-bar", WindowEvent::Destroyed) => {
-                reset_applied_theme(&AI_BAR_APPLIED_THEME);
+                reset_applied_surface(&AI_BAR_APPLIED_SURFACE);
             }
             ("dashboard", WindowEvent::CloseRequested { api, .. })
                 if !QUIT_REQUESTED.load(Ordering::SeqCst) =>
@@ -1727,13 +1974,13 @@ pub fn run() {
                     }
                 } else {
                     DASHBOARD_READY.store(false, Ordering::SeqCst);
-                    reset_applied_theme(&DASHBOARD_APPLIED_THEME);
+                    reset_applied_surface(&DASHBOARD_APPLIED_SURFACE);
                 }
             }
             ("dashboard", WindowEvent::Destroyed) => {
                 set_dashboard_visible(window.app_handle(), false);
                 DASHBOARD_READY.store(false, Ordering::SeqCst);
-                reset_applied_theme(&DASHBOARD_APPLIED_THEME);
+                reset_applied_surface(&DASHBOARD_APPLIED_SURFACE);
             }
             _ => {}
         })
@@ -1746,6 +1993,7 @@ pub fn run() {
             update_engine_config,
             update_platform_settings,
             update_ai_settings,
+            set_live_telemetry_demand,
             set_app_preferences,
             read_system_clipboard,
             upsert_snippet,

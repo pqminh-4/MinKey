@@ -80,13 +80,14 @@ jobs:
           releaseBody: |
             ## MinKey v__VERSION__ (by Quốc Minh)
 
-            - **Mở cửa sổ từ System Tray tức thì (<0.1s), xoá hoàn toàn màn hình trống 2–3 giây**: Tích hợp **Smart WebView2 Suspend** (`ICoreWebView2_3::TrySuspend()` + `SetMemoryUsageTargetLevel(LOW)`), giữ nguyên hiệu ứng kính mờ **Acrylic** nhưng sửa lỗi gọi lặp khi mở lại từ khay hệ thống, đồng thời bổ sung **Bootstrap Injection + Ready-to-Show** cho lần mở đầu và chế độ **Eco RAM**.
-            - **Nhẹ CPU/RAM vượt trội ở tầng nền**: Ngắt toàn bộ IPC/telemetry phím bấm & `getSnapshot()` khi Dashboard đang ẩn, tách trích xuất icon `.exe` (`SHGetFileInfoW`) sang tải bất đồng bộ trên tab Smart Per-App, gỡ `framer-motion` + code-splitting giảm ~44% JS khởi tạo, thay các lớp `blur-[95px]`/`blur-[105px]` nặng GPU bằng `radial-gradient` và cache sẵn biểu tượng System Tray `V`/`E`.
-            - **Sửa triệt để lỗi thỉnh thoảng mất gõ tiếng Việt phải tắt mở lại app**:
-              - Sửa lỗi kẹt vĩnh viễn phím bổ trợ (`PHYS_MOD_MASK`) khi rơi `WM_KEYUP` qua `Win+L`, `Ctrl+Alt+Del`, UAC hoặc RDP bằng cơ chế tự chữa lành có ngưỡng thời gian (`reconcile_modifier_mask`).
-              - Bổ sung **Watchdog tự động cài lại `WH_KEYBOARD_LL`** khi Windows âm thầm gỡ hook (`LowLevelHooksTimeout`), sau mở khoá phiên (`WM_WTSSESSION_CHANGE`) hoặc thức dậy từ Sleep (`WM_POWERBROADCAST`).
-              - Tách chuột khỏi luồng hook sang **Raw Input bất đồng bộ (`WM_INPUT`)**, cô lập COM MSAA trình duyệt sang worker riêng, mở rộng whitelist app không viền (Teams, Figma, JetBrains, UWP...) và thêm nút 1 chạm **"Làm mới bộ gõ (Khởi động lại Hook)"** dưới System Tray & Dashboard.
-              - Sửa lỗi rớt phím `Shift` khi giữ Shift gõ liên tục chữ IN HOA tiếng Việt.
+            - **Thiết kế lại toàn diện giao diện Fluent Modern / Linear-style**:
+              - Hệ thống **Design Tokens** chuẩn cho cả **Chế độ Tối (Obsidian Graphite)** và **Chế độ Sáng (Porcelain Studio)** — phân tầng bề mặt sắc nét, loại bỏ tình trạng neon chói và thẻ lồng thẻ.
+              - Bổ sung **5 bảng màu nhấn (Accent Color)**: Sapphire, Indigo, Emerald, Amber, Rose — đồng bộ tức thì cho Dashboard, AI Command Bar, Command Palette, Update Modal và Floating Caret HUD.
+              - Thay toàn bộ dropdown/checkbox thô mặc định của trình duyệt bằng bộ component tự thiết kế (`SelectField`, `SegmentedControl`, `SettingGroup`, `CheckboxField`), tổ chức lại Sidebar thành 2 nhóm gọn gàng và tối ưu trang **Tổng quan** vừa khít khung 1080×720.
+            - **Chế độ Hiệu năng 3 mức (`Tự động` / `Đẹp đầy đủ` / `Siêu nhẹ cho Máy cấu hình yếu`)**:
+              - **Nút chuyển nhanh 1-chạm ngay trên thanh tiêu đề** kèm trang **Giao diện & Hiệu năng** hiển thị chẩn đoán phần cứng trực tiếp (RAM, luồng CPU, Windows 10/11, RDP).
+              - **Tự động nhận diện phần cứng (`auto`)**: tự kích hoạt `Siêu nhẹ` trên máy RAM ≤ 8 GB, CPU ≤ 4 luồng, Windows 10, Windows đang tắt hiệu ứng trong suốt/chuyển động hoặc phiên Remote Desktop.
+              - **Tối ưu thực chất từ Win32/DWM đến WebView2**: chế độ **Đẹp đầy đủ** ưu tiên **Windows 11 Mica** mượt mà; chế độ **Siêu nhẹ (Lite)** tắt 100% DWM blur (`Solid Opaque`), tắt toàn bộ CSS blur/shadow/animation (`0ms`, kéo cửa sổ mượt 60 FPS), hạ WebView2 về `MEMORY_USAGE_TARGET_LEVEL_LOW`, chỉ bật IPC soi phím khi focus vào Sandbox và chuyển **Floating Caret HUD** sang vẽ **1 frame duy nhất** (loại bỏ timer 60fps).
             - **Tự động cập nhật chuẩn Tauri v2 + Portable OTA (Ed25519 + `requireSignedVersion`)**: Bộ cài NSIS `perMachine` vào `C:\Program Files\MinKey` kèm hook gỡ cài đặt tự dọn Task Scheduler & Registry.
 
             ### Tải xuống thủ công (Windows 10 / 11 x64)

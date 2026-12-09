@@ -1,11 +1,14 @@
 import { useEffect, useState } from "react";
-import { AppWindow, Eye, Gamepad2, Plus, Trash2 } from "lucide-react";
+import { AppWindow, Eye, Gamepad2, Plus, Search, Trash2 } from "lucide-react";
 import { minkeyApi } from "../api";
 import {
-  GlassCard,
-  GlassToggle,
-  SectionHeader,
-} from "../components/ui/GlassPrimitives";
+  Button,
+  PageHeader,
+  SelectField,
+  SettingGroup,
+  SurfaceCard,
+  SwitchRow,
+} from "../components/ui/Primitives";
 import type {
   AppInputRule,
   ForegroundAppInfo,
@@ -19,11 +22,11 @@ interface PerAppPageProps {
   onUpdatePlatform: (plat: PlatformSettings) => void;
 }
 
-const RULE_OPTIONS: Array<{ id: AppInputRule; label: string }> = [
-  { id: "remember_last", label: "Nhớ trạng thái gần nhất" },
-  { id: "force_vietnamese", label: "Luôn bật Tiếng Việt (VI)" },
-  { id: "force_english", label: "Luôn chuyển Tiếng Anh (EN)" },
-  { id: "bypass_hook", label: "Ngắt Hook (Game / Raw)" },
+const RULE_OPTIONS: Array<{ value: AppInputRule; label: string }> = [
+  { value: "remember_last", label: "Nhớ trạng thái gần nhất" },
+  { value: "force_vietnamese", label: "Luôn bật Tiếng Việt (VI)" },
+  { value: "force_english", label: "Luôn chuyển Tiếng Anh (EN)" },
+  { value: "bypass_hook", label: "Ngắt Hook (Game / Raw)" },
 ];
 
 function extractNormalizedExeName(raw: string): string {
@@ -45,11 +48,11 @@ export function PerAppPage({
   onUpdatePlatform,
 }: PerAppPageProps) {
   const [customExe, setCustomExe] = useState("");
+  const [filterQuery, setFilterQuery] = useState("");
   const [lazyIcons, setLazyIcons] = useState<Record<string, string>>(() =>
     Object.fromEntries(iconMemoryCache)
   );
 
-  // Lazily extract .exe icons ONLY while PerAppPage is mounted (off the Dashboard cold-boot path!)
   useEffect(() => {
     let cancelled = false;
     const missing: Array<[string, string]> = [];
@@ -135,110 +138,136 @@ export function PerAppPage({
     ])
   ).filter(Boolean);
 
+  const visibleExes = filterQuery.trim()
+    ? allExeNames.filter((exe) => {
+        const q = filterQuery.trim().toLowerCase();
+        const info = recentApps.find((a) => a.exe_name.toLowerCase() === exe);
+        return (
+          exe.includes(q) ||
+          (info?.window_title.toLowerCase().includes(q) ?? false)
+        );
+      })
+    : allExeNames;
+
   return (
-    <div className="space-y-6">
-      <SectionHeader
+    <div className="space-y-5">
+      <PageHeader
         title="Smart Per-App, Floating HUD & Game Mode"
-        subtitle="Tự động chuyển đổi Việt / Anh theo từng ứng dụng kèm huy hiệu kính mờ nổi cạnh con trỏ soạn thảo."
+        subtitle="Tự chuyển Việt / Anh theo từng phần mềm kèm huy hiệu nổi cạnh con trỏ văn bản."
         rightSlot={
-          <button
-            type="button"
+          <Button
+            size="sm"
+            variant="secondary"
             onClick={() => void minkeyApi.previewFloatingHud().catch(() => {})}
-            className="flex items-center gap-1.5 rounded-xl border border-cyan-400/35 bg-cyan-500/15 px-3 py-1.5 text-xs font-medium text-cyan-200 hover:bg-cyan-500/25 transition-colors cursor-pointer"
           >
             <Eye className="h-3.5 w-3.5" />
             <span>Xem thử Floating HUD</span>
-          </button>
+          </Button>
         }
       />
 
-      <GlassCard className="space-y-3">
-        <GlassToggle
+      <SettingGroup title="Hành vi tự động theo cửa sổ">
+        <SwitchRow
           checked={platform.smart_per_app_enabled}
           onChange={(next) =>
             onUpdatePlatform({ ...platform, smart_per_app_enabled: next })
           }
           label="Tự động ghi nhớ & chuyển chế độ theo từng ứng dụng"
-          description="Ví dụ: để EN ở VS Code/Terminal và VI ở Zalo/Chrome — MinKey tự chuyển ngay khi Alt + Tab."
-          badge="Smart"
+          description="Ví dụ: giữ Tiếng Anh ở VS Code / Terminal và Tiếng Việt ở Zalo / Chrome ngay khi Alt + Tab."
         />
-        <GlassToggle
+        <SwitchRow
           checked={platform.show_floating_hud}
           onChange={(next) =>
             onUpdatePlatform({ ...platform, show_floating_hud: next })
           }
           label="Hiển thị huy hiệu Floating Caret HUD khi đổi chế độ"
-          description="Viên nang kính mờ 60fps nổi cạnh con trỏ văn bản, không chiếm tiêu điểm cửa sổ (WS_EX_NOACTIVATE)."
-          badge="HUD"
+          description="Viên nang nổi cạnh con trỏ soạn thảo, không cướp tiêu điểm (tự động tối ưu 1-frame trong chế độ Máy yếu)."
         />
-        <GlassToggle
+        <SwitchRow
           checked={platform.game_fullscreen_bypass}
           onChange={(next) =>
             onUpdatePlatform({ ...platform, game_fullscreen_bypass: next })
           }
           label="Game Mode: Tự động Bypass khi phát hiện cửa sổ Toàn màn hình"
-          description="Tránh hoàn toàn việc biến đổi phím W, A, S, D và ẩn HUD khi đang chơi game Fullscreen."
-          badge="Gaming"
+          description="Tránh biến đổi phím W, A, S, D và ẩn HUD khi đang chơi game Fullscreen."
         />
-      </GlassCard>
+      </SettingGroup>
 
-      {/* Per-App Rule List with Real .exe Icons */}
-      <GlassCard className="space-y-4">
+      {/* Per-App Rule List */}
+      <SurfaceCard className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            <AppWindow className="h-4 w-4 text-cyan-400" />
-            <h3 className="text-sm font-semibold text-white">
+            <AppWindow
+              className="h-4 w-4"
+              style={{ color: "var(--accent-text)" }}
+            />
+            <h2 className="text-[13px] font-semibold text-[var(--text-primary)]">
               Quy tắc riêng cho từng phần mềm ({allExeNames.length})
-            </h3>
+            </h2>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {allExeNames.length > 4 && (
+              <div className="relative w-44">
+                <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[var(--text-muted)]" />
+                <input
+                  type="text"
+                  value={filterQuery}
+                  onChange={(e) => setFilterQuery(e.target.value)}
+                  placeholder="Lọc phần mềm..."
+                  className="control-input h-8 w-full rounded-lg pl-8 pr-2.5 text-[12px]"
+                />
+              </div>
+            )}
             <input
               type="text"
               value={customExe}
               onChange={(e) => setCustomExe(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && handleAddCustom()}
-              placeholder="Tên tiến trình hoặc đường dẫn .exe"
-              className="w-60 rounded-lg border border-white/12 bg-black/35 px-3 py-1.5 font-mono text-xs text-white placeholder-slate-500 focus:border-cyan-400 focus:outline-none"
+              placeholder="Tên .exe (vd: code.exe)"
+              className="control-input h-8 w-48 rounded-lg px-2.5 font-mono text-[12px]"
             />
-            <button
-              type="button"
-              onClick={handleAddCustom}
-              className="flex items-center gap-1 rounded-lg bg-indigo-500/25 border border-indigo-400/35 px-3 py-1.5 text-xs font-medium text-indigo-200 hover:bg-indigo-500/40 transition-colors cursor-pointer"
-            >
+            <Button size="sm" variant="primary" onClick={handleAddCustom}>
               <Plus className="h-3.5 w-3.5" />
               <span>Thêm</span>
-            </button>
+            </Button>
           </div>
         </div>
 
-        {allExeNames.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-white/10 py-10 text-center text-xs text-slate-400">
-            Hãy chuyển qua lại vài cửa sổ trên Windows (Chrome, Notepad, VS
-            Code...) để MinKey tự động nhận diện kèm Icon thật tại đây!
+        {visibleExes.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-[var(--border-default)] bg-[var(--bg-recessed)] py-9 px-4 text-center text-[12.5px] text-[var(--text-muted)]">
+            {allExeNames.length === 0
+              ? "Hãy chuyển qua lại vài cửa sổ trên Windows (Chrome, Notepad, VS Code...) để MinKey tự nhận diện kèm Icon thật tại đây."
+              : `Không tìm thấy phần mềm nào khớp "${filterQuery}".`}
           </div>
         ) : (
-          <div className="space-y-2">
-            {allExeNames.map((exe) => {
+          <div className="rounded-xl border border-[var(--border-subtle)] divide-y divide-[var(--border-subtle)] overflow-visible">
+            {visibleExes.map((exe) => {
               const info = recentApps.find(
                 (a) => a.exe_name.toLowerCase() === exe
               );
               const iconUrl =
                 lazyIcons[exe] ??
                 appIcons[exe] ??
-                (info ? lazyIcons[info.exe_name.toLowerCase()] ?? appIcons[info.exe_name] : undefined);
+                (info
+                  ? lazyIcons[info.exe_name.toLowerCase()] ??
+                    appIcons[info.exe_name]
+                  : undefined);
               const rule = ruleMapLower.get(exe) ?? "remember_last";
               const isExplicit = ruleMapLower.has(exe);
 
               return (
                 <div
                   key={exe}
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.07] bg-white/[0.02] px-4 py-3"
+                  className="perf-list-item flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 hover:bg-[var(--bg-surface-hover)] transition-colors"
                 >
                   <div className="flex items-center gap-3 min-w-0">
-                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-slate-800/90 border border-white/10 overflow-hidden p-1">
+                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-recessed)] overflow-hidden p-1">
                       {rule === "bypass_hook" ? (
-                        <Gamepad2 className="h-4 w-4 text-amber-400" />
+                        <Gamepad2
+                          className="h-4 w-4"
+                          style={{ color: "var(--status-warn)" }}
+                        />
                       ) : iconUrl ? (
                         <img
                           src={iconUrl}
@@ -246,46 +275,42 @@ export function PerAppPage({
                           className="h-full w-full object-contain"
                         />
                       ) : (
-                        <span className="font-mono text-xs font-bold uppercase text-cyan-300">
+                        <span
+                          className="font-mono text-[11px] font-bold uppercase"
+                          style={{ color: "var(--accent-text)" }}
+                        >
                           {exe.slice(0, 2)}
                         </span>
                       )}
                     </div>
                     <div className="min-w-0">
-                      <div className="font-mono text-xs font-semibold text-white">
+                      <div className="font-mono text-[12.5px] font-semibold text-[var(--text-primary)]">
                         {exe}
                       </div>
-                      <div className="truncate text-[11px] text-slate-400 max-w-xs">
+                      <div className="truncate text-[11.5px] text-[var(--text-muted)] max-w-xs">
                         {info?.window_title || "Quy tắc tuỳ chỉnh"}
                       </div>
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2">
-                    <select
+                  <div className="flex items-center gap-1.5">
+                    <SelectField
+                      size="sm"
+                      align="right"
+                      ariaLabel={`Quy tắc cho ${exe}`}
+                      className="w-52"
                       value={rule}
-                      onChange={(e) =>
-                        setRuleForExe(exe, e.target.value as AppInputRule)
-                      }
-                      className="rounded-lg border border-white/12 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-200 focus:border-cyan-400 focus:outline-none"
-                    >
-                      {RULE_OPTIONS.map((opt) => (
-                        <option
-                          key={opt.id}
-                          value={opt.id}
-                          className="bg-slate-900"
-                        >
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
+                      onChange={(nextRule) => setRuleForExe(exe, nextRule)}
+                      options={RULE_OPTIONS}
+                    />
 
                     {isExplicit && (
                       <button
                         type="button"
                         onClick={() => removeRuleForExe(exe)}
                         title="Đặt về mặc định"
-                        className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-500/15 hover:text-rose-300 transition-colors cursor-pointer"
+                        aria-label={`Xoá quy tắc của ${exe}`}
+                        className="flex h-7.5 w-7.5 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--status-err-bg)] hover:text-[var(--status-err)] transition-colors cursor-pointer"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -296,7 +321,7 @@ export function PerAppPage({
             })}
           </div>
         )}
-      </GlassCard>
+      </SurfaceCard>
     </div>
   );
 }
