@@ -70,13 +70,19 @@ jobs:
           $portable = Join-Path $outDir "MinKey_${ver}_x64_portable.exe"
           Copy-Item "target/release/minkey-app.exe" $portable -Force
 
-          # 2. NSIS perMachine installer (supports /S /UPDATE silent OTA)
+          # 2. Install NSIS if not preinstalled on windows-latest, then build perMachine installer
           $nsisExe = (Get-Command makensis -ErrorAction SilentlyContinue)?.Source
+          if (-not $nsisExe -and (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            $nsisExe = "C:\Program Files (x86)\NSIS\makensis.exe"
+          }
           if (-not $nsisExe) {
+            Write-Host "Installing NSIS via Chocolatey..." -ForegroundColor Cyan
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $nsisExe = "C:\Program Files (x86)\NSIS\makensis.exe"
           }
           if (-not (Test-Path $nsisExe)) {
-            throw "makensis.exe not found on runner"
+            throw "makensis.exe not found after installation"
           }
           $setup = Join-Path $outDir "MinKey_${ver}_x64-setup.exe"
           $binPath = Join-Path (Get-Location) "target/release/minkey-app.exe"

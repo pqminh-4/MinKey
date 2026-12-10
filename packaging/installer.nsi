@@ -47,6 +47,7 @@ SetCompressor /SOLID lzma
 
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_UNPAGE_FINISH
 
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "Vietnamese"
@@ -61,6 +62,7 @@ Function .onInit
     StrCpy $UpdateMode 1
   ; Gracefully stop any running MinKey instance before replacing binary
   nsExec::ExecToLog 'taskkill /F /IM ${APP_EXE}'
+  Pop $0
   Sleep 250
 FunctionEnd
 
@@ -96,6 +98,7 @@ SectionEnd
 Section "Uninstall"
   StrCpy $UpdateMode 0
   nsExec::ExecToLog 'taskkill /F /IM ${APP_EXE}'
+  Pop $0
   Sleep 250
 
   Delete "$INSTDIR\${APP_EXE}"
