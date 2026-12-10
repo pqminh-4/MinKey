@@ -1,5 +1,6 @@
 pub mod app_watcher;
 pub mod clipboard;
+pub mod dwm_window;
 pub mod hook;
 pub mod hud_overlay;
 pub mod icon_extractor;
@@ -19,6 +20,7 @@ pub use app_watcher::{
     clamp_hud_to_monitor_sized, get_monitor_dpi_at_point, is_non_game_productivity_app,
     query_caret_or_cursor_point, query_foreground_app, recheck_foreground_app,
 };
+pub use dwm_window::{set_window_position_physical, style_native_frameless_window};
 pub use clipboard::{
     ClipboardCacheRunner, clear_clipboard, has_non_text_clipboard_content,
     read_cached_clipboard_text, read_clipboard_text, write_clipboard_text,

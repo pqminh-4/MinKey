@@ -1,10 +1,10 @@
 ﻿<#
 .SYNOPSIS
-    Đồng bộ phiên bản MinKey (Cargo.toml, Cargo.lock, package.json, src-tauri/tauri.conf.json,
-    src/api.ts, README.md & bộ ảnh thương hiệu NSIS/WiX), kiểm thử đầy đủ, commit, gắn tag vX.Y.Z
-    và đẩy lên GitHub để GitHub Actions tự build + ký Ed25519 + phát hành Release.
+    Đồng bộ phiên bản MinKey (Cargo.toml, Cargo.lock, README.md & bộ ảnh thương hiệu NSIS),
+    kiểm thử đầy đủ (clippy + cargo test), commit, gắn tag vX.Y.Z và đẩy lên GitHub
+    để GitHub Actions tự build Native Rust + đóng gói NSIS/Portable + ký Ed25519 + phát hành Release.
 .EXAMPLE
-    .\scripts\publish_release.ps1 -Version 0.3.1
+    .\scripts\publish_release.ps1 -Version 0.5.0
 #>
 param(
     [Parameter(Mandatory = $true)]
@@ -25,6 +25,11 @@ function Invoke-Checked {
     if ($LASTEXITCODE -ne 0) {
         throw "Command failed with exit code ${LASTEXITCODE}: $FilePath $($Arguments -join ' ')"
     }
+}
+
+function Read-Utf8Text {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    [System.IO.File]::ReadAllText($Path, $Utf8NoBom)
 }
 
 function Write-Utf8NoBom {
@@ -49,49 +54,28 @@ try {
         throw "Working tree is not clean. Commit or stash pending changes before publishing a release."
     }
 
-    Write-Host "Updating version to $Version across all manifests, fallback snapshot, README, and installer BMPs..." -ForegroundColor Cyan
+    Write-Host "Updating version to $Version across Cargo.toml, README.md, and NSIS brand assets..." -ForegroundColor Cyan
 
     # 1. Cargo.toml ([workspace.package] version)
     $cargoPath = Join-Path $Root "Cargo.toml"
-    $cargo = Get-Content $cargoPath -Raw
+    $cargo = Read-Utf8Text -Path $cargoPath
     $cargo = [regex]::Replace($cargo, '(?m)^version\s*=\s*"[^"]+"', "version = `"$Version`"", 1)
     Write-Utf8NoBom -Path $cargoPath -Content $cargo
 
-    # 2. package.json
-    $pkgPath = Join-Path $Root "package.json"
-    $pkg = Get-Content $pkgPath -Raw
-    $pkg = [regex]::Replace($pkg, '"version"\s*:\s*"[^"]+"', "`"version`": `"$Version`"", 1)
-    Write-Utf8NoBom -Path $pkgPath -Content $pkg
-
-    # 3. src-tauri/tauri.conf.json
-    $tauriPath = Join-Path $Root "src-tauri\tauri.conf.json"
-    $tauri = Get-Content $tauriPath -Raw
-    $tauri = [regex]::Replace($tauri, '"version"\s*:\s*"[^"]+"', "`"version`": `"$Version`"", 1)
-    Write-Utf8NoBom -Path $tauriPath -Content $tauri
-
-    # 4. src/api.ts (preview fallback app_version)
-    $apiPath = Join-Path $Root "src\api.ts"
-    $api = Get-Content $apiPath -Raw
-    $api = [regex]::Replace($api, 'app_version:\s*"[^"]+"', "app_version: `"$Version`"", 1)
-    Write-Utf8NoBom -Path $apiPath -Content $api
-
-    # 5. README.md download filenames
+    # 2. README.md download filenames (UTF-8 safe in Windows PowerShell 5.1!)
     $readmePath = Join-Path $Root "README.md"
-    $readme = Get-Content $readmePath -Raw
+    $readme = Read-Utf8Text -Path $readmePath
     $readme = [regex]::Replace($readme, 'MinKey_\d+\.\d+\.\d+_x64-setup\.exe', "MinKey_${Version}_x64-setup.exe")
-    $readme = [regex]::Replace($readme, 'MinKey_\d+\.\d+\.\d+_x64_en-US\.msi', "MinKey_${Version}_x64_en-US.msi")
     $readme = [regex]::Replace($readme, 'MinKey_\d+\.\d+\.\d+_x64_portable\.exe', "MinKey_${Version}_x64_portable.exe")
     Write-Utf8NoBom -Path $readmePath -Content $readme
 
-    # 6. Refresh Cargo.lock and NSIS/WiX installer branding BMPs
-    Write-Host "Syncing Cargo.lock and regenerating NSIS/WiX brand BMPs for v$Version..." -ForegroundColor Cyan
+    # 3. Refresh Cargo.lock and NSIS installer branding BMPs
+    Write-Host "Syncing Cargo.lock and regenerating NSIS brand assets for v$Version..." -ForegroundColor Cyan
     Invoke-Checked -FilePath "cargo" -Arguments @("update", "--workspace", "--offline")
     Invoke-Checked -FilePath "python" -Arguments @("scripts/generate_brand_assets.py")
 
-    # 7. Full verification before tagging
-    Write-Host "Running full verification (typecheck + build + clippy + cargo test)..." -ForegroundColor Cyan
-    Invoke-Checked -FilePath "pnpm" -Arguments @("run", "typecheck")
-    Invoke-Checked -FilePath "pnpm" -Arguments @("run", "build")
+    # 4. Full Rust verification before tagging
+    Write-Host "Running full Rust verification (clippy -D warnings + cargo test)..." -ForegroundColor Cyan
     Invoke-Checked -FilePath "cargo" -Arguments @("clippy", "--workspace", "--all-targets", "--", "-D", "warnings")
     Invoke-Checked -FilePath "cargo" -Arguments @("test", "--workspace")
 
@@ -99,11 +83,8 @@ try {
         "add",
         "Cargo.toml",
         "Cargo.lock",
-        "package.json",
-        "src-tauri/tauri.conf.json",
-        "src/api.ts",
         "README.md",
-        "src-tauri/icons/"
+        "packaging/icons/"
     )
     Invoke-Checked -FilePath "git" -Arguments @("commit", "-m", "release: bump version to v$Version")
     Invoke-Checked -FilePath "git" -Arguments @("tag", "-a", "v$Version", "-m", "Release MinKey v$Version")

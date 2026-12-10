@@ -4,7 +4,7 @@ members = [
     "crates/minkey-core",
     "crates/minkey-platform-win",
     "crates/minkey-ai",
-    "src-tauri",
+    "crates/minkey-desktop",
 ]
 
 [workspace.package]

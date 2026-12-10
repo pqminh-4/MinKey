@@ -1,0 +1,39 @@
+[package]
+name = "minkey-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "MinKey — 100% Native Rust Vietnamese IME (Iced Bento Control Center, Zero WebView)"
+
+[[bin]]
+name = "minkey-app"
+path = "src/main.rs"
+
+[dependencies]
+minkey-core = { path = "../minkey-core" }
+minkey-platform-win = { path = "../minkey-platform-win" }
+minkey-ai = { path = "../minkey-ai" }
+iced = { version = "0.14.0", default-features = false, features = [
+    "wgpu",
+    "tiny-skia",
+    "crisp",
+    "advanced-shaping",
+    "tokio",
+    "svg",
+    "canvas",
+    "image",
+] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+minisign-verify = "0.3"
+semver = "1.0"
+url = "2.5"
+rfd = "0.18"
+dirs = "6.0"
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+
+[build-dependencies]
+winresource = "0.1"
