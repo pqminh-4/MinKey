@@ -558,3 +558,128 @@ fn test_hud_styled_light_and_lite_modes_and_hardware_probe() {
     // Lite mode has zero outer shadow outside the card corner `(0, 0)`
     assert_eq!(light_lite.pixels[0] >> 24, 0);
 }
+
+#[test]
+fn test_v060_security_vk_mapper_msaa_hotkeys_and_per_app_isolation() {
+    use minkey_core::{Charset, InputMethod};
+    use minkey_platform_win::{
+        AppInputRule, CustomHotkey, ForegroundAppInfo, PerAppOverride, PlatformSettings,
+        SharedState, classify_browser_omnibox_name, is_exe_in_admin_protected_dir,
+        task_name_for_sid, vk_to_label,
+    };
+    use std::path::Path;
+
+    // 1. BUG-08: Reject `C:\Windows\Temp`, `..` traversal, relative paths; allow authentic Program Files
+    assert!(!is_exe_in_admin_protected_dir(Path::new(
+        r"C:\Windows\Temp\minkey-app.exe"
+    )));
+    assert!(!is_exe_in_admin_protected_dir(Path::new(
+        r"C:\Windows\Tasks\minkey-app.exe"
+    )));
+    assert!(!is_exe_in_admin_protected_dir(Path::new(
+        r"C:\Program Files\..\Users\evil\minkey-app.exe"
+    )));
+    assert!(!is_exe_in_admin_protected_dir(Path::new(
+        r"Program Files\MinKey\minkey-app.exe"
+    )));
+    assert!(is_exe_in_admin_protected_dir(Path::new(
+        r"C:\Program Files\MinKey\minkey-app.exe"
+    )));
+
+    // 2. BUG-13 & FEAT-01: Shift+Enter -> NavigationOrReset (never sends Zalo/Discord message!),
+    //    Escape -> MappedKey::Escape, Numpad +/* -> NavigationOrReset
+    let normal = ModifierSnapshot::default();
+    let shift = ModifierSnapshot {
+        shift: true,
+        ..Default::default()
+    };
+    assert_eq!(map_virtual_key(0x0D, normal), MappedKey::Char('\n'));
+    assert_eq!(map_virtual_key(0x0D, shift), MappedKey::NavigationOrReset);
+    assert_eq!(map_virtual_key(0x1B, normal), MappedKey::Escape);
+    assert_eq!(map_virtual_key(0x6B, normal), MappedKey::NavigationOrReset); // VK_ADD
+    assert_eq!(map_virtual_key(0x6A, normal), MappedKey::NavigationOrReset); // VK_MULTIPLY
+
+    // 3. BUG-14: Unicode `'Đ'` lowercase & strict rejection of web form address inputs
+    assert!(classify_browser_omnibox_name("Address and search bar"));
+    assert!(classify_browser_omnibox_name("Thanh Địa chỉ và tìm kiếm"));
+    assert!(classify_browser_omnibox_name("Địa chỉ"));
+    assert!(classify_browser_omnibox_name("Search with Google or enter address"));
+    assert!(!classify_browser_omnibox_name("Email address"));
+    assert!(!classify_browser_omnibox_name("Địa chỉ nhà"));
+    assert!(!classify_browser_omnibox_name("Địa chỉ giao hàng"));
+    assert!(!classify_browser_omnibox_name("Shipping address"));
+
+    // 4. BUG-16: Self-window isolation (updating settings while Dashboard focused must NOT re-bypass,
+    //    and PerAppOverride must apply on external app and restore cleanly on MinKey focus)
+    let mut plat = PlatformSettings::default();
+    plat.per_app_rules
+        .insert("valorant.exe".to_string(), AppInputRule::BypassHook);
+    plat.per_app_overrides.insert(
+        "legacy.exe".to_string(),
+        PerAppOverride {
+            charset: Some(Charset::VniWindows),
+            input_method: Some(InputMethod::Vni),
+            snippets_enabled: Some(false),
+        },
+    );
+    let state = SharedState::new(Default::default(), plat.clone());
+    state.handle_foreground_app_change(ForegroundAppInfo {
+        hwnd: 10,
+        pid: 77_001,
+        exe_name: "valorant.exe".to_string(),
+        ..Default::default()
+    });
+    assert!(state.is_bypassed_for_current_app());
+
+    state.handle_foreground_app_change(ForegroundAppInfo {
+        hwnd: 20,
+        pid: std::process::id(),
+        exe_name: "minkey-app.exe".to_string(),
+        ..Default::default()
+    });
+    assert!(state.is_self_window_focused());
+    assert!(!state.is_bypassed_for_current_app());
+    // Changing platform settings while Dashboard is focused must NOT flip bypassed_now back to true!
+    state.update_platform_settings(plat);
+    assert!(!state.is_bypassed_for_current_app());
+
+    // Entering `legacy.exe` applies per-app Charset/InputMethod/Snippets override; returning restores base!
+    state.handle_foreground_app_change(ForegroundAppInfo {
+        hwnd: 30,
+        pid: 77_002,
+        exe_name: "legacy.exe".to_string(),
+        ..Default::default()
+    });
+    let eff = state.engine_config();
+    assert_eq!(eff.charset, Charset::VniWindows);
+    assert_eq!(eff.input_method, InputMethod::Vni);
+    assert!(!eff.snippets_enabled);
+
+    state.handle_foreground_app_change(ForegroundAppInfo {
+        hwnd: 40,
+        pid: 77_003,
+        exe_name: "notepad.exe".to_string(),
+        ..Default::default()
+    });
+    let restored = state.engine_config();
+    assert_eq!(restored.charset, Charset::Unicode);
+    assert_eq!(restored.input_method, InputMethod::Telex);
+    assert!(restored.snippets_enabled);
+
+    // 5. FEAT-08: CustomHotkey matching & formatting + SID task naming
+    let hk = CustomHotkey::default_quick_convert();
+    assert_eq!(hk.display_label(), "Ctrl+Shift+F6");
+    assert_eq!(vk_to_label(0x75), "F6");
+    let cs = ModifierSnapshot {
+        ctrl: true,
+        shift: true,
+        ..Default::default()
+    };
+    assert!(hk.matches(0x75, cs));
+    assert!(!hk.matches(0x75, normal));
+    assert_eq!(
+        task_name_for_sid("S-1-5-21-123456-789"),
+        "MinKeyAutoStart_S-1-5-21-123456-789"
+    );
+    assert_eq!(task_name_for_sid("invalid;sid"), "MinKeyAutoStart");
+}

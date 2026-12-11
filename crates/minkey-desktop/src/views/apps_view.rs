@@ -7,7 +7,9 @@ use iced::widget::{
 use iced::{Alignment, Background, Border, Element, Length, Padding};
 use minkey_platform_win::AppInputRule;
 
-use crate::app::{AppRuleOpt, Message, MinKeyApp};
+use crate::app::{
+    AppRuleOpt, Message, MinKeyApp, OptionalCharsetOpt, OptionalMethodOpt, OptionalSnippetsOpt,
+};
 use crate::icons::{IconKind, icon};
 use crate::theme::{
     PaletteTokens, danger_button_style, pick_list_menu_style, pick_list_style,
@@ -21,7 +23,7 @@ use crate::widgets::bento::{
 pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
     let plat = app.platform();
 
-    // 1. Top Smart Per-App / HUD / Game Mode switches
+    // 1. Top Smart Per-App / HUD / Game Mode switches (`BUG-20`: includes `show_floating_hud` toggle!)
     let top_controls = bento_card(
         p,
         column![
@@ -54,19 +56,26 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
                 ),
                 switch_row(
                     p,
-                    "Tạm ngưng khi chơi Game",
-                    "Tự bypass khi app chạy toàn màn hình",
-                    plat.game_fullscreen_bypass,
-                    Message::SetGameBypass,
+                    "Nhãn nổi Floating Caret HUD",
+                    "Hiện nhãn VI/EN siêu gọn ngay vị trí con trỏ",
+                    plat.show_floating_hud,
+                    Message::SetShowFloatingHud,
                 ),
             ]
             .spacing(8),
+            switch_row(
+                p,
+                "Tạm ngưng khi chơi Game toàn màn hình",
+                "Tự bypass hook khi ứng dụng Direct3D / Vulkan chạy toàn màn hình (không chặn các app văn phòng/IDE)",
+                plat.game_fullscreen_bypass,
+                Message::SetGameBypass,
+            ),
         ]
         .spacing(10),
     )
     .width(Length::Fill);
 
-    // 2. Add Custom Rule + Search Row
+    // 2. Add Custom Rule + Browse `.exe` + Search Row (`FEAT-12`)
     let add_bar = bento_card(
         p,
         column![
@@ -76,8 +85,19 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
                     .on_submit(Message::AddPerAppRule)
                     .size(12.5)
                     .padding(Padding::from([7, 10]))
-                    .width(Length::FillPortion(46))
+                    .width(Length::FillPortion(42))
                     .style(text_input_style(p, 8.0)),
+                button(
+                    row![
+                        icon(IconKind::Folder, 13.0, p.text_primary),
+                        text("Duyệt .exe").size(11.5),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
+                .padding(Padding::from([7, 10]))
+                .on_press(Message::PickAppExeRequested)
+                .style(secondary_button_style(p, 8.0)),
                 pick_list(
                     &AppRuleOpt::ALL[..],
                     Some(app.new_app_rule),
@@ -85,13 +105,13 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
                 )
                 .text_size(12.0)
                 .padding(Padding::from([7, 10]))
-                .width(Length::FillPortion(34))
+                .width(Length::FillPortion(30))
                 .style(pick_list_style(p))
                 .menu_style(pick_list_menu_style(p)),
                 button(
                     row![
                         icon(IconKind::Plus, 13.0, p.text_on_accent),
-                        text("Thêm quy tắc").size(12.0).font(semibold_font()),
+                        text("Thêm").size(12.0).font(semibold_font()),
                     ]
                     .spacing(5)
                     .align_y(Alignment::Center),
@@ -113,10 +133,15 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
     )
     .width(Length::Fill);
 
-    // 3. Merge configured rules + recently detected foreground apps
+    // 3. Merge configured rules, overrides & recently detected foreground apps
     let mut merged: BTreeMap<String, (Option<String>, AppInputRule, bool, bool)> = BTreeMap::new();
     for (exe, &rule) in &plat.per_app_rules {
         merged.insert(exe.to_ascii_lowercase(), (None, rule, true, false));
+    }
+    for exe in plat.per_app_overrides.keys() {
+        merged
+            .entry(exe.to_ascii_lowercase())
+            .or_insert((None, AppInputRule::RememberLast, true, false));
     }
     for recent in &app.recent_apps {
         if recent.exe_name.is_empty() {
@@ -164,11 +189,22 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
         }
         visible_count += 1;
 
+        let ov = plat.per_app_overrides.get(&exe).cloned().unwrap_or_default();
+        let has_override =
+            ov.charset.is_some() || ov.input_method.is_some() || ov.snippets_enabled.is_some();
+
+        // Uniform 26x26 icon frame for aligned text baseline (`BUG-37`).
         let icon_el: Element<'a, Message> = if let Some(handle) = app.app_icons.get(&exe) {
-            iced_image(handle.clone())
-                .width(Length::Fixed(24.0))
-                .height(Length::Fixed(24.0))
-                .into()
+            container(
+                iced_image(handle.clone())
+                    .width(Length::Fixed(22.0))
+                    .height(Length::Fixed(22.0)),
+            )
+            .width(Length::Fixed(26.0))
+            .height(Length::Fixed(26.0))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .into()
         } else {
             let initial = exe
                 .chars()
@@ -176,20 +212,25 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
                 .unwrap_or('A')
                 .to_ascii_uppercase()
                 .to_string();
-            container(text(initial).size(12.0).font(semibold_font()).color(p.accent_text))
-                .width(Length::Fixed(26.0))
-                .height(Length::Fixed(26.0))
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(p.accent_soft)),
-                    border: Border {
-                        radius: 7.0.into(),
-                        ..Border::default()
-                    },
-                    ..container::Style::default()
-                })
-                .into()
+            container(
+                text(initial)
+                    .size(12.0)
+                    .font(semibold_font())
+                    .color(p.accent_text),
+            )
+            .width(Length::Fixed(26.0))
+            .height(Length::Fixed(26.0))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(p.accent_soft)),
+                border: Border {
+                    radius: 7.0.into(),
+                    ..Border::default()
+                },
+                ..container::Style::default()
+            })
+            .into()
         };
 
         let mut name_row = row![
@@ -203,6 +244,18 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
 
         if is_fg {
             name_row = name_row.push(status_pill(p, PillTone::Ok, "Đang mở"));
+        }
+        if rule == AppInputRule::BypassHook {
+            name_row = name_row.push(
+                row![
+                    icon(IconKind::Gamepad, 12.0, p.warn),
+                    status_pill(p, PillTone::Warn, "Game Bypass"),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            );
+        } else if has_override {
+            name_row = name_row.push(status_pill(p, PillTone::Accent, "Ghi đè riêng"));
         }
 
         let sub_text = title_opt
@@ -218,7 +271,7 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
         )
         .text_size(11.5)
         .padding(Padding::from([5, 8]))
-        .width(Length::Fixed(185.0))
+        .width(Length::Fixed(180.0))
         .style(pick_list_style(p))
         .menu_style(pick_list_menu_style(p));
 
@@ -232,17 +285,59 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
         .spacing(10)
         .align_y(Alignment::Center);
 
-        if has_explicit_rule {
+        if has_explicit_rule || has_override {
             row_item = row_item.push(
                 button(icon(IconKind::Trash, 13.0, p.err))
                     .padding(Padding::from([6, 8]))
-                    .on_press(Message::RemovePerAppRule(exe))
+                    .on_press(Message::RemovePerAppRule(exe.clone()))
                     .style(danger_button_style(p, 7.0)),
             );
         }
 
+        // Per-app override pickers (Charset, Input Method, Snippets — `FEAT-12`) for non-bypass apps
+        let mut item_col = column![row_item].spacing(6).width(Length::Fill);
+        if rule != AppInputRule::BypassHook && (has_explicit_rule || has_override || is_fg) {
+            let exe_cs = exe.clone();
+            let exe_im = exe.clone();
+            let exe_sn = exe.clone();
+            let override_row = row![
+                pick_list(
+                    &OptionalCharsetOpt::ALL[..],
+                    Some(OptionalCharsetOpt(ov.charset)),
+                    move |opt| Message::SetPerAppCharset(exe_cs.clone(), opt),
+                )
+                .text_size(11.0)
+                .padding(Padding::from([4, 8]))
+                .width(Length::Fill)
+                .style(pick_list_style(p))
+                .menu_style(pick_list_menu_style(p)),
+                pick_list(
+                    &OptionalMethodOpt::ALL[..],
+                    Some(OptionalMethodOpt(ov.input_method)),
+                    move |opt| Message::SetPerAppMethod(exe_im.clone(), opt),
+                )
+                .text_size(11.0)
+                .padding(Padding::from([4, 8]))
+                .width(Length::Fill)
+                .style(pick_list_style(p))
+                .menu_style(pick_list_menu_style(p)),
+                pick_list(
+                    &OptionalSnippetsOpt::ALL[..],
+                    Some(OptionalSnippetsOpt(ov.snippets_enabled)),
+                    move |opt| Message::SetPerAppSnippets(exe_sn.clone(), opt),
+                )
+                .text_size(11.0)
+                .padding(Padding::from([4, 8]))
+                .width(Length::Fill)
+                .style(pick_list_style(p))
+                .menu_style(pick_list_menu_style(p)),
+            ]
+            .spacing(6);
+            item_col = item_col.push(override_row);
+        }
+
         list_col = list_col.push(
-            container(row_item)
+            container(item_col)
                 .width(Length::Fill)
                 .padding(Padding::from([8, 12]))
                 .style(recessed_container_style(p, 10.0)),
@@ -272,7 +367,7 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
                     .font(semibold_font())
                     .color(p.text_secondary),
                 space::horizontal(),
-                text("Tự động quét icon thực tế của từng .exe")
+                text("Hỗ trợ cả ứng dụng UWP & ghi đè bảng mã/kiểu gõ riêng")
                     .size(11.0)
                     .color(p.text_muted),
             ],
@@ -285,7 +380,12 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
     scrollable(
         column![top_controls, add_bar, list_card]
             .spacing(12)
-            .padding(Padding { top: 0.0, right: 4.0, bottom: 8.0, left: 0.0 }),
+            .padding(Padding {
+                top: 0.0,
+                right: 4.0,
+                bottom: 8.0,
+                left: 0.0,
+            }),
     )
     .width(Length::Fill)
     .height(Length::Fill)

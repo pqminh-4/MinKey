@@ -1,7 +1,17 @@
-use std::sync::Arc;
-use std::sync::mpsc;
+use std::sync::{Arc, OnceLock, mpsc};
 
 use minkey_platform_win::{PlatformEvent, PlatformService, SharedState};
+use windows::Win32::Foundation::BOOL;
+use windows::Win32::System::Console::SetConsoleCtrlHandler;
+
+static CTRL_C_STATE: OnceLock<Arc<SharedState>> = OnceLock::new();
+
+unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> BOOL {
+    if let Some(st) = CTRL_C_STATE.get() {
+        st.emit(PlatformEvent::RequestQuit);
+    }
+    BOOL(1)
+}
 
 fn main() {
     println!("==================================================================");
@@ -11,12 +21,16 @@ fn main() {
     println!("   • Huy hiệu [V] màu xanh Aurora đã xuất hiện dưới System Tray.");
     println!("   • Phím tắt chuyển Việt / Anh : Ctrl + Shift  hoặc  Alt + Z");
     println!("   • Click chuột trái vào Icon  : Đổi nhanh V <-> E");
-    println!("   • Click chuột phải vào Icon  : Mở Menu chọn Telex / VNI / Chuẩn dấu / Thoát");
+    println!("   • Click chuột phải vào Icon  : Mở Menu chọn Telex / VNI / Bảng mã / Thoát");
     println!("⚠️  Lưu ý: Hãy tắt tạm bộ gõ cũ (UniKey/EVKey) để không bị đụng 2 bộ gõ!");
     println!("👉 Mở ngay Notepad, Chrome, Edge hoặc VS Code và gõ thử:");
     println!("   xin chaof tieengs vieetj — window raw function ko vn hnay\n");
 
     let state = Arc::new(SharedState::default());
+    let _ = CTRL_C_STATE.set(Arc::clone(&state));
+    unsafe {
+        let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), true);
+    }
     let (tx, rx) = mpsc::channel();
     state.subscribe(tx);
 
@@ -84,7 +98,18 @@ fn main() {
             } => {
                 println!("  ✅ Đã phục hồi Hook ({reason}, tổng #{reinstall_count})");
             }
-            PlatformEvent::EngineStateUpdated { .. } | PlatformEvent::TrayConfigUpdated { .. } => {}
+            PlatformEvent::QuickConvertClipboardRequested => {
+                println!("  🔄 Yêu cầu chuyển mã nhanh Clipboard!");
+            }
+            PlatformEvent::SystemThemeChanged { is_light } => {
+                println!("  🎨 Giao diện Windows đổi sang: {}", if is_light { "Light" } else { "Dark" });
+            }
+            PlatformEvent::TrayQuickAction(action) => {
+                println!("  🧰 Tác vụ nhanh từ Tray: {action:?}");
+            }
+            PlatformEvent::EngineStateUpdated { .. }
+            | PlatformEvent::TrayConfigUpdated { .. }
+            | PlatformEvent::TypingStatsDelta { .. } => {}
         }
     }
 

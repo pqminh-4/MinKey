@@ -1,12 +1,16 @@
-use iced::widget::{button, column, container, pick_list, row, scrollable, space, text, text_input, toggler};
-use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
+use iced::widget::{
+    button, column, container, pick_list, row, scrollable, space, text, text_editor, text_input,
+    toggler,
+};
+use iced::{Alignment, Background, Border, Element, Length, Padding};
 
-use crate::app::{CaseOpt, CharsetOpt, Message, MinKeyApp, SystemSubTab};
+use crate::app::{CaseOpt, CharsetOpt, Message, MinKeyApp, SystemSubTab, input_method_vn_name};
+use crate::diagnostics;
 use crate::icons::{IconKind, icon};
 use crate::theme::{
     AccentId, PaletteTokens, danger_button_style, pick_list_menu_style, pick_list_style,
     primary_button_style, recessed_container_style, scrollable_style, secondary_button_style,
-    text_input_style, toggler_style,
+    text_editor_style, text_input_style, toggler_style,
 };
 use crate::updater::GITHUB_RELEASES_URL;
 use crate::widgets::bento::{
@@ -45,8 +49,15 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
 
 fn view_perf_theme<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
     let hw = &app.hw_profile;
-    let ram_gb = (hw.total_ram_mb as f64 / 1024.0).round() as u64;
-    let os_name = if hw.is_windows_11 {
+    let ram_label = if hw.total_ram_mb == 0 {
+        "— GB RAM".to_string()
+    } else {
+        let gb = (hw.total_ram_mb as f64 / 1024.0).round() as u64;
+        format!("{gb} GB RAM")
+    };
+    let os_name = if hw.os_build == 0 {
+        "Windows (chưa xác định bản dựng)".to_string()
+    } else if hw.is_windows_11 {
         format!("Windows 11 (Build {})", hw.os_build)
     } else {
         format!("Windows 10 (Build {})", hw.os_build)
@@ -59,6 +70,24 @@ fn view_perf_theme<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Mess
 
     // 1. Performance Mode 3-tier Bento Card
     let perf = app.store.performance_mode.as_str();
+    let mut hw_header = row![
+        text(format!("{os_name} · {ram_label} · {} luồng CPU", hw.logical_cpus))
+            .size(12.0)
+            .font(semibold_font())
+            .color(p.text_primary),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+    if hw.is_remote_desktop {
+        hw_header = hw_header.push(status_pill(p, PillTone::Warn, "Remote Desktop"));
+    }
+    hw_header = hw_header.push(space::horizontal()).push(
+        text(format!("Renderer: {active_renderer}"))
+            .size(11.5)
+            .font(mono_font())
+            .color(p.accent_text),
+    );
+
     let mut perf_col = column![
         row![
             text("Chế độ hiệu năng (Tối ưu cho máy cấu hình yếu)")
@@ -68,11 +97,25 @@ fn view_perf_theme<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Mess
             space::horizontal(),
             status_pill(
                 p,
-                if app.is_lite() { PillTone::Ok } else { PillTone::Accent },
-                format!(
-                    "Đang áp dụng: {}",
-                    if app.is_lite() { "Siêu nhẹ" } else { "Đẹp đầy đủ" }
-                ),
+                if app.renderer_restart_needed() {
+                    PillTone::Warn
+                } else if app.is_lite() {
+                    PillTone::Ok
+                } else {
+                    PillTone::Accent
+                },
+                if app.renderer_restart_needed() {
+                    if app.is_lite() {
+                        "Chờ khởi động lại → Siêu nhẹ".to_string()
+                    } else {
+                        "Chờ khởi động lại → Đẹp đầy đủ".to_string()
+                    }
+                } else {
+                    format!(
+                        "Đang áp dụng: {}",
+                        if app.is_lite() { "Siêu nhẹ" } else { "Đẹp đầy đủ" }
+                    )
+                },
             ),
         ]
         .align_y(Alignment::Center),
@@ -102,18 +145,7 @@ fn view_perf_theme<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Mess
         .spacing(8),
         container(
             column![
-                row![
-                    text(format!("{os_name} · {ram_gb} GB RAM · {} luồng CPU", hw.logical_cpus))
-                        .size(12.0)
-                        .font(semibold_font())
-                        .color(p.text_primary),
-                    space::horizontal(),
-                    text(format!("Renderer: {active_renderer}"))
-                        .size(11.5)
-                        .font(mono_font())
-                        .color(p.accent_text),
-                ]
-                .align_y(Alignment::Center),
+                hw_header,
                 text(hw.recommendation_reason.as_str())
                     .size(11.5)
                     .color(p.text_secondary),
@@ -145,7 +177,13 @@ fn view_perf_theme<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Mess
         ));
     }
 
-    // 2. Theme Mode & 5 Accent Swatches
+    // 2. Theme Mode (Dark / Light / System Windows 11 — `FEAT-09`) & 5 Accent Swatches
+    let theme_mode = app.store.ui_theme.as_str();
+    let win_theme_sub = if app.windows_uses_light {
+        "Tự đổi theo Windows (hiện tại: Sáng)"
+    } else {
+        "Tự đổi theo Windows (hiện tại: Tối)"
+    };
     let theme_card = bento_card(
         p,
         column![
@@ -157,22 +195,30 @@ fn view_perf_theme<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Mess
                 theme_mode_card(
                     p,
                     IconKind::Moon,
-                    "Tối · Liquid Glass Cobalt",
-                    "Kính mờ sapphire sâu đa tầng, êm mắt và nổi bật vào ban đêm",
-                    app.is_dark(),
+                    "Tối · Cobalt",
+                    "Kính mờ sapphire sâu, êm mắt ban đêm",
+                    theme_mode == "dark",
                     "dark",
                 ),
                 theme_mode_card(
                     p,
                     IconKind::Sun,
-                    "Sáng · Liquid Glass Glacial",
-                    "Kính mờ sương băng trong trẻo, sắc nét dưới ánh sáng ban ngày",
-                    !app.is_dark(),
+                    "Sáng · Glacial",
+                    "Kính mờ sương băng trong trẻo ban ngày",
+                    theme_mode == "light",
                     "light",
                 ),
+                theme_mode_card(
+                    p,
+                    IconKind::Monitor,
+                    "Theo Windows",
+                    win_theme_sub,
+                    theme_mode == "system",
+                    "system",
+                ),
             ]
-            .spacing(10),
-            text("Màu nhấn (đồng bộ tức thì cả Bảng điều khiển & Floating Caret HUD)")
+            .spacing(8),
+            text("Màu nhấn (đồng bộ tức thì cả Bảng điều khiển, AI Bar & Floating Caret HUD)")
                 .size(11.5)
                 .color(p.text_secondary),
             accent_swatches_row(app, p),
@@ -183,123 +229,147 @@ fn view_perf_theme<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Mess
 
     column![bento_card(p, perf_col).width(Length::Fill), theme_card]
         .spacing(12)
-        .padding(Padding { top: 0.0, right: 4.0, bottom: 8.0, left: 0.0 })
+        .padding(Padding {
+            top: 0.0,
+            right: 4.0,
+            bottom: 8.0,
+            left: 0.0,
+        })
         .into()
 }
 
 fn view_convert_profiles<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
-    // 1. Charset & Case Converter Card
-    let conv_card = bento_card(
-        p,
-        column![
-            row![
-                text("Chuyển mã Tiếng Việt & Kiểu chữ")
-                    .size(13.5)
-                    .font(semibold_font())
-                    .color(p.text_primary),
-                space::horizontal(),
-                button(text("Dán Clipboard & Chuyển").size(11.5).font(semibold_font()))
-                    .padding(Padding::from([5, 10]))
-                    .on_press(Message::ConvPasteAndRun)
-                    .style(primary_button_style(p, 7.0)),
-                button(text("Sao chép kết quả").size(11.5))
-                    .padding(Padding::from([5, 10]))
-                    .on_press(Message::ConvCopyOutput)
-                    .style(secondary_button_style(p, 7.0)),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-            row![
-                pick_list(&CharsetOpt::ALL[..], Some(app.conv_source), Message::ConvSourceChanged)
-                    .text_size(12.0)
-                    .padding(Padding::from([6, 9]))
-                    .width(Length::Fill)
-                    .style(pick_list_style(p))
-                    .menu_style(pick_list_menu_style(p)),
-                button(text("⇄").size(13.0).font(bold_font()))
-                    .padding(Padding::from([6, 10]))
-                    .on_press(Message::ConvSwapCharsets)
-                    .style(secondary_button_style(p, 7.0)),
-                pick_list(&CharsetOpt::ALL[..], Some(app.conv_target), Message::ConvTargetChanged)
-                    .text_size(12.0)
-                    .padding(Padding::from([6, 9]))
-                    .width(Length::Fill)
-                    .style(pick_list_style(p))
-                    .menu_style(pick_list_menu_style(p)),
-                pick_list(&CaseOpt::ALL[..], Some(app.conv_case), Message::ConvCaseChanged)
-                    .text_size(12.0)
-                    .padding(Padding::from([6, 9]))
-                    .width(Length::Fill)
-                    .style(pick_list_style(p))
-                    .menu_style(pick_list_menu_style(p)),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-            row![
-                toggler(app.conv_strip_diacritics)
-                    .label("Loại bỏ toàn bộ dấu tiếng Việt")
-                    .size(17.0)
-                    .text_size(11.5)
-                    .on_toggle(Message::ConvStripChanged)
-                    .style(toggler_style(p)),
-                space::horizontal(),
-                button(text("Xoá").size(11.5))
-                    .padding(Padding::from([5, 10]))
-                    .on_press(Message::ConvClear)
-                    .style(secondary_button_style(p, 7.0)),
-                button(text("Chuyển mã").size(11.5).font(semibold_font()))
-                    .padding(Padding::from([5, 12]))
-                    .on_press(Message::ConvRun)
-                    .style(primary_button_style(p, 7.0)),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-            row![
-                column![
-                    text("Văn bản gốc").size(11.0).color(p.text_muted),
-                    text_input("Dán hoặc nhập văn bản cần chuyển mã...", &app.conv_input)
-                        .on_input(Message::ConvInputChanged)
-                        .on_submit(Message::ConvRun)
-                        .size(12.5)
-                        .padding(Padding::from([8, 10]))
-                        .width(Length::Fill)
-                        .style(text_input_style(p, 8.0)),
-                ]
-                .spacing(4)
-                .width(Length::Fill),
-                column![
-                    text("Kết quả").size(11.0).color(p.text_muted),
-                    container(
-                        text(if app.conv_output.is_empty() {
-                            "Kết quả chuyển mã sẽ hiển thị tại đây..."
-                        } else {
-                            app.conv_output.as_str()
-                        })
-                        .size(12.5)
-                        .color(if app.conv_output.is_empty() {
-                            p.text_muted
-                        } else {
-                            p.text_primary
-                        }),
-                    )
-                    .width(Length::Fill)
+    let qc_label = app.platform().quick_convert_hotkey.display_label();
+
+    // 1. Multi-line Charset & Case Converter Card (`BUG-05`, `FEAT-03`, `FEAT-13`)
+    let mut conv_col = column![
+        row![
+            text("Chuyển mã Tiếng Việt & Kiểu chữ")
+                .size(13.5)
+                .font(semibold_font())
+                .color(p.text_primary),
+            status_pill(p, PillTone::Neutral, format!("Phím tắt: {qc_label}")),
+            space::horizontal(),
+            button(text("Dán & Chuyển nhanh").size(11.5).font(semibold_font()))
+                .padding(Padding::from([5, 10]))
+                .on_press(Message::ConvPasteAndRun)
+                .style(primary_button_style(p, 7.0)),
+            button(text("Sao chép kết quả").size(11.5))
+                .padding(Padding::from([5, 10]))
+                .on_press(Message::ConvCopyOutput)
+                .style(secondary_button_style(p, 7.0)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+        row![
+            pick_list(
+                &CharsetOpt::ALL[..],
+                Some(app.conv_source),
+                Message::ConvSourceChanged,
+            )
+            .text_size(12.0)
+            .padding(Padding::from([6, 9]))
+            .width(Length::Fill)
+            .style(pick_list_style(p))
+            .menu_style(pick_list_menu_style(p)),
+            button(text("⇄").size(13.0).font(bold_font()))
+                .padding(Padding::from([6, 10]))
+                .on_press(Message::ConvSwapCharsets)
+                .style(secondary_button_style(p, 7.0)),
+            pick_list(
+                &CharsetOpt::ALL[..],
+                Some(app.conv_target),
+                Message::ConvTargetChanged,
+            )
+            .text_size(12.0)
+            .padding(Padding::from([6, 9]))
+            .width(Length::Fill)
+            .style(pick_list_style(p))
+            .menu_style(pick_list_menu_style(p)),
+            pick_list(
+                &CaseOpt::ALL[..],
+                Some(app.conv_case),
+                Message::ConvCaseChanged,
+            )
+            .text_size(12.0)
+            .padding(Padding::from([6, 9]))
+            .width(Length::Fill)
+            .style(pick_list_style(p))
+            .menu_style(pick_list_menu_style(p)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+        row![
+            toggler(app.conv_strip_diacritics)
+                .label("Loại bỏ toàn bộ dấu tiếng Việt")
+                .size(17.0)
+                .text_size(11.5)
+                .on_toggle(Message::ConvStripChanged)
+                .style(toggler_style(p)),
+            space::horizontal(),
+            button(text("Tự nhận diện mã").size(11.5))
+                .padding(Padding::from([5, 10]))
+                .on_press(Message::ConvAutoDetect)
+                .style(secondary_button_style(p, 7.0)),
+            button(text("Xoá").size(11.5))
+                .padding(Padding::from([5, 10]))
+                .on_press(Message::ConvClear)
+                .style(secondary_button_style(p, 7.0)),
+            button(text("Chuyển mã").size(11.5).font(semibold_font()))
+                .padding(Padding::from([5, 12]))
+                .on_press(Message::ConvRun)
+                .style(primary_button_style(p, 7.0)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(10);
+
+    if let Some(hint) = &app.conv_detected_hint {
+        conv_col = conv_col.push(status_pill(p, PillTone::Ok, hint.as_str()));
+    }
+
+    conv_col = conv_col.push(
+        row![
+            column![
+                text("Văn bản gốc (nhiều dòng)").size(11.0).color(p.text_muted),
+                text_editor(&app.conv_input_content)
+                    .placeholder("Dán hoặc nhập văn bản cần chuyển mã (Unicode, VNI, TCVN3, CP1258)...")
+                    .on_action(Message::ConvInputAction)
+                    .height(Length::Fixed(110.0))
+                    .size(12.5)
                     .padding(Padding::from([8, 10]))
-                    .style(recessed_container_style(p, 8.0)),
-                ]
-                .spacing(4)
-                .width(Length::Fill),
+                    .style(text_editor_style(p, 8.0)),
             ]
-            .spacing(10),
+            .spacing(4)
+            .width(Length::Fill),
+            column![
+                text("Kết quả (có thể bôi đen sao chép)")
+                    .size(11.0)
+                    .color(p.text_muted),
+                text_editor(&app.conv_output_content)
+                    .placeholder("Kết quả chuyển mã sẽ hiển thị tại đây...")
+                    .on_action(Message::ConvOutputAction)
+                    .height(Length::Fixed(110.0))
+                    .size(12.5)
+                    .padding(Padding::from([8, 10]))
+                    .style(text_editor_style(p, 8.0)),
+            ]
+            .spacing(4)
+            .width(Length::Fill),
         ]
         .spacing(10),
-    )
-    .width(Length::Fill);
+    );
 
-    // 2. Profile Manager & Backup Card
+    let conv_card = bento_card(p, conv_col).width(Length::Fill);
+
+    // 2. Profile Manager & Backup Card (friendly Vietnamese labels + 2-step delete confirm — `BUG-20`)
     let mut prof_list = column![].spacing(6).width(Length::Fill);
     for prof in &app.store.profiles {
         let is_active = prof.id == app.store.active_profile_id;
+        let is_confirming = app.profile_confirm_delete.as_deref() == Some(prof.id.as_str());
         let id_switch = prof.id.clone();
+        let id_req = prof.id.clone();
         let id_del = prof.id.clone();
 
         let mut row_p = row![
@@ -318,8 +388,8 @@ fn view_convert_profiles<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a
                 .spacing(6)
                 .align_y(Alignment::Center),
                 text(format!(
-                    "{:?} · {} gõ tắt · {} quy tắc app",
-                    prof.engine.input_method,
+                    "{} · {} gõ tắt · {} quy tắc app",
+                    input_method_vn_name(prof.engine.input_method),
                     prof.snippets.len(),
                     prof.platform.per_app_rules.len()
                 ))
@@ -341,12 +411,28 @@ fn view_convert_profiles<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a
             );
         }
         if app.store.profiles.len() > 1 {
-            row_p = row_p.push(
-                button(icon(IconKind::Trash, 13.0, p.err))
-                    .padding(Padding::from([5, 7]))
-                    .on_press(Message::DeleteProfile(id_del))
-                    .style(danger_button_style(p, 7.0)),
-            );
+            if is_confirming {
+                row_p = row_p
+                    .push(
+                        button(text("Huỷ").size(11.0))
+                            .padding(Padding::from([5, 8]))
+                            .on_press(Message::CancelDeleteProfile)
+                            .style(secondary_button_style(p, 7.0)),
+                    )
+                    .push(
+                        button(text("Xác nhận xoá").size(11.0).font(semibold_font()))
+                            .padding(Padding::from([5, 9]))
+                            .on_press(Message::DeleteProfile(id_del))
+                            .style(danger_button_style(p, 7.0)),
+                    );
+            } else {
+                row_p = row_p.push(
+                    button(icon(IconKind::Trash, 13.0, p.err))
+                        .padding(Padding::from([5, 7]))
+                        .on_press(Message::RequestDeleteProfile(id_req))
+                        .style(danger_button_style(p, 7.0)),
+                );
+            }
         }
 
         prof_list = prof_list.push(
@@ -399,17 +485,31 @@ fn view_convert_profiles<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a
 
     column![conv_card, profile_card]
         .spacing(12)
-        .padding(Padding { top: 0.0, right: 4.0, bottom: 8.0, left: 0.0 })
+        .padding(Padding {
+            top: 0.0,
+            right: 4.0,
+            bottom: 8.0,
+            left: 0.0,
+        })
         .into()
 }
 
 fn view_windows_updates<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
-    let needs_sync = app.autostart.needs_sync(
-        app.store.auto_elevate_admin,
-        app.store.start_minimized_to_tray,
-    );
+    let desired_elevate = app.effective_auto_elevate();
+    let needs_sync = app
+        .autostart
+        .needs_sync(desired_elevate, app.store.start_minimized_to_tray);
 
-    // 1. Windows Startup & Admin Privilege Card
+    // 1. Windows Startup & Admin Privilege Card (`BUG-04`)
+    let method_label = if !app.autostart.enabled {
+        "Chưa kích hoạt"
+    } else if app.autostart.elevated_task {
+        "Task Scheduler (Admin)"
+    } else {
+        "Registry HKCU\\Run"
+    };
+    let portable_restricted = !minkey_platform_win::can_use_elevated_auto_start();
+
     let mut win_col = column![
         row![
             icon(IconKind::Shield, 15.0, if app.is_admin { p.ok } else { p.warn }),
@@ -440,6 +540,20 @@ fn view_windows_updates<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a,
         ]
         .spacing(8)
         .align_y(Alignment::Center),
+        row![
+            status_pill(p, PillTone::Neutral, format!("Cơ chế: {method_label}")),
+            if app.autostart_busy {
+                status_pill(p, PillTone::Accent, "Đang đồng bộ Windows...")
+            } else if app.autostart.elevated_task_access_denied {
+                status_pill(p, PillTone::Warn, "Cần quyền Admin để đọc tác vụ nâng cao")
+            } else if portable_restricted {
+                status_pill(p, PillTone::Warn, "Portable: chỉ hỗ trợ quyền Standard")
+            } else {
+                status_pill(p, PillTone::Ok, "Program Files (được bảo vệ bởi Admin)")
+            },
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
         switch_row(
             p,
             "Khởi động cùng Windows",
@@ -464,6 +578,16 @@ fn view_windows_updates<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a,
     ]
     .spacing(8);
 
+    if app.is_portable {
+        win_col = win_col.push(switch_row(
+            p,
+            "Lưu cấu hình Portable ngay cạnh tệp .exe",
+            "Tạo minkey_profiles.json trong cùng thư mục để mang MinKey theo USB giữa nhiều máy tính",
+            app.portable_local_config,
+            Message::TogglePortableLocalConfig,
+        ));
+    }
+
     if needs_sync {
         win_col = win_col.push(banner(
             p,
@@ -475,7 +599,7 @@ fn view_windows_updates<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a,
                     .width(Length::Fill),
                 button(text("Đồng bộ ngay").size(11.5).font(semibold_font()))
                     .padding(Padding::from([5, 10]))
-                    .on_press(Message::SyncAutoStartNow)
+                    .on_press_maybe((!app.autostart_busy).then_some(Message::SyncAutoStartNow))
                     .style(primary_button_style(p, 7.0)),
             ]
             .align_y(Alignment::Center),
@@ -506,7 +630,7 @@ fn view_windows_updates<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a,
         switch_row(
             p,
             "Tự động kiểm tra bản cập nhật trên GitHub Releases",
-            "Kiểm tra ngầm an toàn, mọi gói tải về đều được xác thực chữ ký mật mã Ed25519",
+            "Kiểm tra ngầm an toàn, mọi gói tải về đều xác thực đồng thời chữ ký Ed25519, phiên bản và tên tệp",
             app.store.auto_check_updates,
             Message::SetAutoCheckUpdates,
         ),
@@ -547,16 +671,80 @@ fn view_windows_updates<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a,
     ]
     .spacing(10);
 
-    // 3. About MinKey Card
+    // 3. Typing Stats & Diagnostic Log Viewer Card (`FEAT-11`)
+    let stats = &app.store.typing_stats;
+    let diag_card = bento_card(
+        p,
+        column![
+            row![
+                icon(IconKind::FileText, 15.0, p.accent_text),
+                text("Thống kê gõ phím & Nhật ký Chẩn đoán")
+                    .size(13.5)
+                    .font(semibold_font())
+                    .color(p.text_primary),
+                space::horizontal(),
+                button(text("Đặt lại thống kê").size(11.0))
+                    .padding(Padding::from([4, 9]))
+                    .on_press(Message::ResetTypingStats)
+                    .style(secondary_button_style(p, 7.0)),
+                button(text("Làm mới log").size(11.0))
+                    .padding(Padding::from([4, 9]))
+                    .on_press(Message::RefreshDiagnosticLogs)
+                    .style(secondary_button_style(p, 7.0)),
+                button(text("Xoá log").size(11.0))
+                    .padding(Padding::from([4, 9]))
+                    .on_press(Message::ClearDiagnosticLogs)
+                    .style(secondary_button_style(p, 7.0)),
+                button(text("Xuất báo cáo").size(11.0).font(semibold_font()))
+                    .padding(Padding::from([4, 10]))
+                    .on_press(Message::ExportDiagnosticReport)
+                    .style(primary_button_style(p, 7.0)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            row![
+                stat_tile(p, "Từ Tiếng Việt", stats.vietnamese_words.to_string()),
+                stat_tile(p, "Smart EN Restore", stats.english_restores.to_string()),
+                stat_tile(p, "Gõ tắt đã bung", stats.snippet_expansions.to_string()),
+                stat_tile(p, "Ký tự tiết kiệm", stats.chars_saved.to_string()),
+            ]
+            .spacing(8),
+            text(format!("Tệp nhật ký: {}", diagnostics::log_file_path().display()))
+                .size(10.5)
+                .font(mono_font())
+                .color(p.text_muted),
+            container(
+                scrollable(
+                    text(app.diagnostics_log_text.as_str())
+                        .size(11.0)
+                        .font(mono_font())
+                        .color(p.text_secondary),
+                )
+                .width(Length::Fill)
+                .height(Length::Fixed(110.0))
+                .style(scrollable_style(p)),
+            )
+            .width(Length::Fill)
+            .padding(Padding::from([8, 10]))
+            .style(recessed_container_style(p, 9.0)),
+        ]
+        .spacing(8),
+    )
+    .width(Length::Fill);
+
+    // 4. About MinKey Card
     let about_card = bento_card(
         p,
         row![
             brand_emblem(p, 38.0),
             column![
-                text(format!("MinKey v{} — Liquid Glass Studio (100% Native Rust)", env!("CARGO_PKG_VERSION")))
-                    .size(13.5)
-                    .font(bold_font())
-                    .color(p.text_primary),
+                text(format!(
+                    "MinKey v{} — Liquid Glass Studio (100% Native Rust)",
+                    env!("CARGO_PKG_VERSION")
+                ))
+                .size(13.5)
+                .font(bold_font())
+                .color(p.text_primary),
                 text("Phát triển bởi Quốc Minh · Không dùng WebView · Xác thực chữ ký Ed25519")
                     .size(11.5)
                     .color(p.text_secondary),
@@ -587,10 +775,33 @@ fn view_windows_updates<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a,
     column![
         bento_card(p, win_col).width(Length::Fill),
         bento_card(p, upd_col).width(Length::Fill),
+        diag_card,
         about_card,
     ]
     .spacing(12)
-    .padding(Padding { top: 0.0, right: 4.0, bottom: 8.0, left: 0.0 })
+    .padding(Padding {
+        top: 0.0,
+        right: 4.0,
+        bottom: 8.0,
+        left: 0.0,
+    })
+    .into()
+}
+
+fn stat_tile<'a>(p: PaletteTokens, label: &'static str, value: String) -> Element<'a, Message> {
+    container(
+        column![
+            text(value)
+                .size(16.0)
+                .font(bold_font())
+                .color(p.accent_text),
+            text(label).size(10.5).color(p.text_muted),
+        ]
+        .spacing(2),
+    )
+    .width(Length::Fill)
+    .padding(Padding::from([8, 10]))
+    .style(recessed_container_style(p, 9.0))
     .into()
 }
 
@@ -613,7 +824,11 @@ fn perf_tier_card<'a>(
                 }),
             text(subtitle)
                 .size(11.0)
-                .color(if selected { p.text_secondary } else { p.text_muted }),
+                .color(if selected {
+                    p.text_secondary
+                } else {
+                    p.text_muted
+                }),
         ]
         .spacing(4),
     )
@@ -653,7 +868,7 @@ fn theme_mode_card<'a>(
     p: PaletteTokens,
     icon_kind: IconKind,
     title: &'static str,
-    subtitle: &'static str,
+    subtitle: &'a str,
     selected: bool,
     theme_id: &'static str,
 ) -> Element<'a, Message> {
@@ -678,8 +893,12 @@ fn theme_mode_card<'a>(
                         p.text_primary
                     }),
                 text(subtitle)
-                .size(11.0)
-                .color(if selected { p.text_secondary } else { p.text_muted }),
+                    .size(11.0)
+                    .color(if selected {
+                        p.text_secondary
+                    } else {
+                        p.text_muted
+                    }),
             ]
             .spacing(2),
         ]
@@ -728,7 +947,7 @@ fn accent_swatches_row<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, 
         let dot_color = swatch_pal.accent;
 
         let dot = container(if selected {
-            Element::from(icon(IconKind::Check, 11.0, Color::WHITE))
+            Element::from(icon(IconKind::Check, 11.0, swatch_pal.text_on_accent))
         } else {
             Element::from(space::horizontal())
         })
@@ -791,7 +1010,6 @@ fn accent_swatches_row<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, 
                 ..button::Style::default()
             }
         });
-
         r = r.push(btn);
     }
 

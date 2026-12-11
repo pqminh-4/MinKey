@@ -1,39 +1,48 @@
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, GetDC, GetDeviceCaps, GetMonitorInfoW, LOGPIXELSX, MONITOR_DEFAULTTONEAREST,
     MONITORINFO, MonitorFromPoint, MonitorFromWindow, ReleaseDC,
 };
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoUninitialize,
+};
+use windows::Win32::System::Ole::{
+    SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
+    SafeArrayUnaccessData,
+};
 use windows::Win32::System::Threading::{
     GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Accessibility::{
-    AccessibleObjectFromEvent, AccessibleObjectFromWindow, HWINEVENTHOOK, IAccessible,
-    SetWinEventHook, UnhookWinEvent,
+    AccessibleObjectFromEvent, AccessibleObjectFromWindow, CUIAutomation, HWINEVENTHOOK,
+    IAccessible, IUIAutomation, IUIAutomationTextPattern2, SetWinEventHook, UIA_TextPattern2Id,
+    UnhookWinEvent,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EVENT_OBJECT_FOCUS, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND,
-    GUITHREADINFO, GWL_STYLE, GetCursorPos, GetDesktopWindow, GetForegroundWindow,
-    GetGUIThreadInfo, GetMessageW, GetWindowLongW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsZoomed, MSG, OBJID_CARET, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW,
-    PostThreadMessageW, TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT,
-    WS_CAPTION, WS_THICKFRAME,
+    DispatchMessageW, EVENT_OBJECT_FOCUS, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND,
+    EnumChildWindows, GA_ROOT, GUITHREADINFO, GWL_STYLE, GetAncestor, GetCursorPos,
+    GetDesktopWindow, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowLongW,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsZoomed, MSG, OBJID_CARET,
+    OBJID_CLIENT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, TranslateMessage,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT, WS_CAPTION, WS_THICKFRAME,
 };
 use windows::core::{Interface, PWSTR, VARIANT};
 
 use crate::injector::is_browser_app;
 use crate::state::SharedState;
 
+const ROLE_SYSTEM_DOCUMENT: i32 = 0x0F;
 const ROLE_SYSTEM_TOOLBAR: i32 = 0x16;
 const ROLE_SYSTEM_TEXT: i32 = 0x2A;
 const ROLE_SYSTEM_COMBOBOX: i32 = 0x2E;
@@ -41,17 +50,12 @@ const ROLE_SYSTEM_COMBOBOX: i32 = 0x2E;
 static GLOBAL_WATCHER_STATE: RwLock<Option<Arc<SharedState>>> = RwLock::new(None);
 static LAST_FG_HWND: AtomicIsize = AtomicIsize::new(0);
 static LAST_FG_IS_FULLSCREEN: AtomicBool = AtomicBool::new(false);
-static LAST_LOC_CHECK_MS: AtomicU64 = AtomicU64::new(0);
-static WATCHER_CLOCK: OnceLock<Instant> = OnceLock::new();
-
-fn watcher_now_ms() -> u64 {
-    WATCHER_CLOCK.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
-}
 
 /// Coalescing latest-only slot for cross-process browser MSAA `EVENT_OBJECT_FOCUS` probes.
-/// Keeps `minkey-app-watcher` completely immune to hung Chromium/Firefox tabs!
+/// Carries `(expected_fg_hwnd, target_hwnd, id_object, id_child)` so stale background browser
+/// events can NEVER overwrite the active foreground browser's state (`BUG-14`).
 struct FocusProbeQueue {
-    latest: Mutex<Option<(isize, i32, i32)>>,
+    latest: Mutex<Option<(isize, isize, i32, i32)>>,
     stopped: AtomicBool,
     cv: Condvar,
 }
@@ -65,7 +69,7 @@ impl FocusProbeQueue {
         }
     }
 
-    fn push(&self, req: (isize, i32, i32)) {
+    fn push(&self, req: (isize, isize, i32, i32)) {
         if let Ok(mut slot) = self.latest.lock() {
             *slot = Some(req);
             self.cv.notify_one();
@@ -148,37 +152,87 @@ pub fn query_foreground_app() -> Option<ForegroundAppInfo> {
     }
 }
 
+unsafe fn query_process_image_path(pid: u32) -> Option<(String, String)> {
+    if pid == 0 {
+        return None;
+    }
+    let proc_handle =
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            proc_handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .is_ok();
+    let _ = unsafe { CloseHandle(proc_handle) };
+    if !ok {
+        return None;
+    }
+    let exe_path = String::from_utf16_lossy(&buf[..len as usize]);
+    let exe_name = Path::new(&exe_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    Some((exe_path, exe_name))
+}
+
+/// Unwraps UWP apps hosted inside `ApplicationFrameHost.exe` by finding the child `CoreWindow`
+/// belonging to the real UWP process PID (`FEAT-12`).
+unsafe fn resolve_uwp_child_pid(frame_hwnd: HWND, host_pid: u32) -> Option<u32> {
+    struct SearchCtx {
+        host_pid: u32,
+        found_pid: u32,
+    }
+    unsafe extern "system" fn enum_cb(child: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam.0 as *mut SearchCtx) };
+        let mut child_pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(child, Some(&mut child_pid));
+        }
+        if child_pid != 0 && child_pid != ctx.host_pid {
+            ctx.found_pid = child_pid;
+            return BOOL(0); // stop on first real UWP app process child
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = SearchCtx {
+        host_pid,
+        found_pid: 0,
+    };
+    let _ = unsafe {
+        EnumChildWindows(
+            frame_hwnd,
+            Some(enum_cb),
+            LPARAM((&mut ctx as *mut SearchCtx) as isize),
+        )
+    };
+    (ctx.found_pid != 0).then_some(ctx.found_pid)
+}
+
 unsafe fn inspect_hwnd(hwnd: HWND) -> ForegroundAppInfo {
     let mut pid = 0u32;
     unsafe {
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
     }
 
-    let mut exe_path = String::new();
-    let mut exe_name = String::new();
+    let (mut exe_path, mut exe_name) = unsafe { query_process_image_path(pid) }.unwrap_or_default();
 
-    if pid != 0
-        && let Ok(proc_handle) =
-            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+    // Unwrap Windows 10/11 UWP apps hosted inside `ApplicationFrameHost.exe` (`FEAT-12`)
+    if exe_name == "applicationframehost.exe"
+        && let Some(uwp_pid) = unsafe { resolve_uwp_child_pid(hwnd, pid) }
+        && let Some((uwp_path, uwp_name)) = unsafe { query_process_image_path(uwp_pid) }
+        && !uwp_name.is_empty()
     {
-        let mut buf = [0u16; 1024];
-        let mut len = buf.len() as u32;
-        if unsafe {
-            QueryFullProcessImageNameW(
-                proc_handle,
-                PROCESS_NAME_WIN32,
-                PWSTR(buf.as_mut_ptr()),
-                &mut len,
-            )
-        }
-        .is_ok()
-        {
-            exe_path = String::from_utf16_lossy(&buf[..len as usize]);
-            if let Some(name) = Path::new(&exe_path).file_name().and_then(|s| s.to_str()) {
-                exe_name = name.to_ascii_lowercase();
-            }
-        }
-        let _ = unsafe { CloseHandle(proc_handle) };
+        pid = uwp_pid;
+        exe_path = uwp_path;
+        exe_name = uwp_name;
     }
 
     let mut title_buf = [0u16; 256];
@@ -189,7 +243,7 @@ unsafe fn inspect_hwnd(hwnd: HWND) -> ForegroundAppInfo {
         String::new()
     };
 
-    let is_fullscreen = unsafe { check_is_fullscreen(hwnd, &exe_name) };
+    let is_fullscreen = unsafe { check_is_fullscreen(hwnd, pid, &exe_name) };
 
     ForegroundAppInfo {
         hwnd: hwnd.0 as isize,
@@ -250,18 +304,25 @@ pub fn is_non_game_productivity_app(exe_name: &str) -> bool {
         )
 }
 
-unsafe fn check_is_fullscreen(hwnd: HWND, exe_name: &str) -> bool {
-    if matches!(
-        exe_name,
-        "explorer.exe"
-            | "searchhost.exe"
-            | "shellexperiencehost.exe"
-            | "startmenuexperiencehost.exe"
-            | "lockapp.exe"
-            | "minkey.exe"
-            | "minkey-app.exe"
-    ) || (exe_name.starts_with("minkey_") && exe_name.ends_with("_portable.exe"))
+unsafe fn check_is_fullscreen(hwnd: HWND, pid: u32, exe_name: &str) -> bool {
+    if pid == std::process::id()
+        || matches!(
+            exe_name,
+            "explorer.exe"
+                | "searchhost.exe"
+                | "shellexperiencehost.exe"
+                | "startmenuexperiencehost.exe"
+                | "lockapp.exe"
+                | "minkey.exe"
+                | "minkey-app.exe"
+        )
+        || (exe_name.starts_with("minkey_") && exe_name.ends_with("_portable.exe"))
     {
+        return false;
+    }
+    // Check productivity apps BEFORE `QUNS_RUNNING_D3D_FULL_SCREEN` so a D3D game on Monitor 1
+    // NEVER falsely bypasses F11 Chrome / Zen VS Code / maximized Discord on Monitor 2 (`BUG-25`)!
+    if is_non_game_productivity_app(exe_name) {
         return false;
     }
     let desktop = unsafe { GetDesktopWindow() };
@@ -289,8 +350,6 @@ unsafe fn check_is_fullscreen(hwnd: HWND, exe_name: &str) -> bool {
         && rect.right >= mon.right
         && rect.bottom >= mon.bottom;
     if !covers_monitor {
-        // Multi-monitor fix: even if a D3D game is running on Monitor 1, typing in Discord/Chrome
-        // on Monitor 2 does NOT cover Monitor 2, so never falsely bypass Monitor 2!
         return false;
     }
 
@@ -299,11 +358,6 @@ unsafe fn check_is_fullscreen(hwnd: HWND, exe_name: &str) -> bool {
         && state == QUNS_RUNNING_D3D_FULL_SCREEN
     {
         return true;
-    }
-
-    // 2. Never classify browsers/editors/chat apps in F11 / Zen Mode / maximized frameless as fullscreen games
-    if is_non_game_productivity_app(exe_name) {
-        return false;
     }
 
     // Standard maximized windows (including custom-chrome Electron/Tauri apps on taskbarless monitors)
@@ -380,12 +434,52 @@ pub fn query_caret_or_cursor_point() -> (i32, i32) {
                     return anchor_hud_near_caret(px + pw, py);
                 }
             }
+            // Tier 2.5: Windows UI Automation (`IUIAutomationTextPattern2::GetCaretRange`)
+            // Gives pixel-accurate caret tracking in VS Code, Windows 11 Notepad, Discord, Slack & WinUI 3 (`FEAT-12`)!
+            if let Some((cx, cy)) = query_uia_caret_point() {
+                return anchor_hud_near_caret(cx, cy);
+            }
         }
 
         // Tier 3: Mouse cursor position fallback
         let mut cursor = POINT::default();
         let _ = GetCursorPos(&mut cursor);
         anchor_hud_near_caret(cursor.x + 6, cursor.y)
+    }
+}
+
+/// Queries the active text caret bounding rectangle via UI Automation `IUIAutomationTextPattern2` (`FEAT-12`).
+unsafe fn query_uia_caret_point() -> Option<(i32, i32)> {
+    unsafe {
+        let uia: IUIAutomation =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+        let elem = uia.GetFocusedElement().ok()?;
+        let pat2: IUIAutomationTextPattern2 = elem.GetCurrentPatternAs(UIA_TextPattern2Id).ok()?;
+        let mut is_active = BOOL(0);
+        let range = pat2.GetCaretRange(&mut is_active).ok()?;
+        let sa = range.GetBoundingRectangles().ok()?;
+        if sa.is_null() {
+            return None;
+        }
+
+        let mut result = None;
+        if let (Ok(lb), Ok(ub)) = (SafeArrayGetLBound(sa, 1), SafeArrayGetUBound(sa, 1))
+            && ub - lb + 1 >= 4
+        {
+            let mut data_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+            if SafeArrayAccessData(sa, &mut data_ptr).is_ok() && !data_ptr.is_null() {
+                let coords = std::slice::from_raw_parts(data_ptr as *const f64, 4);
+                let left = coords[0].round() as i32;
+                let top = coords[1].round() as i32;
+                let width = coords[2].round() as i32;
+                if left != 0 || top != 0 {
+                    result = Some((left + width.max(0), top));
+                }
+                let _ = SafeArrayUnaccessData(sa);
+            }
+        }
+        let _ = SafeArrayDestroy(sa);
+        result
     }
 }
 
@@ -474,22 +568,91 @@ pub fn clamp_hud_to_monitor_sized(x: i32, y: i32, hud_w: i32, hud_h: i32) -> (i3
     (x, y)
 }
 
-/// Determines via MSAA whether the newly focused browser UI element is an address/search bar
-/// (`ROLE_SYSTEM_COMBOBOX`, toolbar edit, or named Omnibox/Address bar) rather than a web page editor!
+/// Classifies an MSAA accessible name (using full Unicode `.to_lowercase()` so Vietnamese `'Đ'` → `'đ'`)
+/// strictly as a browser Omnibox / Address bar, excluding web form fields like `"Email address"` or `"Địa chỉ nhà"` (`BUG-14`).
+pub fn classify_browser_omnibox_name(name: &str) -> bool {
+    let lower = name.trim().to_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    // Reject obvious web form address inputs
+    if lower.contains("email")
+        || lower.contains("e-mail")
+        || lower.contains("shipping")
+        || lower.contains("billing")
+        || lower.contains("street")
+        || lower.contains("home address")
+        || lower.contains("địa chỉ nhà")
+        || lower.contains("địa chỉ giao")
+        || lower.contains("địa chỉ nhận")
+    {
+        return false;
+    }
+    lower.contains("address and search bar")
+        || lower.contains("thanh địa chỉ")
+        || lower.contains("omnibox")
+        || lower.contains("search with")
+        || lower.contains("tìm kiếm hoặc nhập")
+        || lower.contains("url bar")
+        || lower.contains("address bar")
+        || lower == "address"
+        || lower == "địa chỉ"
+}
+
+/// Determines via MSAA whether the newly focused browser UI element is genuinely a browser chrome
+/// address/search bar (NEVER a web ARIA combobox or web form input inside `ROLE_SYSTEM_DOCUMENT` — `BUG-14`).
 unsafe fn is_focused_element_browser_autocomplete(
     hwnd: HWND,
     id_object: i32,
     id_child: i32,
 ) -> bool {
-    let mut acc_opt: Option<IAccessible> = None;
-    let mut var_child = VARIANT::default();
-    if unsafe { AccessibleObjectFromEvent(hwnd, id_object as u32, id_child as u32, &mut acc_opt, &mut var_child) }
+    let (acc, var_child) = if id_object == OBJID_CLIENT.0 && id_child == 0 {
+        // Active foreground probe (e.g. after Alt+Tab into an already-focused browser Omnibox!)
+        let mut acc_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+        if unsafe {
+            AccessibleObjectFromWindow(
+                hwnd,
+                OBJID_CLIENT.0 as u32,
+                &<IAccessible as Interface>::IID,
+                &mut acc_ptr,
+            )
+        }
         .is_err()
-    {
-        return false;
-    }
-    let Some(acc) = acc_opt else {
-        return false;
+            || acc_ptr.is_null()
+        {
+            return false;
+        }
+        let root_acc: IAccessible = unsafe { Interface::from_raw(acc_ptr) };
+        let Ok(focus_var) = (unsafe { root_acc.accFocus() }) else {
+            return false;
+        };
+        if let Ok(focused_disp) = windows::Win32::System::Com::IDispatch::try_from(&focus_var)
+            && let Ok(focused_acc) = focused_disp.cast::<IAccessible>()
+        {
+            (focused_acc, VARIANT::from(0i32))
+        } else {
+            (root_acc, focus_var)
+        }
+    } else {
+        let mut acc_opt: Option<IAccessible> = None;
+        let mut var_child = VARIANT::default();
+        if unsafe {
+            AccessibleObjectFromEvent(
+                hwnd,
+                id_object as u32,
+                id_child as u32,
+                &mut acc_opt,
+                &mut var_child,
+            )
+        }
+        .is_err()
+        {
+            return false;
+        }
+        let Some(acc) = acc_opt else {
+            return false;
+        };
+        (acc, var_child)
     };
 
     let role = unsafe { acc.get_accRole(&var_child) }
@@ -497,37 +660,45 @@ unsafe fn is_focused_element_browser_autocomplete(
         .and_then(|v| i32::try_from(&v).ok())
         .unwrap_or(0);
 
-    if role == ROLE_SYSTEM_COMBOBOX {
+    if role != ROLE_SYSTEM_TEXT && role != ROLE_SYSTEM_COMBOBOX {
+        return false;
+    }
+
+    // Walk up up to 6 `accParent` hops:
+    // - If ANY ancestor is `ROLE_SYSTEM_DOCUMENT`, this control lives inside web page content
+    //   (Google Search, Notion, Slack, MUI ARIA combobox, web form) -> ALWAYS return `false`!
+    // - Record if an ancestor within 4 hops is a browser chrome `ROLE_SYSTEM_TOOLBAR`.
+    let mut in_browser_toolbar = false;
+    let mut cursor_acc = acc.clone();
+    let var_self = VARIANT::from(0i32);
+    for depth in 0..6 {
+        let Ok(parent_disp) = (unsafe { cursor_acc.accParent() }) else {
+            break;
+        };
+        let Ok(parent_acc) = parent_disp.cast::<IAccessible>() else {
+            break;
+        };
+        let parent_role = unsafe { parent_acc.get_accRole(&var_self) }
+            .ok()
+            .and_then(|v| i32::try_from(&v).ok())
+            .unwrap_or(0);
+        if parent_role == ROLE_SYSTEM_DOCUMENT {
+            return false;
+        }
+        if depth < 4 && parent_role == ROLE_SYSTEM_TOOLBAR {
+            in_browser_toolbar = true;
+        }
+        cursor_acc = parent_acc;
+    }
+
+    if in_browser_toolbar {
         return true;
     }
 
-    if role == ROLE_SYSTEM_TEXT {
-        // Check accessible name (e.g., Chrome/Edge "Address and search bar", Vietnamese "Thanh địa chỉ và tìm kiếm", Firefox "Search with ... or enter address")
-        if let Ok(name_bstr) = unsafe { acc.get_accName(&var_child) } {
-            let lower = name_bstr.to_string().to_ascii_lowercase();
-            if lower.contains("address")
-                || lower.contains("địa chỉ")
-                || lower.contains("omnibox")
-                || lower.contains("url")
-                || lower.contains("search bar")
-                || lower.contains("tìm kiếm hoặc nhập")
-            {
-                return true;
-            }
-        }
-        // Check immediate parent role: browser toolbar / combobox hosting the address edit box
-        if let Ok(parent_disp) = unsafe { acc.accParent() }
-            && let Ok(parent_acc) = parent_disp.cast::<IAccessible>()
-        {
-            let var_self = VARIANT::from(0i32);
-            let parent_role = unsafe { parent_acc.get_accRole(&var_self) }
-                .ok()
-                .and_then(|v| i32::try_from(&v).ok())
-                .unwrap_or(0);
-            if parent_role == ROLE_SYSTEM_COMBOBOX || parent_role == ROLE_SYSTEM_TOOLBAR {
-                return true;
-            }
-        }
+    if let Ok(name_bstr) = unsafe { acc.get_accName(&var_child) }
+        && classify_browser_omnibox_name(&name_bstr.to_string())
+    {
+        return true;
     }
 
     false
@@ -578,14 +749,18 @@ impl AppWatcherRunner {
                         }
                         guard.take()
                     };
-                    if let Some((hwnd_raw, id_object, id_child)) = req
+                    if let Some((expected_fg, hwnd_raw, id_object, id_child)) = req
                         && state_for_focus.is_current_app_browser()
+                        && state_for_focus.current_fg_hwnd() == expected_fg
                     {
                         let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
                         let is_auto = unsafe {
                             is_focused_element_browser_autocomplete(hwnd, id_object, id_child)
                         };
-                        if state_for_focus.is_current_app_browser() {
+                        // Re-verify foreground window did not switch while COM call was in flight (`BUG-14`)!
+                        if state_for_focus.is_current_app_browser()
+                            && state_for_focus.current_fg_hwnd() == expected_fg
+                        {
                             state_for_focus.set_browser_autocomplete_focused(is_auto);
                         }
                     }
@@ -626,10 +801,10 @@ impl AppWatcherRunner {
                     WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
                 );
 
-                // Track in-place fullscreen transitions (Alt+Enter) on the active foreground window
-                let loc_hook: HWINEVENTHOOK = SetWinEventHook(
-                    EVENT_OBJECT_LOCATIONCHANGE,
-                    EVENT_OBJECT_LOCATIONCHANGE,
+                // Track window resize / fullscreen completion without global `EVENT_OBJECT_LOCATIONCHANGE` CPU spam (`BUG-25`)!
+                let move_hook: HWINEVENTHOOK = SetWinEventHook(
+                    EVENT_SYSTEM_MOVESIZEEND,
+                    EVENT_SYSTEM_MOVESIZEEND,
                     None,
                     Some(win_event_proc),
                     0,
@@ -650,7 +825,7 @@ impl AppWatcherRunner {
                 }
 
                 tid_clone.store(0, Ordering::SeqCst);
-                for h in [fg_hook, focus_hook, loc_hook] {
+                for h in [fg_hook, focus_hook, move_hook] {
                     if !h.is_invalid() {
                         let _ = UnhookWinEvent(h);
                     }
@@ -717,22 +892,6 @@ unsafe extern "system" fn win_event_proc(
         return;
     }
 
-    // Ultra-fast lock-free reject for high-frequency `EVENT_OBJECT_LOCATIONCHANGE` spam (caret/cursor/child moves)
-    if event == EVENT_OBJECT_LOCATIONCHANGE {
-        if id_object != OBJID_WINDOW.0
-            || id_child != 0
-            || hwnd.0 as isize != LAST_FG_HWND.load(Ordering::Relaxed)
-        {
-            return;
-        }
-        let now = watcher_now_ms();
-        let prev = LAST_LOC_CHECK_MS.load(Ordering::Relaxed);
-        if now.saturating_sub(prev) < 250 {
-            return;
-        }
-        LAST_LOC_CHECK_MS.store(now, Ordering::Relaxed);
-    }
-
     let state = {
         let Ok(guard) = GLOBAL_WATCHER_STATE.read() else {
             return;
@@ -744,12 +903,21 @@ unsafe extern "system" fn win_event_proc(
     };
 
     if event == EVENT_SYSTEM_FOREGROUND {
-        LAST_FG_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+        let fg_raw = hwnd.0 as isize;
+        LAST_FG_HWND.store(fg_raw, Ordering::Relaxed);
         // Reconcile any stale modifier bits dropped across UAC / elevated / RDP window transitions
         crate::hook::reconcile_modifier_state_from_os();
         let info = unsafe { inspect_hwnd(hwnd) };
+        let is_browser = is_browser_app(&info.exe_name);
         LAST_FG_IS_FULLSCREEN.store(info.is_fullscreen, Ordering::Relaxed);
         state.handle_foreground_app_change(info);
+        // Proactively probe current browser focus after Alt+Tab so an already-focused Omnibox is detected immediately (`BUG-14`)!
+        if is_browser
+            && let Ok(guard) = GLOBAL_FOCUS_QUEUE.read()
+            && let Some(queue) = guard.as_ref()
+        {
+            queue.push((fg_raw, fg_raw, OBJID_CLIENT.0, 0));
+        }
     } else if event == EVENT_OBJECT_FOCUS {
         // Zero-lock fast path: skip non-browser windows immediately without touching Mutex or COM!
         if !state.is_current_app_browser() {
@@ -759,12 +927,19 @@ unsafe extern "system" fn win_event_proc(
         if fg.0.is_null() || fg.0 as isize != state.current_fg_hwnd() {
             return;
         }
+        // Reject background browser windows whose root ancestor isn't the active foreground window (`BUG-14`)!
+        let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+        if root != fg && hwnd != fg {
+            return;
+        }
         if let Ok(guard) = GLOBAL_FOCUS_QUEUE.read()
             && let Some(queue) = guard.as_ref()
         {
-            queue.push((hwnd.0 as isize, id_object, id_child));
+            queue.push((fg.0 as isize, hwnd.0 as isize, id_object, id_child));
         }
-    } else if event == EVENT_OBJECT_LOCATIONCHANGE {
+    } else if event == EVENT_SYSTEM_MOVESIZEEND
+        && hwnd.0 as isize == LAST_FG_HWND.load(Ordering::Relaxed)
+    {
         let fg = unsafe { GetForegroundWindow() };
         if fg == hwnd {
             let info = unsafe { inspect_hwnd(hwnd) };

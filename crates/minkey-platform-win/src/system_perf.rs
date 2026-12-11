@@ -28,7 +28,13 @@ pub struct HardwareProfile {
     pub recommendation_reason: String,
 }
 
-static CACHED_HW_PROFILE: OnceLock<HardwareProfile> = OnceLock::new();
+struct StaticHardwareFacts {
+    total_ram_mb: u64,
+    logical_cpus: u32,
+    os_build: u32,
+}
+
+static STATIC_HW_FACTS: OnceLock<StaticHardwareFacts> = OnceLock::new();
 
 /// Evaluates the recommended performance tier (`"quality"` vs `"lite"`) purely from hardware/OS facts.
 pub fn compute_recommendation(
@@ -107,44 +113,83 @@ pub fn accent_name_to_id(accent: &str) -> u8 {
     }
 }
 
-/// Probes host RAM, CPU logical cores, Windows build, DWM transparency/animation settings, and RDP once per process.
+/// Probes host RAM, CPU logical cores, Windows build (cached once), plus live dynamic
+/// DWM transparency/animation settings and RDP session state (always fresh on session change!).
 pub fn detect_hardware_profile() -> HardwareProfile {
-    CACHED_HW_PROFILE
-        .get_or_init(|| {
-            let total_ram_mb = query_total_ram_mb();
-            let logical_cpus = std::thread::available_parallelism()
-                .map(|n| n.get() as u32)
-                .unwrap_or(4);
-            let os_build = query_windows_build_number();
-            let is_windows_11 = os_build >= 22000;
-            let supports_mica = os_build >= 22523;
-            let windows_transparency_enabled = query_windows_transparency_enabled();
-            let windows_animations_enabled = query_windows_animations_enabled();
-            let is_remote_desktop = unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 };
+    let facts = STATIC_HW_FACTS.get_or_init(|| StaticHardwareFacts {
+        total_ram_mb: query_total_ram_mb(),
+        logical_cpus: std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(4),
+        os_build: query_windows_build_number(),
+    });
 
-            let (recommended_mode, recommendation_reason) = compute_recommendation(
-                total_ram_mb,
-                logical_cpus,
-                os_build,
-                windows_transparency_enabled,
-                windows_animations_enabled,
-                is_remote_desktop,
-            );
+    let is_windows_11 = facts.os_build >= 22000;
+    let supports_mica = facts.os_build >= 22523;
+    let windows_transparency_enabled = query_windows_transparency_enabled();
+    let windows_animations_enabled = query_windows_animations_enabled();
+    let is_remote_desktop = unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 };
 
-            HardwareProfile {
-                total_ram_mb,
-                logical_cpus,
-                os_build,
-                is_windows_11,
-                supports_mica,
-                windows_transparency_enabled,
-                windows_animations_enabled,
-                is_remote_desktop,
-                recommended_mode,
-                recommendation_reason,
-            }
-        })
-        .clone()
+    let (recommended_mode, recommendation_reason) = compute_recommendation(
+        facts.total_ram_mb,
+        facts.logical_cpus,
+        facts.os_build,
+        windows_transparency_enabled,
+        windows_animations_enabled,
+        is_remote_desktop,
+    );
+
+    HardwareProfile {
+        total_ram_mb: facts.total_ram_mb,
+        logical_cpus: facts.logical_cpus,
+        os_build: facts.os_build,
+        is_windows_11,
+        supports_mica,
+        windows_transparency_enabled,
+        windows_animations_enabled,
+        is_remote_desktop,
+        recommended_mode,
+        recommendation_reason,
+    }
+}
+
+/// Queries Windows Personalize `AppsUseLightTheme` (`true` = Light Mode, `false` = Dark Mode).
+pub fn query_windows_apps_use_light_theme() -> bool {
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+        .encode_utf16()
+        .collect();
+    let val_name: Vec<u16> = "AppsUseLightTheme\0".encode_utf16().collect();
+    let mut hkey = HKEY::default();
+    unsafe {
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let mut reg_type = REG_VALUE_TYPE(0);
+        let mut val: u32 = 0;
+        let mut cb = std::mem::size_of::<u32>() as u32;
+        let ok = RegQueryValueExW(
+            hkey,
+            PCWSTR(val_name.as_ptr()),
+            None,
+            Some(&mut reg_type),
+            Some(&mut val as *mut u32 as *mut u8),
+            Some(&mut cb),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        if ok && reg_type == REG_DWORD {
+            return val != 0;
+        }
+    }
+    false
 }
 
 fn query_total_ram_mb() -> u64 {

@@ -130,6 +130,12 @@ pub struct EngineConfig {
     pub snippets_enabled: bool,
     /// Allow snippet expansion even while in English (`EN`) mode.
     pub snippets_in_english_mode: bool,
+    /// Automatically capitalize the first letter after sentence-ending punctuation or Enter.
+    pub auto_capitalize: bool,
+    /// User-defined English / technical words that should always stay literal ASCII.
+    pub user_english_whitelist: Vec<String>,
+    /// User-defined Vietnamese slang / proper nouns exempt from spellcheck auto-restore.
+    pub user_vietnamese_words: Vec<String>,
     /// User-defined keymap when `input_method == InputMethod::Custom`.
     pub custom_keymap: CustomKeymap,
 }
@@ -150,6 +156,9 @@ impl Default for EngineConfig {
             telex_bracket_vowels: true,
             snippets_enabled: true,
             snippets_in_english_mode: false,
+            auto_capitalize: false,
+            user_english_whitelist: Vec::new(),
+            user_vietnamese_words: Vec::new(),
             custom_keymap: CustomKeymap::default(),
         }
     }

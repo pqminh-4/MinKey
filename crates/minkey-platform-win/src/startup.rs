@@ -1,21 +1,30 @@
 use std::env;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{
-    CloseHandle, E_ACCESSDENIED, ERROR_MORE_DATA, GetLastError, HANDLE, HLOCAL, LocalFree,
-    WAIT_OBJECT_0,
+    CloseHandle, E_ACCESSDENIED, ERROR_MORE_DATA, GetLastError, HANDLE, HANDLE_FLAG_INHERIT,
+    HLOCAL, LocalFree, SetHandleInformation, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{
-    DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, TOKEN_ADJUST_DEFAULT,
-    TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_QUERY,
-    TOKEN_USER, TokenElevation, TokenPrimary, TokenUser,
+    DuplicateTokenEx, GetTokenInformation, SECURITY_ATTRIBUTES, SecurityImpersonation,
+    TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+    TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenPrimary, TokenUser,
 };
+use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-    CoUninitialize,
+    CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance,
+    CoInitializeEx, CoTaskMemFree, CoUninitialize, IDispatch, IServiceProvider,
 };
+use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject,
+};
+use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Recovery::UnregisterApplicationRestart;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_EXPAND_SZ,
@@ -28,17 +37,22 @@ use windows::Win32::System::TaskScheduler::{
     TASK_RUNLEVEL_HIGHEST, TASK_RUNLEVEL_TYPE, TaskScheduler,
 };
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CreateProcessWithTokenW, GetCurrentProcess, GetExitCodeProcess,
-    LOGON_WITH_PROFILE, OpenProcess, OpenProcessToken, PROCESS_CREATION_FLAGS,
-    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW, WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessWithTokenW, GetCurrentProcess,
+    GetExitCodeProcess, LOGON_WITH_PROFILE, OpenProcess, OpenProcessToken,
+    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 use windows::Win32::UI::Shell::{
-    SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW,
+    FOLDERID_Profile, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, IShellBrowser,
+    IShellDispatch2, IShellFolderViewDual, IShellWindows, KF_FLAG_DEFAULT,
+    SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SHGetKnownFolderPath, SID_STopLevelBrowser,
+    SVGIO_BACKGROUND, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellExecuteExW, ShellExecuteW,
+    ShellWindows,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetShellWindow, GetWindowThreadProcessId, SW_HIDE, SW_SHOWNORMAL,
 };
-use windows::core::{BSTR, Interface, PCWSTR, PWSTR, VARIANT};
+use windows::core::{BSTR, GUID, Interface, PCWSTR, PWSTR, VARIANT};
 
 const RUN_REG_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0";
 const STARTUP_APPROVED_RUN_SUBKEY: &str =
@@ -177,44 +191,91 @@ pub fn current_windows_user_sid() -> Option<String> {
     }
 }
 
-/// Per-user Task Scheduler name (`MinKeyAutoStart_<RID_OR_SID>`) preventing multi-user collisions on shared PCs.
-pub fn current_user_task_name() -> String {
-    if let Some(sid) = current_windows_user_sid() {
-        let safe_sid: String = sid
+/// Builds a validated per-user Task Scheduler name for a given Windows SID string.
+pub fn task_name_for_sid(sid: &str) -> String {
+    let trimmed = sid.trim();
+    if trimmed.starts_with("S-1-")
+        && trimmed
             .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-            .collect();
-        if !safe_sid.is_empty() {
-            return format!("MinKeyAutoStart_{safe_sid}");
-        }
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return format!("MinKeyAutoStart_{trimmed}");
     }
     LEGACY_TASK_NAME.to_string()
 }
 
-/// Verifies that `exe_path` resides inside an Administrator-write-protected Windows directory
-/// (`Program Files`, `Program Files (x86)`, or `Windows`) so registering a silent `HighestAvailable`
-/// scheduled task can NEVER create a Medium-to-High Local Privilege Escalation vector!
-pub fn is_exe_in_admin_protected_dir(exe_path: &Path) -> bool {
-    let canonical = exe_path
-        .canonicalize()
-        .unwrap_or_else(|_| exe_path.to_path_buf());
-    let norm = normalize_win_path_for_prefix(&canonical);
+/// Per-user Task Scheduler name (`MinKeyAutoStart_<SID>`) preventing multi-user collisions on shared PCs.
+pub fn current_user_task_name() -> String {
+    if let Some(sid) = current_windows_user_sid() {
+        return task_name_for_sid(&sid);
+    }
+    LEGACY_TASK_NAME.to_string()
+}
 
-    for env_key in ["ProgramFiles", "ProgramFiles(x86)", "SystemRoot"] {
-        if let Ok(dir) = env::var(env_key) {
-            let dir_path = PathBuf::from(dir);
-            let dir_canon = dir_path.canonicalize().unwrap_or(dir_path);
-            let dir_norm = normalize_win_path_for_prefix(&dir_canon);
-            if !dir_norm.is_empty() && norm.starts_with(&format!("{dir_norm}\\")) {
-                return true;
-            }
+fn known_folder_path(folder_id: &GUID) -> Option<PathBuf> {
+    unsafe {
+        let pwstr = SHGetKnownFolderPath(folder_id, KF_FLAG_DEFAULT, None).ok()?;
+        let s = pwstr.to_string().ok();
+        CoTaskMemFree(Some(pwstr.0.cast()));
+        s.filter(|p| !p.is_empty()).map(PathBuf::from)
+    }
+}
+
+/// Verifies that `exe_path` resides inside an authentic Administrator-write-protected Program Files
+/// directory (`FOLDERID_ProgramFiles` / `FOLDERID_ProgramFilesX86` via `SHGetKnownFolderPath` —
+/// NEVER spoofable env vars and NEVER writable `C:\Windows\Temp`!), rejecting relative paths,
+/// `..` traversal components, and symlink escapes (`BUG-08`).
+pub fn is_exe_in_admin_protected_dir(exe_path: &Path) -> bool {
+    if !exe_path.is_absolute() {
+        return false;
+    }
+    // Reject any path containing `..` traversal segments even before hitting the filesystem
+    if exe_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
+
+    // If the file exists on disk, REQUIRE `canonicalize()` to succeed (resolving junctions/symlinks)
+    let resolved = if exe_path.exists() {
+        let Ok(canon) = exe_path.canonicalize() else {
+            return false;
+        };
+        canon
+    } else {
+        exe_path.to_path_buf()
+    };
+
+    let norm = normalize_win_path_for_prefix(&resolved);
+    if norm.is_empty() || norm.starts_with(r"\\") {
+        return false;
+    }
+
+    // Query authentic OS Program Files directories via `SHGetKnownFolderPath` (zero env var trust!)
+    let mut protected_dirs: Vec<PathBuf> = Vec::with_capacity(2);
+    for id in [&FOLDERID_ProgramFiles, &FOLDERID_ProgramFilesX86] {
+        if let Some(dir) = known_folder_path(id) {
+            protected_dirs.push(dir);
+        }
+    }
+    if protected_dirs.is_empty() {
+        protected_dirs.push(PathBuf::from(r"C:\Program Files"));
+        protected_dirs.push(PathBuf::from(r"C:\Program Files (x86)"));
+    }
+
+    for dir_path in protected_dirs {
+        let dir_canon = dir_path.canonicalize().unwrap_or(dir_path);
+        let dir_norm = normalize_win_path_for_prefix(&dir_canon);
+        if !dir_norm.is_empty() && norm.starts_with(&format!("{dir_norm}\\")) {
+            return true;
         }
     }
     false
 }
 
 fn normalize_win_path_for_prefix(p: &Path) -> String {
-    let s = p.to_string_lossy().to_ascii_lowercase();
+    let s = p.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
     let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
     stripped.trim_end_matches('\\').to_string()
 }
@@ -266,55 +327,77 @@ pub fn quote_windows_arg(arg: &str) -> Result<String, String> {
     Ok(out)
 }
 
-/// Opens an `https://` or `http://` URL in the user's default browser **de-elevated** as Standard User
-/// (never spawning an elevated Administrator browser or invoking `cmd.exe`!).
-pub fn open_url_unelevated(url: &str) -> Result<(), String> {
-    let trimmed = url.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
-        || trimmed.chars().any(|c| c.is_control() || c == '"')
-    {
-        return Err("URL không hợp lệ (chỉ chấp nhận http:// hoặc https://).".to_string());
-    }
+/// Launches `file_or_url` via Explorer's own COM `IShellDispatch2::ShellExecute`, executing directly
+/// inside the medium-integrity `explorer.exe` shell (independent of the `seclogon` service, with
+/// Explorer's authentic Standard User environment and working directory!).
+fn shell_execute_via_explorer_com(
+    file_or_url: &str,
+    raw_args: &str,
+    working_dir: Option<&Path>,
+    hide_window: bool,
+) -> Result<(), String> {
+    let _com = ScopedComInit::enter();
+    unsafe {
+        let shell_windows: IShellWindows =
+            CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)
+                .map_err(|e| format!("IShellWindows: {e}"))?;
 
-    let explorer_exe = env::var("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(r"C:\Windows"))
-        .join("explorer.exe");
+        let loc = VARIANT::from(0i32); // CSIDL_DESKTOP
+        let empty = VARIANT::default();
+        let mut hwnd_out = 0i32;
+        let desktop_disp: IDispatch = shell_windows
+            .FindWindowSW(&loc, &empty, SWC_DESKTOP, &mut hwnd_out, SWFO_NEEDDISPATCH)
+            .map_err(|e| format!("FindWindowSW(DESKTOP): {e}"))?;
 
-    if is_running_as_admin() {
-        let quoted_url = quote_windows_arg(trimmed)?;
-        if spawn_unelevated_process(&explorer_exe, &quoted_url, false).is_ok() {
-            return Ok(());
-        }
-    }
+        let sp: IServiceProvider = desktop_disp
+            .cast()
+            .map_err(|e| format!("IServiceProvider: {e}"))?;
+        let browser: IShellBrowser = sp
+            .QueryService(&SID_STopLevelBrowser)
+            .map_err(|e| format!("IShellBrowser: {e}"))?;
+        let view = browser
+            .QueryActiveShellView()
+            .map_err(|e| format!("QueryActiveShellView: {e}"))?;
+        let bg_disp: IDispatch = view
+            .GetItemObject(SVGIO_BACKGROUND)
+            .map_err(|e| format!("GetItemObject(BACKGROUND): {e}"))?;
+        let folder_view: IShellFolderViewDual = bg_disp
+            .cast()
+            .map_err(|e| format!("IShellFolderViewDual: {e}"))?;
+        let app_disp: IDispatch = folder_view
+            .Application()
+            .map_err(|e| format!("Application: {e}"))?;
+        let shell_disp: IShellDispatch2 = app_disp
+            .cast()
+            .map_err(|e| format!("IShellDispatch2: {e}"))?;
 
-    // Standard-user path (or fallback if Explorer shell window is unavailable)
-    let verb_w: Vec<u16> = "open\0".encode_utf16().collect();
-    let url_w: Vec<u16> = format!("{trimmed}\0").encode_utf16().collect();
-    let hinst = unsafe {
-        ShellExecuteW(
-            None,
-            PCWSTR(verb_w.as_ptr()),
-            PCWSTR(url_w.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    if (hinst.0 as isize) <= 32 {
-        Err("Không thể mở trình duyệt mặc định.".to_string())
-    } else {
-        Ok(())
+        let file_bstr = BSTR::from(file_or_url);
+        let args_var = if raw_args.is_empty() {
+            VARIANT::default()
+        } else {
+            VARIANT::from(BSTR::from(raw_args))
+        };
+        let dir_var = match working_dir {
+            Some(d) => VARIANT::from(BSTR::from(d.display().to_string().as_str())),
+            None => known_folder_path(&FOLDERID_Profile)
+                .map(|p| VARIANT::from(BSTR::from(p.display().to_string().as_str())))
+                .unwrap_or_default(),
+        };
+        let op_var = VARIANT::from(BSTR::from("open"));
+        let show_var = VARIANT::from(if hide_window {
+            SW_HIDE.0
+        } else {
+            SW_SHOWNORMAL.0
+        });
+
+        shell_disp
+            .ShellExecute(&file_bstr, &args_var, &dir_var, &op_var, &show_var)
+            .map_err(|e| format!("IShellDispatch2::ShellExecute: {e}"))
     }
 }
 
-/// Spawns `exe_path` with `raw_args` under the **medium-integrity Explorer shell token** when MinKey
-/// is running elevated as Administrator (eliminating Medium-to-High privilege leakage to terminals/CLIs/browsers!).
-pub fn spawn_unelevated_process(
-    exe_path: &Path,
-    raw_args: &str,
-    hide_window: bool,
-) -> Result<(), String> {
+/// Duplicates the medium-integrity primary token of the user's running `explorer.exe` shell.
+unsafe fn duplicate_explorer_primary_token() -> Result<HANDLE, String> {
     unsafe {
         let shell_hwnd = GetShellWindow();
         if shell_hwnd.0.is_null() {
@@ -350,6 +433,113 @@ pub fn spawn_unelevated_process(
         );
         let _ = CloseHandle(shell_token);
         dup_res.map_err(|e| format!("Không thể nhân bản token Standard User: {e}"))?;
+        Ok(primary_token)
+    }
+}
+
+/// Opens an `https://` or `http://` URL in the user's default browser **strictly de-elevated** as Standard User
+/// (`BUG-09`: NEVER falls back to spawning an elevated Administrator browser!).
+pub fn open_url_unelevated(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+        || trimmed.chars().any(|c| c.is_control() || c == '"')
+    {
+        return Err("URL không hợp lệ (chỉ chấp nhận http:// hoặc https://).".to_string());
+    }
+
+    if is_running_as_admin() {
+        // Primary: Explorer COM IShellDispatch2::ShellExecute (works even if `seclogon` is disabled!)
+        if shell_execute_via_explorer_com(trimmed, "", None, false).is_ok() {
+            return Ok(());
+        }
+        // Secondary: Explorer token + CreateProcessWithTokenW launching real `explorer.exe`
+        let windows_dir = system32_binary("")
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let explorer_exe = windows_dir.join("explorer.exe");
+        let quoted_url = quote_windows_arg(trimmed)?;
+        return spawn_unelevated_via_token(&explorer_exe, &quoted_url, None, false).map_err(|e| {
+            format!(
+                "Không thể hạ quyền để mở trình duyệt dưới quyền Standard User ({e}). Vì lý do bảo mật, MinKey từ chối mở trình duyệt bằng quyền Administrator."
+            )
+        });
+    }
+
+    // Standard-user path: safe direct ShellExecuteW
+    let verb_w: Vec<u16> = "open\0".encode_utf16().collect();
+    let url_w: Vec<u16> = format!("{trimmed}\0").encode_utf16().collect();
+    let hinst = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb_w.as_ptr()),
+            PCWSTR(url_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (hinst.0 as isize) <= 32 {
+        Err("Không thể mở trình duyệt mặc định.".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+/// Spawns `exe_path` with `raw_args` under Standard User privileges (`BUG-09`):
+/// tries Explorer COM `IShellDispatch2::ShellExecute` first, then `CreateProcessWithTokenW`
+/// with a clean Standard User `CreateEnvironmentBlock` and `%USERPROFILE%` CWD.
+/// NEVER silently falls back to Administrator execution!
+pub fn spawn_unelevated_process(
+    exe_path: &Path,
+    raw_args: &str,
+    hide_window: bool,
+) -> Result<(), String> {
+    let exe_str = exe_path.display().to_string();
+    if is_running_as_admin() {
+        if shell_execute_via_explorer_com(&exe_str, raw_args, None, hide_window).is_ok() {
+            return Ok(());
+        }
+        return spawn_unelevated_via_token(exe_path, raw_args, None, hide_window);
+    }
+
+    let mut cmd = std::process::Command::new(exe_path);
+    if !raw_args.trim().is_empty() {
+        use std::os::windows::process::CommandExt;
+        cmd.raw_arg(raw_args);
+        if hide_window {
+            cmd.creation_flags(CREATE_NO_WINDOW.0);
+        }
+    } else if hide_window {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW.0);
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Không thể khởi chạy tiến trình: {e}"))
+}
+
+fn spawn_unelevated_via_token(
+    exe_path: &Path,
+    raw_args: &str,
+    working_dir: Option<&Path>,
+    hide_window: bool,
+) -> Result<(), String> {
+    unsafe {
+        let primary_token = duplicate_explorer_primary_token()?;
+
+        let mut env_block: *mut core::ffi::c_void = core::ptr::null_mut();
+        let has_clean_env = CreateEnvironmentBlock(&mut env_block, primary_token, false).is_ok()
+            && !env_block.is_null();
+
+        let cwd_path = working_dir
+            .map(Path::to_path_buf)
+            .or_else(|| known_folder_path(&FOLDERID_Profile));
+        let cwd_w: Option<Vec<u16>> = cwd_path.map(|p| {
+            format!("{}\0", p.display())
+                .encode_utf16()
+                .collect::<Vec<u16>>()
+        });
 
         let exe_quoted = quote_windows_arg(&exe_path.display().to_string())?;
         let full_cmd = if raw_args.trim().is_empty() {
@@ -365,11 +555,13 @@ pub fn spawn_unelevated_process(
             ..Default::default()
         };
         let mut pi = PROCESS_INFORMATION::default();
-        let flags = if hide_window {
-            CREATE_NO_WINDOW
-        } else {
-            PROCESS_CREATION_FLAGS(0)
-        };
+        let mut flags = PROCESS_CREATION_FLAGS(0);
+        if hide_window {
+            flags |= CREATE_NO_WINDOW;
+        }
+        if has_clean_env {
+            flags |= CREATE_UNICODE_ENVIRONMENT;
+        }
 
         let create_res = CreateProcessWithTokenW(
             primary_token,
@@ -377,11 +569,21 @@ pub fn spawn_unelevated_process(
             PCWSTR(exe_w.as_ptr()),
             PWSTR(cmd_w.as_mut_ptr()),
             flags,
-            None,
-            PCWSTR::null(),
+            if has_clean_env {
+                Some(env_block as *const core::ffi::c_void)
+            } else {
+                None
+            },
+            cwd_w
+                .as_ref()
+                .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
             &si,
             &mut pi,
         );
+
+        if has_clean_env {
+            let _ = DestroyEnvironmentBlock(env_block);
+        }
         let _ = CloseHandle(primary_token);
 
         match create_res {
@@ -397,6 +599,235 @@ pub fn spawn_unelevated_process(
             Err(e) => Err(format!("Không thể khởi chạy tiến trình hạ quyền: {e}")),
         }
     }
+}
+
+/// Runs a headless CLI binary (`exe_path` + `raw_args`) **strictly de-elevated** as Standard User
+/// using Explorer's duplicated primary token, clean `CreateEnvironmentBlock`, Kill-On-Close Job Object,
+/// redirected stdin/stdout/stderr pipes, and bounded timeout (`BUG-07`, `BUG-27`)!
+/// Returns `(exit_code, stdout_bytes, stderr_bytes)`.
+pub fn spawn_unelevated_command_captured(
+    exe_path: &Path,
+    raw_args: &str,
+    working_dir: Option<&Path>,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<(i32, Vec<u8>, Vec<u8>), String> {
+    unsafe {
+        let primary_token = duplicate_explorer_primary_token().map_err(|e| {
+            format!(
+                "Không thể hạ quyền xuống Standard User để chạy AI CLI ({e}). Vì lý do bảo mật, MinKey từ chối thực thi CLI trong thư mục người dùng bằng quyền Administrator."
+            )
+        })?;
+
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: core::ptr::null_mut(),
+            bInheritHandle: true.into(),
+        };
+
+        let mut stdin_rd = HANDLE::default();
+        let mut stdin_wr = HANDLE::default();
+        let mut stdout_rd = HANDLE::default();
+        let mut stdout_wr = HANDLE::default();
+        let mut stderr_rd = HANDLE::default();
+        let mut stderr_wr = HANDLE::default();
+
+        let pipes_ok = CreatePipe(&mut stdin_rd, &mut stdin_wr, Some(&sa), 0).is_ok()
+            && CreatePipe(&mut stdout_rd, &mut stdout_wr, Some(&sa), 0).is_ok()
+            && CreatePipe(&mut stderr_rd, &mut stderr_wr, Some(&sa), 0).is_ok();
+        if !pipes_ok {
+            for h in [
+                stdin_rd, stdin_wr, stdout_rd, stdout_wr, stderr_rd, stderr_wr, primary_token,
+            ] {
+                if !h.is_invalid() && !h.0.is_null() {
+                    let _ = CloseHandle(h);
+                }
+            }
+            return Err("Không thể khởi tạo pipe I/O cho tiến trình AI CLI hạ quyền.".to_string());
+        }
+
+        // Prevent parent ends of pipes from being inherited by child
+        let _ = SetHandleInformation(stdin_wr, HANDLE_FLAG_INHERIT.0, Default::default());
+        let _ = SetHandleInformation(stdout_rd, HANDLE_FLAG_INHERIT.0, Default::default());
+        let _ = SetHandleInformation(stderr_rd, HANDLE_FLAG_INHERIT.0, Default::default());
+
+        let mut env_block: *mut core::ffi::c_void = core::ptr::null_mut();
+        let has_clean_env = CreateEnvironmentBlock(&mut env_block, primary_token, false).is_ok()
+            && !env_block.is_null();
+
+        let cwd_path = working_dir
+            .map(Path::to_path_buf)
+            .or_else(|| known_folder_path(&FOLDERID_Profile));
+        let cwd_w: Option<Vec<u16>> = cwd_path.map(|p| {
+            format!("{}\0", p.display())
+                .encode_utf16()
+                .collect::<Vec<u16>>()
+        });
+
+        let exe_quoted = quote_windows_arg(&exe_path.display().to_string())?;
+        let full_cmd = if raw_args.trim().is_empty() {
+            exe_quoted
+        } else {
+            format!("{exe_quoted} {raw_args}")
+        };
+        let mut cmd_w: Vec<u16> = format!("{full_cmd}\0").encode_utf16().collect();
+        let exe_w: Vec<u16> = format!("{}\0", exe_path.display()).encode_utf16().collect();
+
+        let si = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            dwFlags: STARTF_USESTDHANDLES,
+            hStdInput: stdin_rd,
+            hStdOutput: stdout_wr,
+            hStdError: stderr_wr,
+            ..Default::default()
+        };
+        let mut pi = PROCESS_INFORMATION::default();
+        let mut flags = CREATE_NO_WINDOW;
+        if has_clean_env {
+            flags |= CREATE_UNICODE_ENVIRONMENT;
+        }
+
+        let create_res = CreateProcessWithTokenW(
+            primary_token,
+            LOGON_WITH_PROFILE,
+            PCWSTR(exe_w.as_ptr()),
+            PWSTR(cmd_w.as_mut_ptr()),
+            flags,
+            if has_clean_env {
+                Some(env_block as *const core::ffi::c_void)
+            } else {
+                None
+            },
+            cwd_w
+                .as_ref()
+                .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
+            &si,
+            &mut pi,
+        );
+
+        if has_clean_env {
+            let _ = DestroyEnvironmentBlock(env_block);
+        }
+        let _ = CloseHandle(primary_token);
+        // Always close child pipe ends in parent immediately so EOF propagates properly
+        let _ = CloseHandle(stdin_rd);
+        let _ = CloseHandle(stdout_wr);
+        let _ = CloseHandle(stderr_wr);
+
+        if let Err(e) = create_res {
+            let _ = CloseHandle(stdin_wr);
+            let _ = CloseHandle(stdout_rd);
+            let _ = CloseHandle(stderr_rd);
+            return Err(format!(
+                "Không thể khởi chạy AI CLI dưới quyền Standard User ({e})."
+            ));
+        }
+
+        // Attach child to a Kill-On-Close Job Object so any leaked node/helper descendants die cleanly!
+        let job = CreateJobObjectW(None, PCWSTR::null()).ok();
+        if let Some(j) = job {
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let _ = SetInformationJobObject(
+                j,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            let _ = AssignProcessToJobObject(j, pi.hProcess);
+        }
+
+        // Spawn reader threads BEFORE writing stdin to prevent pipe buffer deadlocks
+        let out_raw = stdout_rd.0 as isize;
+        let err_raw = stderr_rd.0 as isize;
+        let out_thread = std::thread::spawn(move || read_pipe_bounded(out_raw, 4 * 1024 * 1024));
+        let err_thread = std::thread::spawn(move || read_pipe_bounded(err_raw, 1024 * 1024));
+
+        if let Some(bytes) = stdin_bytes {
+            let mut written_total = 0usize;
+            while written_total < bytes.len() {
+                let mut written = 0u32;
+                if WriteFile(stdin_wr, Some(&bytes[written_total..]), Some(&mut written), None)
+                    .is_err()
+                    || written == 0
+                {
+                    break;
+                }
+                written_total += written as usize;
+            }
+        }
+        let _ = CloseHandle(stdin_wr);
+
+        let wait_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+        let wait_res = WaitForSingleObject(pi.hProcess, wait_ms);
+        let timed_out = wait_res != WAIT_OBJECT_0;
+
+        let mut exit_code = 1u32;
+        if timed_out {
+            let _ = TerminateProcess(pi.hProcess, 124);
+        } else {
+            let _ = GetExitCodeProcess(pi.hProcess, &mut exit_code);
+        }
+
+        // Closing Job Object kills any orphaned grandchild holding stdout/stderr handles (`BUG-27`)!
+        if let Some(j) = job {
+            let _ = CloseHandle(j);
+        }
+        if !pi.hThread.is_invalid() {
+            let _ = CloseHandle(pi.hThread);
+        }
+        if !pi.hProcess.is_invalid() {
+            let _ = CloseHandle(pi.hProcess);
+        }
+
+        // Bounded drain wait so a stubborn handle can never hang past 1.5s
+        let drain_deadline = Instant::now() + Duration::from_millis(1500);
+        while (!out_thread.is_finished() || !err_thread.is_finished())
+            && Instant::now() < drain_deadline
+        {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        let stdout_bytes = if out_thread.is_finished() {
+            out_thread.join().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let stderr_bytes = if err_thread.is_finished() {
+            err_thread.join().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        if timed_out {
+            return Err("AI CLI quá thời gian chờ phản hồi.".to_string());
+        }
+
+        Ok((exit_code as i32, stdout_bytes, stderr_bytes))
+    }
+}
+
+fn read_pipe_bounded(handle_raw: isize, max_bytes: usize) -> Vec<u8> {
+    let handle = HANDLE(handle_raw as *mut core::ffi::c_void);
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    unsafe {
+        loop {
+            let mut n = 0u32;
+            if ReadFile(handle, Some(&mut buf), Some(&mut n), None).is_err() || n == 0 {
+                break;
+            }
+            let take = (n as usize).min(max_bytes.saturating_sub(out.len()));
+            if take > 0 {
+                out.extend_from_slice(&buf[..take]);
+            }
+            if out.len() >= max_bytes {
+                break;
+            }
+        }
+        let _ = CloseHandle(handle);
+    }
+    out
 }
 
 fn paths_match_win(a: &str, b: &str) -> bool {
@@ -416,7 +847,7 @@ pub fn query_auto_start_status() -> AutoStartStatus {
     let raw_run_reg = read_run_registry_value();
     let has_run_entry = raw_run_reg.is_some();
 
-    match query_scheduled_task_info_com() {
+    match query_scheduled_task_info_com(false) {
         TaskQueryResult::Found(task) => {
             let matches_exe =
                 current_exe.is_empty() || paths_match_win(&task.command, &current_exe);
@@ -431,13 +862,17 @@ pub fn query_auto_start_status() -> AutoStartStatus {
             }
         }
         TaskQueryResult::AccessDenied => {
-            return AutoStartStatus {
-                enabled: true,
-                elevated_task: true,
-                start_minimized: true,
-                elevated_task_access_denied: true,
-                has_duplicate_run_entry: has_run_entry,
-            };
+            // Only attribute an inaccessible Admin task to THIS binary when installed in Program Files!
+            // Portable executables must NOT assume an installed Admin task belongs to them or delete their own HKCU\Run (`BUG-29`).
+            if can_use_elevated_auto_start() {
+                return AutoStartStatus {
+                    enabled: true,
+                    elevated_task: true,
+                    start_minimized: true,
+                    elevated_task_access_denied: true,
+                    has_duplicate_run_entry: has_run_entry,
+                };
+            }
         }
         TaskQueryResult::NotFound => {}
     }
@@ -537,20 +972,45 @@ pub fn is_auto_start_enabled() -> bool {
 
 /// Executes the elevated helper subcommand `--apply-autostart-task` / `--remove-autostart-task`
 /// directly inside an elevated `minkey-app.exe` process via COM `ITaskService` (zero `%TEMP%` XML files!).
+/// Honors optional `--target-sid <SID>` for Over-the-Shoulder UAC (`BUG-16`).
 pub fn try_handle_autostart_helper_cli(args: &[String]) -> Option<i32> {
+    let target_sid = parse_cli_arg_value(args, "--target-sid");
     if args.iter().any(|a| a == "--apply-autostart-task") {
         let minimized = args.iter().any(|a| a == "--minimized");
-        let res = apply_elevated_task_in_process(minimized);
+        let res = apply_elevated_task_in_process_for_sid(minimized, target_sid.as_deref());
         return Some(if res.is_ok() { 0 } else { 1 });
     }
     if args.iter().any(|a| a == "--remove-autostart-task") {
-        let res = delete_scheduled_task_com();
+        let res = delete_scheduled_task_com_for_sid(target_sid.as_deref());
         return Some(if res.is_ok() { 0 } else { 1 });
     }
     None
 }
 
-fn apply_elevated_task_in_process(start_minimized: bool) -> Result<(), String> {
+fn parse_cli_arg_value(args: &[String], flag: &str) -> Option<String> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == flag {
+            return iter.next().cloned();
+        }
+        if let Some(rest) = arg.strip_prefix(&format!("{flag}=")) {
+            return Some(rest.to_string());
+        }
+    }
+    None
+}
+
+fn is_valid_windows_sid(sid: &str) -> bool {
+    sid.starts_with("S-1-")
+        && sid.len() >= 8
+        && sid.len() <= 128
+        && sid.chars().all(|c| c.is_ascii_digit() || c == '-' || c == 'S')
+}
+
+fn apply_elevated_task_in_process_for_sid(
+    start_minimized: bool,
+    target_sid: Option<&str>,
+) -> Result<(), String> {
     let exe = env::current_exe().map_err(|e| format!("Không xác định được đường dẫn ứng dụng: {e}"))?;
     if !is_exe_in_admin_protected_dir(&exe) {
         return Err(
@@ -558,9 +1018,18 @@ fn apply_elevated_task_in_process(start_minimized: bool) -> Result<(), String> {
                 .to_string(),
         );
     }
-    let user_id = current_windows_user_sid().unwrap_or_else(current_windows_user_id_fallback);
+    let validated_sid = target_sid
+        .map(str::trim)
+        .filter(|s| is_valid_windows_sid(s));
+    let user_id = validated_sid
+        .map(ToString::to_string)
+        .or_else(current_windows_user_sid)
+        .unwrap_or_else(current_windows_user_id_fallback);
+    let task_name = validated_sid
+        .map(task_name_for_sid)
+        .unwrap_or_else(current_user_task_name);
     let xml = build_scheduled_task_xml(&user_id, &exe.display().to_string(), start_minimized);
-    register_scheduled_task_com(&xml)
+    register_scheduled_task_com(&task_name, &xml)
 }
 
 /// Configures Windows auto-start securely via Task Scheduler 2.0 COM API (`ITaskService`) or `HKCU\...\Run`.
@@ -571,7 +1040,8 @@ pub fn set_auto_start_configured(
 ) -> Result<AutoStartStatus, String> {
     if !enabled {
         delete_run_registry_value()?;
-        match query_scheduled_task_info_com() {
+        // Include disabled tasks when disabling so orphaned disabled tasks are cleaned too (`BUG-29`)!
+        match query_scheduled_task_info_com(true) {
             TaskQueryResult::Found(_) | TaskQueryResult::AccessDenied => {
                 delete_scheduled_task_with_elevation()?;
             }
@@ -593,14 +1063,19 @@ pub fn set_auto_start_configured(
         }
 
         if is_running_as_admin() {
-            apply_elevated_task_in_process(start_minimized)?;
+            apply_elevated_task_in_process_for_sid(start_minimized, None)?;
         } else {
-            let helper_args = if start_minimized {
-                "--apply-autostart-task --minimized"
-            } else {
-                "--apply-autostart-task"
-            };
-            run_self_elevated_helper(helper_args)?;
+            let mut helper_args = String::from("--apply-autostart-task");
+            if start_minimized {
+                helper_args.push_str(" --minimized");
+            }
+            if let Some(sid) = current_windows_user_sid()
+                && is_valid_windows_sid(&sid)
+            {
+                helper_args.push_str(" --target-sid ");
+                helper_args.push_str(&sid);
+            }
+            run_self_elevated_helper(&helper_args)?;
         }
 
         // Remove legacy HKCU\...\Run entry so Windows never launches MinKey twice at logon
@@ -613,9 +1088,11 @@ pub fn set_auto_start_configured(
             has_duplicate_run_entry: !run_cleanup_ok,
         })
     } else {
-        match query_scheduled_task_info_com() {
+        match query_scheduled_task_info_com(true) {
             TaskQueryResult::Found(_) | TaskQueryResult::AccessDenied => {
-                delete_scheduled_task_with_elevation()?;
+                if can_use_elevated_auto_start() || is_running_as_admin() {
+                    delete_scheduled_task_with_elevation()?;
+                }
             }
             TaskQueryResult::NotFound => {}
         }
@@ -642,7 +1119,7 @@ pub fn migrate_run_registry_if_pointing_to(old_exe: &Path) -> bool {
         return false;
     };
     let (reg_exe, minimized) = parse_run_registry_value(&raw);
-    if !reg_exe.eq_ignore_ascii_case(&old_exe.display().to_string()) {
+    if !paths_match_win(&reg_exe, &old_exe.display().to_string()) {
         return false;
     }
     if let Ok(cur) = env::current_exe() {
@@ -841,7 +1318,7 @@ unsafe fn connect_task_root_folder() -> Result<windows::Win32::System::TaskSched
         .map_err(|e| format!("Không thể truy cập thư mục gốc Task Scheduler: {e}"))
 }
 
-fn query_scheduled_task_info_com() -> TaskQueryResult {
+fn query_scheduled_task_info_com(include_disabled: bool) -> TaskQueryResult {
     let _com = ScopedComInit::enter();
     let Ok(root) = (unsafe { connect_task_root_folder() }) else {
         return TaskQueryResult::NotFound;
@@ -854,8 +1331,10 @@ fn query_scheduled_task_info_com() -> TaskQueryResult {
         let bstr_name = BSTR::from(name.as_str());
         match unsafe { root.GetTask(&bstr_name) } {
             Ok(task) => {
-                // Skip tasks manually disabled in Windows Task Scheduler
-                if unsafe { task.Enabled() }.map(|b| !b.as_bool()).unwrap_or(false) {
+                // Skip tasks manually disabled in Windows Task Scheduler unless querying for cleanup
+                if !include_disabled
+                    && unsafe { task.Enabled() }.map(|b| !b.as_bool()).unwrap_or(false)
+                {
                     continue;
                 }
                 if let Ok(def) = unsafe { task.Definition() } {
@@ -908,12 +1387,11 @@ fn query_scheduled_task_info_com() -> TaskQueryResult {
     }
 }
 
-fn register_scheduled_task_com(xml: &str) -> Result<(), String> {
+fn register_scheduled_task_com(task_name: &str, xml: &str) -> Result<(), String> {
     let _com = ScopedComInit::enter();
     let root = unsafe { connect_task_root_folder() }?;
 
-    let task_name = current_user_task_name();
-    let bstr_name = BSTR::from(task_name.as_str());
+    let bstr_name = BSTR::from(task_name);
     let bstr_xml = BSTR::from(xml);
     let empty = VARIANT::default();
 
@@ -938,16 +1416,25 @@ fn register_scheduled_task_com(xml: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn delete_scheduled_task_com() -> Result<(), String> {
+fn delete_scheduled_task_com_for_sid(target_sid: Option<&str>) -> Result<(), String> {
     let _com = ScopedComInit::enter();
     let root = unsafe { connect_task_root_folder() }?;
 
+    let mut names = vec![current_user_task_name(), LEGACY_TASK_NAME.to_string()];
+    if let Some(sid) = target_sid.map(str::trim).filter(|s| is_valid_windows_sid(s)) {
+        let target_name = task_name_for_sid(sid);
+        if !names.contains(&target_name) {
+            names.insert(0, target_name);
+        }
+    }
+
     let mut last_err: Option<String> = None;
-    for name in [current_user_task_name(), LEGACY_TASK_NAME.to_string()] {
+    for name in names {
         let bstr = BSTR::from(name.as_str());
         if let Err(err) = unsafe { root.DeleteTask(&bstr, 0) } {
-            // Ignore ERROR_FILE_NOT_FOUND (`0x80070002`)
-            if err.code().0 as u32 != 0x8007_0002 {
+            let hr = err.code().0 as u32;
+            // Ignore ERROR_FILE_NOT_FOUND (`0x80070002`) AND ERROR_PATH_NOT_FOUND (`0x80070003`) (`BUG-29`)
+            if hr != 0x8007_0002 && hr != 0x8007_0003 {
                 last_err = Some(format!("Không thể xoá tác vụ Task Scheduler ({name}): {err}"));
             }
         }
@@ -961,9 +1448,16 @@ fn delete_scheduled_task_com() -> Result<(), String> {
 
 fn delete_scheduled_task_with_elevation() -> Result<(), String> {
     if is_running_as_admin() {
-        delete_scheduled_task_com()
+        delete_scheduled_task_com_for_sid(None)
     } else {
-        run_self_elevated_helper("--remove-autostart-task")
+        let mut params = String::from("--remove-autostart-task");
+        if let Some(sid) = current_windows_user_sid()
+            && is_valid_windows_sid(&sid)
+        {
+            params.push_str(" --target-sid ");
+            params.push_str(&sid);
+        }
+        run_self_elevated_helper(&params)
     }
 }
 
@@ -1188,15 +1682,14 @@ fn delete_run_registry_value() -> Result<(), String> {
         let val_w: Vec<u16> = RUN_VALUE_NAME.encode_utf16().collect();
         let mut hkey = HKEY::default();
 
-        if RegOpenKeyExW(
+        let open_err = RegOpenKeyExW(
             HKEY_CURRENT_USER,
             PCWSTR(subkey_w.as_ptr()),
             0,
             KEY_SET_VALUE,
             &mut hkey,
-        )
-        .is_ok()
-        {
+        );
+        if open_err.is_ok() {
             let err = RegDeleteValueW(hkey, PCWSTR(val_w.as_ptr()));
             let _ = RegCloseKey(hkey);
             // Ignore ERROR_FILE_NOT_FOUND (2)
@@ -1204,6 +1697,12 @@ fn delete_run_registry_value() -> Result<(), String> {
                 let _ = GetLastError();
                 return Err(format!("Không thể xoá giá trị khởi động Registry (mã {}).", err.0));
             }
+        } else if open_err.0 != 2 {
+            // Only ignore ERROR_FILE_NOT_FOUND (2); surface real permission / GPO failures (`BUG-29`)!
+            return Err(format!(
+                "Không thể mở khoá Registry khởi động để xoá (mã {}).",
+                open_err.0
+            ));
         }
         clear_startup_approved_run_value();
         Ok(())

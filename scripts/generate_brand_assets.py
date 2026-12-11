@@ -102,9 +102,9 @@ def save_multi_size_ico(master: Image.Image, ico_path: Path) -> None:
 def load_font(bold: bool, size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     candidates = (
         [
-            r"C:\Windows\Fonts\SegUIVar.ttf",
             r"C:\Windows\Fonts\segoeuib.ttf",
             r"C:\Windows\Fonts\arialbd.ttf",
+            r"C:\Windows\Fonts\SegUIVar.ttf",
         ]
         if bold
         else [

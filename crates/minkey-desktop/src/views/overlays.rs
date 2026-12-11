@@ -1,27 +1,36 @@
-use iced::widget::{button, column, container, mouse_area, row, scrollable, space, text, text_input};
+use iced::widget::{
+    button, column, container, mouse_area, opaque, row, scrollable, space, text, text_input,
+};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 use minkey_core::InputMethod;
 
-use crate::app::{Message, MinKeyApp, NavTab, SystemSubTab};
+use crate::app::{
+    COMMAND_PALETTE_INPUT_ID, Message, MinKeyApp, NavTab, SystemSubTab, ToastTone,
+};
 use crate::icons::{IconKind, icon};
 use crate::theme::{
     PaletteTokens, ghost_button_style, primary_button_style, recessed_container_style,
     scrollable_style, secondary_button_style, text_input_style,
 };
+use crate::updater::GITHUB_RELEASES_URL;
 use crate::widgets::bento::{PillTone, banner, bold_font, semibold_font, status_pill};
 
 /* ============================================================================
-   Command Palette Overlay (`Ctrl + K`)
+   Shared Command Palette Item Catalog (used by both view & keyboard Up/Down/Enter)
    ============================================================================ */
 
-pub fn command_palette_modal<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
-    let q = app.command_query.trim().to_ascii_lowercase();
-
+pub fn filtered_palette_commands(query: &str) -> Vec<(&'static str, &'static str, Message)> {
+    let q = query.trim().to_ascii_lowercase();
     let all_commands: Vec<(&'static str, &'static str, Message)> = vec![
         (
             "Chuyển nhanh Tiếng Việt / Tiếng Anh",
             "VI / EN",
             Message::ToggleVietnamese,
+        ),
+        (
+            "Chuyển mã nhanh Clipboard (tự nhận diện bảng mã)",
+            "Clipboard",
+            Message::QuickConvertClipboardNow,
         ),
         (
             "Bật chế độ Siêu nhẹ (Lite — 0 MB VRAM)",
@@ -34,7 +43,7 @@ pub fn command_palette_modal<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Elemen
             Message::SetPerformanceMode("quality".to_string()),
         ),
         (
-            "Chuyển giao diện Sáng / Tối",
+            "Chuyển giao diện Sáng / Tối / Theo Windows",
             "Giao diện",
             Message::ToggleTheme,
         ),
@@ -44,12 +53,17 @@ pub fn command_palette_modal<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Elemen
             Message::SetInputMethod(InputMethod::Telex),
         ),
         (
+            "Chọn kiểu gõ Simple Telex",
+            "Bộ gõ",
+            Message::SetInputMethod(InputMethod::SimpleTelex),
+        ),
+        (
             "Chọn kiểu gõ VNI",
             "Bộ gõ",
             Message::SetInputMethod(InputMethod::Vni),
         ),
         (
-            "Mở AI Command Bar (Ctrl+Shift+Space)",
+            "Mở AI Command Bar",
             "AI",
             Message::OpenAiBar,
         ),
@@ -100,33 +114,87 @@ pub fn command_palette_modal<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Elemen
         ),
     ];
 
-    let mut items_col = column![].spacing(4).width(Length::Fill);
-    let mut matched = 0usize;
-    for (title, tag, msg) in all_commands {
-        if !q.is_empty()
-            && !title.to_ascii_lowercase().contains(&q)
-            && !tag.to_ascii_lowercase().contains(&q)
-        {
-            continue;
-        }
-        matched += 1;
-        items_col = items_col.push(
-            button(
-                row![
-                    text(title).size(12.5).color(p.text_primary),
-                    space::horizontal(),
-                    status_pill(p, PillTone::Neutral, tag),
-                ]
-                .align_y(Alignment::Center),
-            )
-            .width(Length::Fill)
-            .padding(Padding::from([8, 10]))
-            .on_press(msg)
-            .style(ghost_button_style(p, 8.0)),
-        );
+    if q.is_empty() {
+        return all_commands;
     }
 
-    if matched == 0 {
+    all_commands
+        .into_iter()
+        .filter(|(title, tag, _)| {
+            title.to_ascii_lowercase().contains(&q) || tag.to_ascii_lowercase().contains(&q)
+        })
+        .collect()
+}
+
+/* ============================================================================
+   Command Palette Overlay (`Ctrl + K`)
+   ============================================================================ */
+
+pub fn command_palette_modal<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
+    let commands = filtered_palette_commands(&app.command_query);
+    let selected_idx = if commands.is_empty() {
+        0
+    } else {
+        app.command_selected_idx.min(commands.len() - 1)
+    };
+
+    let mut items_col = column![].spacing(4).width(Length::Fill);
+    for (idx, (title, tag, msg)) in commands.iter().enumerate() {
+        let is_selected = idx == selected_idx;
+        let run_msg = Message::RunPaletteCommand(Box::new(msg.clone()));
+        let row_content = row![
+            text(*title)
+                .size(12.5)
+                .font(if is_selected {
+                    semibold_font()
+                } else {
+                    iced::Font::with_name("Segoe UI")
+                })
+                .color(if is_selected {
+                    p.accent_text
+                } else {
+                    p.text_primary
+                }),
+            space::horizontal(),
+            status_pill(
+                p,
+                if is_selected {
+                    PillTone::Accent
+                } else {
+                    PillTone::Neutral
+                },
+                *tag,
+            ),
+        ]
+        .align_y(Alignment::Center);
+
+        let btn = button(row_content)
+            .width(Length::Fill)
+            .padding(Padding::from([8, 10]))
+            .on_press(run_msg)
+            .style(move |_, status| {
+                let (bg, border_c) = if is_selected {
+                    (Some(Background::Color(p.accent_soft)), p.accent_border)
+                } else if matches!(status, button::Status::Hovered) {
+                    (Some(Background::Color(p.bg_bento_hover)), p.border_subtle)
+                } else {
+                    (None, Color::TRANSPARENT)
+                };
+                button::Style {
+                    background: bg,
+                    text_color: p.text_primary,
+                    border: Border {
+                        color: border_c,
+                        width: 1.0,
+                        radius: 8.0.into(),
+                    },
+                    ..button::Style::default()
+                }
+            });
+        items_col = items_col.push(btn);
+    }
+
+    if commands.is_empty() {
         items_col = items_col.push(
             container(
                 text("Không tìm thấy lệnh phù hợp.")
@@ -143,8 +211,10 @@ pub fn command_palette_modal<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Elemen
         column![
             row![
                 icon(IconKind::Search, 15.0, p.accent_text),
-                text_input("Gõ lệnh nhanh (vd: nhẹ, telex, ai, hook)...", &app.command_query)
+                text_input("Gõ lệnh nhanh (↑↓ chọn, Enter chạy, Esc đóng)...", &app.command_query)
+                    .id(iced::widget::Id::new(COMMAND_PALETTE_INPUT_ID))
                     .on_input(Message::CommandQueryChanged)
+                    .on_submit(Message::CommandPaletteConfirm)
                     .size(13.0)
                     .padding(Padding::from([7, 10]))
                     .width(Length::Fill)
@@ -163,13 +233,13 @@ pub fn command_palette_modal<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Elemen
         ]
         .spacing(10),
     )
-    .width(Length::Fixed(480.0))
+    .width(Length::Fixed(500.0))
     .padding(14)
     .style(move |_| container::Style {
         background: Some(Background::Color(p.bg_overlay)),
         text_color: Some(p.text_primary),
         border: Border {
-            color: p.border_glass_bright,
+            color: p.border_strong,
             width: 1.0,
             radius: 18.0.into(),
         },
@@ -177,7 +247,7 @@ pub fn command_palette_modal<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Elemen
         snap: true,
     });
 
-    backdrop_wrap(p, modal_card.into())
+    backdrop_wrap(p, modal_card.into(), true)
 }
 
 /* ============================================================================
@@ -233,39 +303,64 @@ pub fn update_modal<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Mes
 
     if let Some(prog) = &app.update_progress {
         let pct = prog.percent.clamp(0.0, 100.0);
-        let fill_w = (pct * 4.4).max(4.0);
         let status_label = prog.message.clone().unwrap_or_else(|| {
             if let Some(total) = prog.total_bytes {
                 let dl_mb = prog.downloaded_bytes as f64 / (1024.0 * 1024.0);
                 let tot_mb = total as f64 / (1024.0 * 1024.0);
                 format!("Đang tải: {dl_mb:.1} / {tot_mb:.1} MB ({pct:.0}%)")
             } else {
-                format!("Đang xử lý ({pct:.0}%)...")
+                let dl_mb = prog.downloaded_bytes as f64 / (1024.0 * 1024.0);
+                if dl_mb > 0.05 {
+                    format!("Đang tải: {dl_mb:.1} MB...")
+                } else {
+                    "Đang xử lý gói cập nhật...".to_string()
+                }
             }
         });
-        let track = container(
+
+        // Proportional progress bar (never overflows modal padding — `BUG-28`).
+        let fill_portion = if prog.total_bytes.is_none() && pct < 1.0 {
+            100u16
+        } else {
+            (pct.round() as u16).clamp(2, 100)
+        };
+        let rest_portion = 100u16.saturating_sub(fill_portion);
+        let bar_color = if prog.total_bytes.is_none() && pct < 1.0 {
+            p.accent_light
+        } else {
+            p.accent
+        };
+
+        let mut bar_row = row![
             container(space::horizontal())
-                .width(Length::Fixed(fill_w))
+                .width(Length::FillPortion(fill_portion))
                 .height(Length::Fixed(7.0))
                 .style(move |_| container::Style {
-                    background: Some(Background::Color(p.accent)),
+                    background: Some(Background::Color(bar_color)),
                     border: Border {
                         radius: 999.0.into(),
                         ..Border::default()
                     },
                     ..container::Style::default()
                 }),
-        )
-        .width(Length::Fill)
-        .height(Length::Fixed(7.0))
-        .style(move |_| container::Style {
-            background: Some(Background::Color(p.bg_recessed)),
-            border: Border {
-                radius: 999.0.into(),
-                ..Border::default()
-            },
-            ..container::Style::default()
-        });
+        ]
+        .width(Length::Fill);
+
+        if rest_portion > 0 {
+            bar_row = bar_row.push(space::horizontal().width(Length::FillPortion(rest_portion)));
+        }
+
+        let track = container(bar_row)
+            .width(Length::Fill)
+            .height(Length::Fixed(7.0))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(p.bg_recessed)),
+                border: Border {
+                    radius: 999.0.into(),
+                    ..Border::default()
+                },
+                ..container::Style::default()
+            });
 
         content = content.push(
             column![
@@ -283,7 +378,18 @@ pub fn update_modal<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Mes
         content = content.push(banner(
             p,
             PillTone::Err,
-            text(err.as_str()).size(11.5).color(p.err),
+            row![
+                text(err.as_str())
+                    .size(11.5)
+                    .color(p.err)
+                    .width(Length::Fill),
+                button(text("Tải thủ công trên GitHub").size(11.0).font(semibold_font()))
+                    .padding(Padding::from([5, 9]))
+                    .on_press(Message::OpenExternalUrl(GITHUB_RELEASES_URL.to_string()))
+                    .style(secondary_button_style(p, 7.0)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
         ));
     }
 
@@ -330,27 +436,107 @@ pub fn update_modal<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Mes
             snap: true,
         });
 
-    backdrop_wrap(p, modal_card.into())
+    backdrop_wrap(p, modal_card.into(), !app.update_installing)
 }
 
-fn backdrop_wrap<'a>(p: PaletteTokens, modal: Element<'a, Message>) -> Element<'a, Message> {
+/* ============================================================================
+   Floating Bottom Toast Banner (never pushes window controls off-screen — `BUG-19`)
+   ============================================================================ */
+
+pub fn floating_toast_overlay<'a>(
+    tone: ToastTone,
+    msg: &'a str,
+    p: PaletteTokens,
+) -> Element<'a, Message> {
+    let (accent_c, border_c) = match tone {
+        ToastTone::Ok => (p.ok, p.ok_border),
+        ToastTone::Warn => (p.warn, p.warn_border),
+        ToastTone::Err => (p.err, p.err_border),
+        ToastTone::Info => (p.accent_text, p.accent_border),
+    };
+
+    let dot = container(space::horizontal())
+        .width(Length::Fixed(8.0))
+        .height(Length::Fixed(8.0))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(accent_c)),
+            border: Border {
+                radius: 999.0.into(),
+                ..Border::default()
+            },
+            ..container::Style::default()
+        });
+
+    let pill = container(
+        row![
+            dot,
+            text(msg)
+                .size(12.0)
+                .font(semibold_font())
+                .color(p.text_primary),
+            button(icon(IconKind::Close, 12.0, p.text_secondary))
+                .padding(Padding::from([3, 5]))
+                .on_press(Message::DismissToast)
+                .style(ghost_button_style(p, 6.0)),
+        ]
+        .spacing(9)
+        .align_y(Alignment::Center),
+    )
+    .max_width(560.0)
+    .padding(Padding::from([8, 13]))
+    .style(move |_| container::Style {
+        background: Some(Background::Color(p.bg_overlay)),
+        text_color: Some(p.text_primary),
+        border: Border {
+            color: border_c,
+            width: 1.0,
+            radius: 999.0.into(),
+        },
+        shadow: p.popover_shadow(),
+        snap: true,
+    });
+
+    container(opaque(pill))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::End)
+        .padding(Padding {
+            top: 0.0,
+            right: 24.0,
+            bottom: 22.0,
+            left: 24.0,
+        })
+        .into()
+}
+
+fn backdrop_wrap<'a>(
+    p: PaletteTokens,
+    modal: Element<'a, Message>,
+    allow_close: bool,
+) -> Element<'a, Message> {
     let dim = if p.is_dark {
         Color::from_rgba(0.0, 0.0, 0.0, 0.56)
     } else {
         Color::from_rgba(15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0, 0.32)
     };
 
-    mouse_area(
-        container(mouse_area(modal).on_press(Message::NoOp))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(dim)),
-                ..container::Style::default()
-            }),
-    )
-    .on_press(Message::CloseOverlays)
-    .into()
+    let inner = container(opaque(mouse_area(modal).on_press(Message::NoOp)))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(dim)),
+            ..container::Style::default()
+        });
+
+    let area = if allow_close {
+        mouse_area(inner).on_press(Message::CloseOverlays)
+    } else {
+        mouse_area(inner).on_press(Message::NoOp)
+    };
+
+    // `opaque(...)` blocks hover, scroll, and clicks from leaking to the background page (`BUG-17`).
+    opaque(area)
 }

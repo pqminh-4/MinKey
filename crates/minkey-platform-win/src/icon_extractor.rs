@@ -8,12 +8,12 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
-use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DestroyIcon, DrawIconEx};
+use windows::Win32::UI::WindowsAndMessaging::{DI_MASK, DI_NORMAL, DestroyIcon, DrawIconEx};
 use windows::core::PCWSTR;
 
 const MAX_ICON_CACHE_ENTRIES: usize = 128;
 
-static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+static ICON_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
 /// Extracts the real 32x32 ARGB icon of an executable path (`exe_path`) on Windows
 /// (properly scaled on 125%–200% High-DPI displays via `DrawIconEx` and COM-safe)
@@ -26,16 +26,19 @@ pub fn get_app_icon_data_url(exe_path: &str) -> Option<String> {
     if let Ok(guard) = cache.lock()
         && let Some(cached) = guard.get(exe_path)
     {
-        return cached.clone();
+        return Some(cached.clone());
     }
 
     let extracted = unsafe { extract_exe_icon_png_data_url(exe_path) };
 
-    if let Ok(mut guard) = cache.lock() {
+    // Only cache successful extractions so transient I/O / AV lock failures can recover cleanly!
+    if let Some(ref uri) = extracted
+        && let Ok(mut guard) = cache.lock()
+    {
         if guard.len() >= MAX_ICON_CACHE_ENTRIES {
             guard.clear();
         }
-        guard.insert(exe_path.to_string(), extracted.clone());
+        guard.insert(exe_path.to_string(), uri.clone());
     }
     extracted
 }
@@ -113,16 +116,76 @@ unsafe fn extract_exe_icon_png_data_url(exe_path: &str) -> Option<String> {
             let out = if drew {
                 let (chunks, _) = raw_bytes.as_chunks::<4>();
                 let has_alpha = chunks.iter().any(|px| px[3] != 0);
+
+                // For legacy non-alpha icons, render `DI_MASK` into a second 32x32 DIB so pure black
+                // interior pixels stay opaque (0x00 in mask = opaque, 0xFF in mask = transparent)!
+                let mask_alpha: Option<Vec<u8>> = if !has_alpha {
+                    let mut mask_bits: *mut core::ffi::c_void = core::ptr::null_mut();
+                    match unsafe {
+                        CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut mask_bits, None, 0)
+                    } {
+                        Ok(mask_dib) if !mask_bits.is_null() => {
+                            let mask_slice = unsafe {
+                                std::slice::from_raw_parts_mut(mask_bits as *mut u8, px_count * 4)
+                            };
+                            mask_slice.fill(0xFF);
+                            let prev_m = unsafe { SelectObject(mem_dc, mask_dib) };
+                            let m_ok = unsafe {
+                                DrawIconEx(mem_dc, 0, 0, shfi.hIcon, W, H, 0, None, DI_MASK)
+                            }
+                            .is_ok();
+                            let alphas = if m_ok {
+                                let (m_chunks, _) = mask_slice.as_chunks::<4>();
+                                Some(
+                                    m_chunks
+                                        .iter()
+                                        .map(|px| if px[0] < 128 { 255u8 } else { 0u8 })
+                                        .collect::<Vec<u8>>(),
+                                )
+                            } else {
+                                None
+                            };
+                            unsafe {
+                                let _ = SelectObject(mem_dc, prev_m);
+                                let _ = DeleteObject(mask_dib);
+                            }
+                            alphas
+                        }
+                        Ok(mask_dib) => {
+                            unsafe {
+                                let _ = DeleteObject(mask_dib);
+                            }
+                            None
+                        }
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
+
                 let mut rgba = Vec::with_capacity(px_count * 4);
-                for &[b, g, r, a_raw] in chunks {
-                    let a = if has_alpha {
-                        a_raw
-                    } else if r != 0 || g != 0 || b != 0 {
-                        255
+                for (idx, &[b, g, r, a_raw]) in chunks.iter().enumerate() {
+                    if has_alpha {
+                        // `DrawIconEx` writes premultiplied alpha into 32bpp DIBs; unpremultiply
+                        // to straight RGBA for PNG so Light Mode never shows dark edge halos!
+                        if a_raw == 0 {
+                            rgba.extend_from_slice(&[0, 0, 0, 0]);
+                        } else if a_raw == 255 {
+                            rgba.extend_from_slice(&[r, g, b, 255]);
+                        } else {
+                            let a16 = u16::from(a_raw);
+                            let ur = ((u16::from(r) * 255 + a16 / 2) / a16).min(255) as u8;
+                            let ug = ((u16::from(g) * 255 + a16 / 2) / a16).min(255) as u8;
+                            let ub = ((u16::from(b) * 255 + a16 / 2) / a16).min(255) as u8;
+                            rgba.extend_from_slice(&[ur, ug, ub, a_raw]);
+                        }
                     } else {
-                        0
-                    };
-                    rgba.extend_from_slice(&[r, g, b, a]);
+                        let a = mask_alpha
+                            .as_ref()
+                            .map(|m| m[idx])
+                            .unwrap_or_else(|| if r != 0 || g != 0 || b != 0 { 255 } else { 0 });
+                        rgba.extend_from_slice(&[r, g, b, a]);
+                    }
                 }
                 Some(rgba)
             } else {

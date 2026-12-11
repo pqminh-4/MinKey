@@ -36,6 +36,126 @@ pub fn decode_charset_to_utf8(input: &str, source: Charset) -> String {
     }
 }
 
+/// Automatically detects the most likely Vietnamese `Charset` of `input` (for Clipboard Quick-Convert
+/// and Toolkit Auto-Detect). Defaults to `Charset::Unicode` for pure ASCII or ambiguous text.
+pub fn detect_charset(input: &str) -> Charset {
+    if input.is_empty() {
+        return Charset::Unicode;
+    }
+
+    let mut has_combining = false;
+    let mut has_vn_precomposed = false;
+    let mut has_latin1_ext = false;
+
+    for ch in input.chars() {
+        let code = ch as u32;
+        if (0x0300..=0x036F).contains(&code) {
+            has_combining = true;
+        } else if (0x1EA0..=0x1EF9).contains(&code)
+            || matches!(
+                code,
+                0x0102..=0x0103
+                    | 0x0110..=0x0111
+                    | 0x0128..=0x0129
+                    | 0x0168..=0x0169
+                    | 0x01A0..=0x01B0
+            )
+        {
+            has_vn_precomposed = true;
+        } else if (0x00A1..=0x00FE).contains(&code) {
+            has_latin1_ext = true;
+        }
+    }
+
+    if has_combining {
+        return Charset::UnicodeComposite;
+    }
+    if has_vn_precomposed {
+        return Charset::Unicode;
+    }
+    if !has_latin1_ext {
+        return Charset::Unicode;
+    }
+
+    // Score legacy encodings (`VniWindows`, `Tcvn3`, `Cp1258`) by decoding and comparing how cleanly
+    // Latin-1 extended bytes turn into genuine Vietnamese diacritics without leftover Latin-1 garbage.
+    let score_decoded = |candidate: Charset| -> i32 {
+        let decoded = decode_charset_to_utf8(input, candidate);
+        let mut vn_marks = 0i32;
+        let mut leftover_latin1 = 0i32;
+        for ch in decoded.chars() {
+            if let Some(vn) = VnLetter::from_unicode(ch) {
+                match vn {
+                    VnLetter::Vowel {
+                        modifier, tone, ..
+                    } if modifier != VowelMod::None || tone != Tone::Ngang => vn_marks += 3,
+                    VnLetter::Consonant { d_stroke: true, .. } => vn_marks += 4,
+                    _ => {}
+                }
+            } else if (0x00A1..=0x00FE).contains(&(ch as u32)) {
+                leftover_latin1 += 5;
+            }
+        }
+        vn_marks - leftover_latin1
+    };
+
+    // Tie-break bonus for unmistakable 2-byte VNI vowel-suffix or CP1258 combining-tone signatures
+    let mut vni_score = score_decoded(Charset::VniWindows);
+    let mut tcvn_score = score_decoded(Charset::Tcvn3);
+    let mut cp1258_score = score_decoded(Charset::Cp1258);
+
+    let chars: Vec<char> = input.chars().collect();
+    for pair in chars.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if matches!(
+            a,
+            'a' | 'A' | 'e' | 'E' | 'o' | 'O' | 'u' | 'U' | 'y' | 'Y' | '\u{00F4}' | '\u{00D4}'
+                | '\u{00F6}' | '\u{00D6}'
+        ) && matches!(
+            b,
+            '\u{00E0}'..='\u{00E5}'
+                | '\u{00C0}'..='\u{00C5}'
+                | '\u{00E8}'..='\u{00EB}'
+                | '\u{00C8}'..='\u{00CB}'
+                | '\u{00EF}'
+                | '\u{00CF}'
+                | '\u{00F5}'
+                | '\u{00D5}'
+                | '\u{00F8}'..='\u{00FC}'
+                | '\u{00D8}'..='\u{00DC}'
+        ) {
+            vni_score += 4;
+        }
+        if matches!(
+            a,
+            'a' | 'A' | 'e' | 'E' | 'i' | 'I' | 'o' | 'O' | 'u' | 'U' | 'y' | 'Y' | '\u{00E3}'
+                | '\u{00C3}' | '\u{00E2}' | '\u{00C2}' | '\u{00EA}' | '\u{00CA}' | '\u{00F4}'
+                | '\u{00D4}' | '\u{00F5}' | '\u{00D5}' | '\u{00FD}' | '\u{00DD}'
+        ) && matches!(b, '\u{00CC}' | '\u{00EC}' | '\u{00D2}' | '\u{00DE}' | '\u{00F2}')
+        {
+            cp1258_score += 4;
+        }
+    }
+    for &ch in &chars {
+        if matches!(ch, '\u{00A1}'..='\u{00AE}' | '\u{00B5}'..='\u{00BE}') {
+            tcvn_score += 3;
+        }
+    }
+
+    let best = [
+        (Charset::VniWindows, vni_score),
+        (Charset::Tcvn3, tcvn_score),
+        (Charset::Cp1258, cp1258_score),
+    ]
+    .into_iter()
+    .max_by_key(|&(_, s)| s);
+
+    match best {
+        Some((cs, score)) if score > 0 => cs,
+        _ => Charset::Unicode,
+    }
+}
+
 /// Full text conversion pipeline: `source_charset -> UTF-8 NFC -> optional strip_accents -> optional case transform -> target_charset`.
 pub fn convert_text(
     input: &str,
@@ -62,7 +182,11 @@ pub fn apply_case_transform(input: &str, mode: TextCaseTransform) -> String {
             let mut capitalize_next = true;
             for ch in input.chars() {
                 if ch.is_whitespace()
-                    || matches!(ch, '-' | '/' | '(' | '[' | '{' | '"' | '“' | '‘' | '«')
+                    || matches!(
+                        ch,
+                        '-' | '/' | '\\' | '(' | '[' | '{' | '"' | '“' | '‘' | '«' | ',' | ':'
+                            | ';' | '_' | '—' | '–'
+                    )
                 {
                     capitalize_next = true;
                     out.push(ch);
@@ -86,9 +210,18 @@ pub fn apply_case_transform(input: &str, mode: TextCaseTransform) -> String {
         TextCaseTransform::SentenceCase => {
             let mut out = String::with_capacity(input.len());
             let mut cap_next = true;
-            for ch in input.chars() {
-                if matches!(ch, '.' | '!' | '?' | '\n') {
+            let mut iter = input.chars().peekable();
+            while let Some(ch) = iter.next() {
+                if ch == '\n' {
                     cap_next = true;
+                    out.push(ch);
+                } else if matches!(ch, '.' | '!' | '?') {
+                    // Do not trigger sentence capitalization on decimal numbers (`3.5`),
+                    // version strings (`v0.3.1`), or domain names (`example.com`).
+                    let next_is_alnum = iter.peek().is_some_and(|nx| nx.is_alphanumeric());
+                    if !next_is_alnum {
+                        cap_next = true;
+                    }
                     out.push(ch);
                 } else if ch.is_alphabetic() {
                     if cap_next {

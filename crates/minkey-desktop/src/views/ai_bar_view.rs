@@ -1,6 +1,6 @@
 use iced::widget::{
     button, column, container, image as iced_image, mouse_area, row, scrollable, space, stack,
-    text, text_input,
+    text, text_editor, text_input,
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding, window};
 use minkey_ai::AiQuickAction;
@@ -8,33 +8,38 @@ use minkey_ai::AiQuickAction;
 use crate::app::{Message, MinKeyApp, provider_display_name};
 use crate::icons::{IconKind, icon};
 use crate::theme::{
-    PaletteTokens, close_window_button_style, primary_button_style, recessed_container_style,
-    scrollable_style, secondary_button_style, text_input_style,
+    PaletteTokens, close_window_button_style, danger_button_style, primary_button_style,
+    recessed_container_style, scrollable_style, secondary_button_style, text_editor_style,
+    text_input_style,
 };
 use crate::widgets::bento::{PillTone, banner, bold_font, semibold_font, status_pill};
 
-const BAR_PROVIDERS: [(&str, &str); 5] = [
-    ("gemini_web", "Gemini Web"),
-    ("chatgpt_web", "ChatGPT Web"),
+/// All 7 supported providers exposed directly in the floating AI Bar (`BUG-32`).
+const BAR_PROVIDERS: [(&str, &str); 7] = [
+    ("gemini_web", "Gem Web"),
+    ("chatgpt_web", "GPT Web"),
     ("gemini_cli", "Agy CLI"),
-    ("gemini", "Gemini API"),
+    ("codex_cli", "Codex"),
+    ("gemini", "Gemini"),
+    ("openai", "OpenAI"),
     ("ollama", "Ollama"),
 ];
 
 pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element<'a, Message> {
-    let active_prov = app.active_profile().ai.provider.as_str();
+    let ai = &app.active_profile().ai;
+    let active_prov = ai.provider.as_str();
 
-    // 1. Draggable Floating Header
-    let mut prov_pills = row![].spacing(4).align_y(Alignment::Center);
+    // 1. Draggable Floating Header (full-height drag zone — `BUG-17`)
+    let mut prov_pills = row![].spacing(3).align_y(Alignment::Center);
     for (pid, label) in BAR_PROVIDERS {
         let active = active_prov == pid;
         prov_pills = prov_pills.push(
-            button(text(label).size(10.5).font(if active {
+            button(text(label).size(10.0).font(if active {
                 semibold_font()
             } else {
                 iced::Font::with_name("Segoe UI")
             }))
-            .padding(Padding::from([3, 7]))
+            .padding(Padding::from([3, 6]))
             .on_press(Message::SetAiProvider(pid.to_string()))
             .style(move |_, status| {
                 let (bg, fg) = if active {
@@ -70,40 +75,47 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
     )
     .on_press(Message::DragWindow(id));
 
+    let drag_spacer = mouse_area(
+        container(space::horizontal())
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .on_press(Message::DragWindow(id));
+
     let header = container(
         row![
             header_drag,
-            mouse_area(space::horizontal()).on_press(Message::DragWindow(id)),
+            drag_spacer,
             prov_pills,
             button(icon(IconKind::Close, 13.0, p.text_secondary))
                 .padding(Padding::from([4, 6]))
                 .on_press(Message::CloseAiBar)
                 .style(close_window_button_style(p)),
         ]
-        .spacing(6)
-        .align_y(Alignment::Center),
+        .spacing(5)
+        .align_y(Alignment::Center)
+        .height(Length::Fill),
     )
     .width(Length::Fill)
-    .padding(Padding::from([9, 12]))
+    .height(Length::Fixed(38.0))
+    .padding(Padding::from([6, 10]))
     .style(move |_| container::Style {
         background: Some(Background::Color(p.bg_topbar)),
         ..container::Style::default()
     });
 
-    // 2. Source Text + Custom Prompt
-    let source_input = text_input(
-        if app.ai_bar_has_selection {
+    // 2. Multi-line Source Text Editor (`BUG-05`) + Custom Prompt
+    let source_input = text_editor(&app.ai_bar_source_content)
+        .placeholder(if app.ai_bar_has_selection {
             "Văn bản đã bôi đen..."
         } else {
-            "Nhập hoặc dán văn bản cần xử lý..."
-        },
-        &app.ai_bar_source_text,
-    )
-    .on_input(Message::AiBarSourceChanged)
-    .size(12.5)
-    .padding(Padding::from([8, 10]))
-    .width(Length::Fill)
-    .style(text_input_style(p, 9.0));
+            "Nhập hoặc dán văn bản cần xử lý (hỗ trợ nhiều dòng)..."
+        })
+        .on_action(Message::AiBarSourceAction)
+        .height(Length::Fixed(72.0))
+        .size(12.5)
+        .padding(Padding::from([7, 10]))
+        .style(text_editor_style(p, 9.0));
 
     let custom_row = row![
         text_input(
@@ -112,18 +124,32 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
         )
         .on_input(Message::AiBarCustomPromptChanged)
         .on_submit(Message::AiBarRunCustom)
-        .size(12.5)
+        .size(12.0)
         .padding(Padding::from([7, 10]))
         .width(Length::Fill)
         .style(text_input_style(p, 9.0)),
-        button(
-            text(if app.ai_bar_busy { "Đang xử lý..." } else { "Gửi" })
-                .size(12.0)
-                .font(semibold_font()),
-        )
-        .padding(Padding::from([7, 14]))
-        .on_press_maybe((!app.ai_bar_busy).then_some(Message::AiBarRunCustom))
-        .style(primary_button_style(p, 9.0)),
+        if app.ai_bar_busy {
+            Element::from(
+                button(
+                    row![
+                        icon(IconKind::Stop, 12.0, p.err),
+                        text("Huỷ").size(12.0).font(semibold_font()),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
+                .padding(Padding::from([7, 12]))
+                .on_press(Message::AiBarCancel)
+                .style(danger_button_style(p, 9.0)),
+            )
+        } else {
+            Element::from(
+                button(text("Gửi").size(12.0).font(semibold_font()))
+                    .padding(Padding::from([7, 14]))
+                    .on_press(Message::AiBarRunCustom)
+                    .style(primary_button_style(p, 9.0)),
+            )
+        },
     ]
     .spacing(8)
     .align_y(Alignment::Center);
@@ -146,7 +172,7 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
                 AiQuickAction::TranslateBilingual,
             ),
         ]
-        .spacing(8),
+        .spacing(7),
         row![
             quick_action_btn(
                 p,
@@ -163,44 +189,115 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
                 AiQuickAction::RewriteConcise,
             ),
         ]
-        .spacing(8),
+        .spacing(7),
     ]
-    .spacing(8);
+    .spacing(7);
 
-    // 4. Dynamic Output / Web Handoff / Error / Status Area
     let mut body_col = column![source_input, custom_row, quick_grid]
-        .spacing(9)
+        .spacing(8)
         .width(Length::Fill)
         .height(Length::Fill);
 
-    if let Some(err) = &app.ai_bar_error {
-        body_col = body_col.push(banner(
-            p,
-            PillTone::Err,
-            text(err.as_str()).size(11.5).color(p.err),
-        ));
+    // Optional User Custom Presets Row (`FEAT-10`)
+    if !ai.presets.is_empty() {
+        let mut preset_row = row![text("Preset:").size(10.5).color(p.text_muted)]
+            .spacing(5)
+            .align_y(Alignment::Center);
+        for pr in ai.presets.iter().take(6) {
+            preset_row = preset_row.push(
+                button(text(pr.name.as_str()).size(10.5))
+                    .padding(Padding::from([3, 8]))
+                    .on_press_maybe((!app.ai_bar_busy).then_some(Message::AiBarRunAction(
+                        AiQuickAction::Custom {
+                            instruction: pr.instruction.clone(),
+                        },
+                    )))
+                    .style(secondary_button_style(p, 999.0)),
+            );
+        }
+        body_col = body_col.push(
+            scrollable(preset_row)
+                .direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::new().width(3).scroller_width(3),
+                ))
+                .width(Length::Fill)
+                .style(scrollable_style(p)),
+        );
     }
 
+    if let Some(err) = &app.ai_bar_error {
+        let mut err_row = row![
+            text(err.as_str())
+                .size(11.5)
+                .color(p.err)
+                .width(Length::Fill),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if app.ai_bar_last_action.is_some() && !app.ai_bar_busy {
+            err_row = err_row.push(
+                button(text("Thử lại").size(11.0).font(semibold_font()))
+                    .padding(Padding::from([4, 9]))
+                    .on_press(Message::AiBarRetry)
+                    .style(secondary_button_style(p, 6.0)),
+            );
+        }
+        body_col = body_col.push(banner(p, PillTone::Err, err_row));
+    }
+
+    // 4. Streaming / Result / Web Handoff / History Area
     if app.ai_bar_busy {
+        let streaming_box = column![
+            row![
+                icon(IconKind::Sparkles, 13.5, p.accent_text),
+                text(format!(
+                    "Đang nhận phản hồi từ {} ({})...",
+                    provider_display_name(active_prov),
+                    ai.model
+                ))
+                .size(11.5)
+                .font(semibold_font())
+                .color(p.accent_text),
+                space::horizontal(),
+                button(text("Huỷ").size(11.0))
+                    .padding(Padding::from([3, 9]))
+                    .on_press(Message::AiBarCancel)
+                    .style(danger_button_style(p, 6.0)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            if app.ai_bar_result.is_some() {
+                Element::from(
+                    text_editor(&app.ai_bar_result_content)
+                        .on_action(Message::AiBarResultAction)
+                        .height(Length::Fill)
+                        .size(12.5)
+                        .padding(Padding::from([7, 9]))
+                        .style(text_editor_style(p, 8.0)),
+                )
+            } else {
+                Element::from(
+                    container(
+                        text("Đang chờ những token đầu tiên...")
+                            .size(12.0)
+                            .color(p.text_muted),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+                )
+            },
+        ]
+        .spacing(6)
+        .height(Length::Fill);
+
         body_col = body_col.push(
-            container(
-                row![
-                    icon(IconKind::Sparkles, 14.0, p.accent_text),
-                    text(format!(
-                        "Đang gọi {} xử lý văn bản...",
-                        provider_display_name(active_prov)
-                    ))
-                    .size(12.5)
-                    .color(p.text_secondary),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .style(recessed_container_style(p, 10.0)),
+            container(streaming_box)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(10)
+                .style(recessed_container_style(p, 10.0)),
         );
     } else if let Some(web_name) = &app.ai_bar_web_handoff {
         body_col = body_col.push(
@@ -211,6 +308,11 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
                         text("Prompt đã được copy sẵn vào Clipboard")
                             .size(11.5)
                             .color(p.text_secondary),
+                        space::horizontal(),
+                        button(text("← Chọn lệnh khác").size(11.0))
+                            .padding(Padding::from([3, 8]))
+                            .on_press(Message::AiBarClearResult)
+                            .style(secondary_button_style(p, 6.0)),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
@@ -238,54 +340,110 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
             .padding(12)
             .style(recessed_container_style(p, 10.0)),
         );
-    } else if let Some(output) = &app.ai_bar_result {
+    } else if app.ai_bar_result.is_some() {
         let elapsed = app.ai_bar_elapsed_ms.unwrap_or(0);
+        let mut res_header = row![
+            status_pill(
+                p,
+                PillTone::Ok,
+                format!("{} · {elapsed} ms", ai.model),
+            ),
+        ]
+        .spacing(5)
+        .align_y(Alignment::Center);
+
+        if app.ai_bar_copied_feedback {
+            res_header = res_header.push(status_pill(p, PillTone::Accent, "Đã copy!"));
+        }
+
+        res_header = res_header
+            .push(space::horizontal())
+            .push(
+                button(text("← Khác").size(11.0))
+                    .padding(Padding::from([4, 8]))
+                    .on_press(Message::AiBarClearResult)
+                    .style(secondary_button_style(p, 7.0)),
+            )
+            .push(
+                button(text("Thử lại").size(11.0))
+                    .padding(Padding::from([4, 8]))
+                    .on_press(Message::AiBarRetry)
+                    .style(secondary_button_style(p, 7.0)),
+            )
+            .push(
+                button(
+                    row![
+                        icon(IconKind::Copy, 11.5, p.text_primary),
+                        text("Copy").size(11.0),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding(Padding::from([4, 9]))
+                .on_press(Message::AiBarCopyResult)
+                .style(secondary_button_style(p, 7.0)),
+            )
+            .push(
+                button(
+                    text("Thay thế (Enter)")
+                        .size(11.5)
+                        .font(semibold_font()),
+                )
+                .padding(Padding::from([4, 11]))
+                .on_press(Message::AiBarCommitResult)
+                .style(primary_button_style(p, 7.0)),
+            );
+
         body_col = body_col.push(
             container(
                 column![
-                    row![
-                        status_pill(p, PillTone::Ok, format!("Hoàn tất · {elapsed} ms")),
-                        space::horizontal(),
-                        button(text("Sao chép").size(11.5))
-                            .padding(Padding::from([4, 10]))
-                            .on_press(Message::AiBarCopyResult)
-                            .style(secondary_button_style(p, 7.0)),
-                        button(
-                            text("Thay thế tại chỗ (Enter)")
-                                .size(11.5)
-                                .font(semibold_font()),
-                        )
-                        .padding(Padding::from([4, 11]))
-                        .on_press(Message::AiBarCommitResult)
-                        .style(primary_button_style(p, 7.0)),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                    scrollable(text(output.as_str()).size(12.5).color(p.text_primary))
-                        .width(Length::Fill)
+                    res_header,
+                    text_editor(&app.ai_bar_result_content)
+                        .on_action(Message::AiBarResultAction)
                         .height(Length::Fill)
-                        .style(scrollable_style(p)),
+                        .size(12.5)
+                        .padding(Padding::from([7, 9]))
+                        .style(text_editor_style(p, 8.0)),
                 ]
-                .spacing(8)
+                .spacing(6)
                 .height(Length::Fill),
             )
             .width(Length::Fill)
             .height(Length::Fill)
-            .padding(10)
+            .padding(9)
             .style(recessed_container_style(p, 10.0)),
         );
     } else {
+        let mut idle_col = column![
+            text("Nhấn phím 1–4, chọn Preset hoặc nhập yêu cầu riêng · Nhấn Esc để đóng")
+                .size(11.5)
+                .color(p.text_muted),
+        ]
+        .spacing(8)
+        .align_x(Alignment::Center);
+
+        if !app.ai_bar_history.is_empty() {
+            let mut hist_row = row![text("Gần đây:").size(10.5).color(p.text_muted)]
+                .spacing(5)
+                .align_y(Alignment::Center);
+            for (idx, (label, _)) in app.ai_bar_history.iter().take(5).enumerate() {
+                hist_row = hist_row.push(
+                    button(text(label.as_str()).size(10.5))
+                        .padding(Padding::from([3, 8]))
+                        .on_press(Message::AiBarRestoreHistory(idx))
+                        .style(secondary_button_style(p, 999.0)),
+                );
+            }
+            idle_col = idle_col.push(hist_row);
+        }
+
         body_col = body_col.push(
-            container(
-                text("Nhấn phím 1–4 hoặc nhập yêu cầu riêng để xử lý nhanh · Nhấn Esc để đóng")
-                    .size(11.5)
-                    .color(p.text_muted),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .style(recessed_container_style(p, 10.0)),
+            container(idle_col)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(recessed_container_style(p, 10.0)),
         );
     }
 
@@ -297,27 +455,25 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
             ..container::Style::default()
         });
 
-    let backdrop = iced_image(app.backdrop_handle.clone())
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .content_fit(iced::ContentFit::Cover)
-        .filter_method(iced_image::FilterMethod::Linear);
-
     let panel = container(column![
         header,
         divider,
         container(body_col)
             .width(Length::Fill)
             .height(Length::Fill)
-            .padding(12),
+            .padding(11),
     ])
     .width(Length::Fill)
     .height(Length::Fill)
     .style(move |_| container::Style {
-        background: Some(Background::Color(Color {
-            a: if p.is_dark { 0.42 } else { 0.56 },
-            ..p.bg_window
-        })),
+        background: Some(if p.is_lite {
+            p.window_backdrop_solid()
+        } else {
+            Background::Color(Color {
+                a: if p.is_dark { 0.42 } else { 0.56 },
+                ..p.bg_window
+            })
+        }),
         text_color: Some(p.text_primary),
         border: Border {
             color: p.border_glass_bright,
@@ -326,6 +482,16 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
         },
         ..container::Style::default()
     });
+
+    if p.is_lite {
+        return panel.into();
+    }
+
+    let backdrop = iced_image(app.backdrop_handle.clone())
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .content_fit(iced::ContentFit::Cover)
+        .filter_method(iced_image::FilterMethod::Linear);
 
     stack![backdrop, panel]
         .width(Length::Fill)
@@ -352,7 +518,7 @@ fn quick_action_btn<'a>(
         .align_y(Alignment::Center),
     )
     .width(Length::Fill)
-    .padding(Padding::from([8, 10]))
+    .padding(Padding::from([7, 10]))
     .on_press_maybe((!disabled).then_some(Message::AiBarRunAction(action)))
     .style(secondary_button_style(p, 9.0))
     .into()

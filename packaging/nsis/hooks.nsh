@@ -4,6 +4,7 @@
 
 !macro NSIS_HOOK_POSTUNINSTALL
   ${If} $UpdateMode <> 1
+    SetRegView 64
     ; Remove legacy / standard-user HKCU Run auto-start value
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "MinKey"
 

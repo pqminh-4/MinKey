@@ -2,12 +2,12 @@ use iced::widget::{button, column, container, row, space, text, text_input};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Shadow};
 use minkey_core::{Charset, InputMethod, Tone};
 
-use crate::app::{Message, MinKeyApp, NavTab};
+use crate::app::{Message, MinKeyApp, NavTab, input_method_vn_name};
 use crate::icons::IconKind;
-use crate::theme::{PaletteTokens, ghost_button_style, sandbox_input_style};
+use crate::theme::{PaletteTokens, ghost_button_style, sandbox_input_style, secondary_button_style};
 use crate::widgets::bento::{
     PillTone, banner, bold_font, glass_feature_tile, mono_font, optical_glass_card, segmented_bar,
-    semibold_font,
+    semibold_font, status_pill,
 };
 use crate::widgets::liquid_orb::liquid_vi_orb;
 
@@ -36,7 +36,7 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
                     .font(semibold_font())
                     .color(p.warn),
                 space::horizontal(),
-                text("Gõ vẫn hoạt động trong ô thử bên dưới")
+                text("Gõ vẫn hoạt động bình thường trong ô thử bên dưới")
                     .size(11.0)
                     .color(p.text_secondary),
             ]
@@ -45,17 +45,11 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
     }
 
     // -------------------------------------------------------------------------
-    // ROW 1: 1:1 Concept A Single-Row Serene Liquid Glass Hero Card (~122px)
+    // ROW 1: Single-Row Serene Liquid Glass Hero Card (~118px)
     // -------------------------------------------------------------------------
     let orb = liquid_vi_orb(vi, p, Message::ToggleVietnamese);
 
-    let method_name = match eng.input_method {
-        InputMethod::Telex => "Telex",
-        InputMethod::SimpleTelex => "Simple Telex",
-        InputMethod::Vni => "VNI",
-        InputMethod::Viqr => "VIQR",
-        InputMethod::Custom => "Tuỳ chỉnh",
-    };
+    let method_name = input_method_vn_name(eng.input_method);
     let charset_short = match eng.charset {
         Charset::Unicode => "Unicode",
         Charset::UnicodeComposite => "Unicode NFD",
@@ -63,27 +57,32 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
         Charset::Tcvn3 => "TCVN3",
         Charset::Cp1258 => "CP1258",
     };
-    let hotkey_hint = match (plat.ctrl_shift_toggle, plat.alt_z_toggle) {
-        (true, true) => "Ctrl+Shift",
-        (true, false) => "Ctrl+Shift",
-        (false, true) => "Alt+Z",
-        (false, false) => "Thủ công",
-    };
+    let hotkey_hint = plat.vi_toggle_hotkey_summary();
 
-    // Map SimpleTelex cleanly to Telex pill highlight on Hero (full 5 methods live in Engine tab)
-    let active_pill = if eng.input_method == InputMethod::SimpleTelex {
-        InputMethod::Telex
+    // When `SimpleTelex` is selected, show an honest `Simple Telex` badge instead of mislabeling it as `Telex` (`BUG-20`).
+    let method_control: Element<'a, Message> = if eng.input_method == InputMethod::SimpleTelex {
+        row![
+            status_pill(p, PillTone::Accent, "Simple Telex"),
+            segmented_bar(
+                p,
+                &HERO_METHODS,
+                InputMethod::SimpleTelex,
+                Message::SetInputMethod,
+                false,
+            ),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .into()
     } else {
-        eng.input_method
+        segmented_bar(
+            p,
+            &HERO_METHODS,
+            eng.input_method,
+            Message::SetInputMethod,
+            false,
+        )
     };
-
-    let method_pills = segmented_bar(
-        p,
-        &HERO_METHODS,
-        active_pill,
-        Message::SetInputMethod,
-        false,
-    );
 
     let hero_meta_btn = button(
         text(format!("{method_name} · {charset_short} · {hotkey_hint}"))
@@ -109,7 +108,7 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
         ]
         .spacing(4)
         .width(Length::Fill),
-        method_pills,
+        method_control,
     ]
     .spacing(16)
     .align_y(Alignment::Center);
@@ -129,7 +128,7 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
     root = root.push(hero_card);
 
     // -------------------------------------------------------------------------
-    // ROW 2: 1:1 Concept A 2x2 Backlit Luminous Frosted Feature Cards
+    // ROW 2: 2x2 Backlit Luminous Frosted Feature Cards
     // -------------------------------------------------------------------------
     let tile_smart_en = glass_feature_tile(
         p,
@@ -165,7 +164,9 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
     );
 
     let feature_grid = column![
-        row![tile_smart_en, tile_per_app].spacing(16).width(Length::Fill),
+        row![tile_smart_en, tile_per_app]
+            .spacing(16)
+            .width(Length::Fill),
         row![tile_hud, tile_game].spacing(16).width(Length::Fill),
     ]
     .spacing(16)
@@ -174,7 +175,7 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
     root = root.push(feature_grid);
 
     // -------------------------------------------------------------------------
-    // ROW 3: 1:1 Concept A Borderless Frosted Live Typing Sandbox
+    // ROW 3: Borderless Frosted Live Typing Sandbox + AST & Stats Telemetry
     // -------------------------------------------------------------------------
     let led_dot = container(space::horizontal())
         .width(Length::Fixed(7.5))
@@ -197,30 +198,51 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
             ..container::Style::default()
         });
 
+    // Show honest ready state instead of hardcoded fake `14 µs` (`BUG-20`).
     let latency_label = if app.last_latency_us == 0 {
-        "14 µs · Native Rust".to_string()
+        "— · Sẵn sàng".to_string()
     } else {
         format!("{} µs · Native Rust", app.last_latency_us)
     };
 
-    let sandbox_header = row![
-        text("Thử gõ trực tiếp")
-            .size(12.0)
+    let reinstalls = app.shared.hook_reinstall_count();
+    let stuck_rec = app.shared.stuck_mod_recoveries();
+    let stats = &app.store.typing_stats;
+
+    let mut header_right = row![
+        led_dot,
+        text(latency_label)
+            .size(11.5)
+            .font(mono_font())
             .color(p.text_secondary),
+    ]
+    .spacing(7)
+    .align_y(Alignment::Center);
+
+    if reinstalls > 0 || stuck_rec > 0 {
+        header_right = header_right.push(status_pill(
+            p,
+            PillTone::Neutral,
+            format!("Self-Heal: {reinstalls} hook · {stuck_rec} phím"),
+        ));
+    }
+
+    if !app.sandbox_text.is_empty() {
+        header_right = header_right.push(
+            button(text("Xoá").size(10.5))
+                .padding(Padding::from([2, 8]))
+                .on_press(Message::SandboxClear)
+                .style(secondary_button_style(p, 999.0)),
+        );
+    }
+
+    let sandbox_header = row![
+        text("Thử gõ trực tiếp").size(12.0).color(p.text_secondary),
         space::horizontal(),
-        row![
-            led_dot,
-            text(latency_label)
-                .size(11.5)
-                .font(mono_font())
-                .color(p.text_secondary),
-        ]
-        .spacing(7)
-        .align_y(Alignment::Center),
+        header_right,
     ]
     .align_y(Alignment::Center);
 
-    // 100% borderless text floating straight on the frosted glass surface!
     let sandbox_input = text_input("Gõ thử tiếng Việt ngay tại đây...", &app.sandbox_text)
         .on_input(Message::SandboxTextChanged)
         .size(21.0)
@@ -228,8 +250,11 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
         .width(Length::Fill)
         .style(sandbox_input_style(p));
 
-    // Minimalist glass syllable pills matching Concept A literally: [ t ] [ iê ] [ ng ] [ Sắc ]
+    // Minimalist glass syllable pills + live word & typing stats summary
     let mut chips_row = row![].spacing(7).align_y(Alignment::Center);
+    if !app.live_word.is_empty() {
+        chips_row = chips_row.push(status_pill(p, PillTone::Accent, app.live_word.as_str()));
+    }
     if let Some(b) = &app.live_breakdown {
         if !b.initial.is_empty() {
             chips_row = chips_row.push(syllable_chip(p, &b.initial, false));
@@ -250,6 +275,25 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
             .push(syllable_chip(p, "Âm chính", false))
             .push(syllable_chip(p, "Âm cuối", false))
             .push(syllable_chip(p, "Thanh", false));
+    }
+
+    chips_row = chips_row.push(space::horizontal());
+    if stats.vietnamese_words > 0 || stats.snippet_expansions > 0 {
+        chips_row = chips_row.push(status_pill(
+            p,
+            PillTone::Neutral,
+            format!(
+                "{} từ VI · {} gõ tắt · tiết kiệm {} phím",
+                stats.vietnamese_words, stats.snippet_expansions, stats.chars_saved
+            ),
+        ));
+    } else if app.sandbox_text.is_empty() {
+        chips_row = chips_row.push(
+            button(text("Mẫu: Tiếng Việt").size(10.5))
+                .padding(Padding::from([3, 8]))
+                .on_press(Message::SandboxInsertSample("Tiếng Việt mượt mà"))
+                .style(secondary_button_style(p, 999.0)),
+        );
     }
 
     let sandbox_card = optical_glass_card(

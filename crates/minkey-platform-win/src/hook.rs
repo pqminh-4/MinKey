@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
@@ -5,13 +6,18 @@ use std::time::Instant;
 
 use minkey_core::{KeyAction, SnippetContext};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
+    TOKEN_QUERY, TokenIntegrityLevel,
+};
+use windows::Win32::System::Diagnostics::Debug::Beep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentThread, GetCurrentThreadId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
@@ -32,8 +38,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_WHEEL, RegisterClassW,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL,
     WINDOW_STYLE, WM_APP, WM_DESTROY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_POWERBROADCAST, WM_QUIT,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_EX_TOOLWINDOW,
-    WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT, WTS_SESSION_UNLOCK,
+    WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_WTSSESSION_CHANGE, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT, WTS_SESSION_UNLOCK,
 };
 use windows::core::PCWSTR;
 
@@ -41,7 +47,10 @@ use crate::app_watcher::recheck_foreground_app;
 use crate::clipboard::read_cached_clipboard_text;
 use crate::injector::{MINKEY_EXTRA_INFO, inject_replacement_with_context};
 use crate::state::{PlatformEvent, SharedState};
-use crate::vk_mapper::{MappedKey, ModifierSnapshot, is_ctrl_vk, is_shift_vk, map_virtual_key};
+use crate::system_perf::query_windows_apps_use_light_theme;
+use crate::vk_mapper::{
+    MappedKey, ModifierSnapshot, is_alt_vk, is_ctrl_vk, is_shift_vk, map_virtual_key,
+};
 
 const WM_HOOK_REINSTALL: u32 = WM_APP + 401;
 const WM_WATCHDOG_SHUTDOWN: u32 = WM_APP + 402;
@@ -64,11 +73,31 @@ static GLOBAL_HOOK_STATE: RwLock<Option<Arc<SharedState>>> = RwLock::new(None);
 static HOOK_THREAD_ID_GLOBAL: AtomicU32 = AtomicU32::new(0);
 static MONOTONIC_ORIGIN: OnceLock<Instant> = OnceLock::new();
 
-/// Tracks whether `Ctrl + Shift` was pressed cleanly without any intervening third key or mouse event.
+/// Tracks whether `Ctrl + Shift` / `Alt + Shift` was pressed cleanly without any intervening third key or mouse event.
 static CTRL_SHIFT_ARMED: AtomicBool = AtomicBool::new(false);
-/// Prevents OS key auto-repeat from strobing `Alt+Z` or spawning duplicate AI Inline captures.
+static ALT_SHIFT_ARMED: AtomicBool = AtomicBool::new(false);
+/// Prevents OS key auto-repeat from strobing hotkeys and tracks swallowed VK so its matching KEYUP is suppressed (`BUG-31`).
 static ALT_Z_HELD: AtomicBool = AtomicBool::new(false);
 static AI_HOTKEY_HELD: AtomicBool = AtomicBool::new(false);
+static QUICK_CONVERT_HELD: AtomicBool = AtomicBool::new(false);
+static SWALLOWED_HOTKEY_VK: AtomicU32 = AtomicU32::new(0);
+
+thread_local! {
+    static WATCHDOG_WTS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Plays a subtle, non-blocking two-tone audio cue off-hook when VI/EN toggles (`FEAT-08`).
+fn play_switch_sound_async(state: &SharedState, vietnamese: bool) {
+    if !state.is_sound_feedback_enabled() {
+        return;
+    }
+    let freq = if vietnamese { 920 } else { 580 };
+    let _ = thread::Builder::new()
+        .name("minkey-beep".to_string())
+        .spawn(move || unsafe {
+            let _ = Beep(freq, 32);
+        });
+}
 
 /// Watchdog heartbeats (monotonic ms, >= 1 once initialized).
 static LAST_LL_HOOK_MS: AtomicU64 = AtomicU64::new(0);
@@ -210,8 +239,11 @@ pub fn reconcile_modifier_state_from_os() {
         }
     }
     CTRL_SHIFT_ARMED.store(false, Ordering::Relaxed);
+    ALT_SHIFT_ARMED.store(false, Ordering::Relaxed);
     ALT_Z_HELD.store(false, Ordering::Relaxed);
     AI_HOTKEY_HELD.store(false, Ordering::Relaxed);
+    QUICK_CONVERT_HELD.store(false, Ordering::Relaxed);
+    SWALLOWED_HOTKEY_VK.store(0, Ordering::Relaxed);
 }
 
 /// Returns `(lshift_phys_down, rshift_phys_down)` from our hook-tracked physical mask
@@ -318,9 +350,49 @@ fn reinstall_reason_label(code: usize) -> &'static str {
     }
 }
 
-/// Returns `true` if the current foreground window belongs to a process we can query
-/// (i.e. same/lower integrity level, so a silent `WH_KEYBOARD_LL` gap is genuinely hook eviction
-/// rather than expected UIPI blocking against an elevated window when running unelevated).
+unsafe fn query_token_integrity_rid(token: windows::Win32::Foundation::HANDLE) -> Option<u32> {
+    let mut needed = 0u32;
+    let _ = unsafe { GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut needed) };
+    if needed == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; needed as usize];
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            Some(buf.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        )
+    }
+    .is_err()
+    {
+        return None;
+    }
+    let label = unsafe { &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL) };
+    let sid = label.Label.Sid;
+    if sid.0.is_null() {
+        return None;
+    }
+    let count_ptr = unsafe { GetSidSubAuthorityCount(sid) };
+    if count_ptr.is_null() {
+        return None;
+    }
+    let count = unsafe { *count_ptr };
+    if count == 0 {
+        return None;
+    }
+    let rid_ptr = unsafe { GetSidSubAuthority(sid, u32::from(count - 1)) };
+    if rid_ptr.is_null() {
+        return None;
+    }
+    Some(unsafe { *rid_ptr })
+}
+
+/// Returns `true` if the current foreground window belongs to a process at or below our own
+/// Windows Mandatory Integrity Level (`TokenIntegrityLevel` RID comparison — `BUG-24`),
+/// so a silent `WH_KEYBOARD_LL` gap is genuinely hook eviction rather than UIPI blocking.
 fn is_foreground_same_or_lower_integrity() -> bool {
     unsafe {
         let fg = GetForegroundWindow();
@@ -332,13 +404,26 @@ fn is_foreground_same_or_lower_integrity() -> bool {
         if pid == 0 {
             return false;
         }
-        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-            Ok(h) => {
-                let _ = CloseHandle(h);
-                true
-            }
-            Err(_) => false,
+        let Ok(fg_proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut fg_tok = windows::Win32::Foundation::HANDLE::default();
+        let fg_ok = OpenProcessToken(fg_proc, TOKEN_QUERY, &mut fg_tok).is_ok();
+        let _ = CloseHandle(fg_proc);
+        if !fg_ok {
+            return false;
         }
+        let fg_rid = query_token_integrity_rid(fg_tok);
+        let _ = CloseHandle(fg_tok);
+
+        let mut self_tok = windows::Win32::Foundation::HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut self_tok).is_err() {
+            return false;
+        }
+        let self_rid = query_token_integrity_rid(self_tok);
+        let _ = CloseHandle(self_tok);
+
+        matches!((fg_rid, self_rid), (Some(f), Some(s)) if f <= s)
     }
 }
 
@@ -358,8 +443,11 @@ impl HookRunner {
             slot.store(0, Ordering::Relaxed);
         }
         CTRL_SHIFT_ARMED.store(false, Ordering::Relaxed);
+        ALT_SHIFT_ARMED.store(false, Ordering::Relaxed);
         ALT_Z_HELD.store(false, Ordering::Relaxed);
         AI_HOTKEY_HELD.store(false, Ordering::Relaxed);
+        QUICK_CONVERT_HELD.store(false, Ordering::Relaxed);
+        SWALLOWED_HOTKEY_VK.store(0, Ordering::Relaxed);
         CONSECUTIVE_MISSED_KEYS.store(0, Ordering::Relaxed);
         let now = monotonic_ms();
         LAST_LL_HOOK_MS.store(now, Ordering::Relaxed);
@@ -408,7 +496,10 @@ impl HookRunner {
                         break;
                     }
                     if msg.message == WM_HOOK_REINSTALL {
-                        let _ = UnhookWindowsHookEx(kbd_hook);
+                        if !kbd_hook.is_invalid() {
+                            let _ = UnhookWindowsHookEx(kbd_hook);
+                            kbd_hook = HHOOK::default();
+                        }
                         match SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), None, 0) {
                             Ok(new_h) => {
                                 kbd_hook = new_h;
@@ -435,7 +526,9 @@ impl HookRunner {
 
                 HOOK_THREAD_ID_GLOBAL.store(0, Ordering::SeqCst);
                 tid_clone.store(0, Ordering::SeqCst);
-                let _ = UnhookWindowsHookEx(kbd_hook);
+                if !kbd_hook.is_invalid() {
+                    let _ = UnhookWindowsHookEx(kbd_hook);
+                }
             })
             .expect("failed to spawn minkey-win32-hook thread");
 
@@ -481,6 +574,7 @@ impl HookRunner {
                 };
 
                 let wts_ok = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION).is_ok();
+                WATCHDOG_WTS_REGISTERED.with(|c| c.set(wts_ok));
 
                 // Register passive non-blocking Raw Input for mouse clicks/wheel (replaces `WH_MOUSE_LL`)
                 // and physical keyboard liveness heartbeat (detects silent Windows `LowLevelHooksTimeout` eviction!).
@@ -512,9 +606,6 @@ impl HookRunner {
                     DispatchMessageW(&msg);
                 }
 
-                if wts_ok {
-                    let _ = WTSUnRegisterSessionNotification(hwnd);
-                }
                 let _ = UnregisterClassW(PCWSTR(class_name.as_ptr()), hinstance);
             })
             .expect("failed to spawn minkey-hook-watchdog thread");
@@ -629,6 +720,31 @@ unsafe extern "system" fn watchdog_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_SETTINGCHANGE => {
+            // Detect Windows 10/11 Dark/Light theme switches (`ImmersiveColorSet`) for `FEAT-09` System Theme!
+            let is_theme_change = if lparam.0 == 0 {
+                true
+            } else {
+                let ptr = lparam.0 as *const u16;
+                let mut len = 0usize;
+                unsafe {
+                    while len < 64 && *ptr.add(len) != 0 {
+                        len += 1;
+                    }
+                    let slice = std::slice::from_raw_parts(ptr, len);
+                    let text = String::from_utf16_lossy(slice);
+                    text.eq_ignore_ascii_case("ImmersiveColorSet")
+                }
+            };
+            if is_theme_change
+                && let Ok(guard) = GLOBAL_HOOK_STATE.read()
+                && let Some(state) = guard.as_ref()
+            {
+                let is_light = query_windows_apps_use_light_theme();
+                state.emit(PlatformEvent::SystemThemeChanged { is_light });
+            }
+            LRESULT(0)
+        }
         WM_WATCHDOG_SHUTDOWN => {
             unsafe {
                 let _ = DestroyWindow(hwnd);
@@ -636,6 +752,12 @@ unsafe extern "system" fn watchdog_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            // Unregister WTS session notification BEFORE HWND finishes destroying (`BUG-24`)!
+            if WATCHDOG_WTS_REGISTERED.with(|c| c.replace(false)) {
+                unsafe {
+                    let _ = WTSUnRegisterSessionNotification(hwnd);
+                }
+            }
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
@@ -676,9 +798,11 @@ unsafe fn handle_raw_input(lparam: LPARAM) {
 
         if (btn_flags & wheel_or_x) != 0 {
             CTRL_SHIFT_ARMED.store(false, Ordering::Relaxed);
+            ALT_SHIFT_ARMED.store(false, Ordering::Relaxed);
         }
         if (btn_flags & primary_click) != 0 {
             CTRL_SHIFT_ARMED.store(false, Ordering::Relaxed);
+            ALT_SHIFT_ARMED.store(false, Ordering::Relaxed);
             if let Ok(guard) = GLOBAL_HOOK_STATE.read()
                 && let Some(state) = guard.as_ref()
                 && !state.is_bypassed_for_current_app()
@@ -761,8 +885,15 @@ unsafe extern "system" fn keyboard_hook_proc(
     LAST_LL_HOOK_MS.store(now_ms, Ordering::Relaxed);
     CONSECUTIVE_MISSED_KEYS.store(0, Ordering::Relaxed);
 
+    // Ignore AltGr's synthetic `VK_LCONTROL` (scanCode == 0x21D / extended flag) BEFORE updating
+    // `PHYS_MOD_MASK` so AltGr never pollutes `MOD_LCTRL` or arms `Ctrl+Shift` (`BUG-13`)!
+    let is_altgr_lctrl = vk == u32::from(VK_LCONTROL.0)
+        && (kb.scanCode == 0x21D || (kb.flags.0 & LLKHF_EXTENDED.0) != 0);
+
     // Update deterministic physical modifier bitmask + timestamp BEFORE reading modifiers
-    if let Some(mod_idx) = modifier_bit_index(vk) {
+    if !is_altgr_lctrl
+        && let Some(mod_idx) = modifier_bit_index(vk)
+    {
         let mod_bit = 1u8 << mod_idx;
         if is_keydown {
             MOD_DOWN_MS[mod_idx].store(now_ms, Ordering::Relaxed);
@@ -773,12 +904,17 @@ unsafe extern "system" fn keyboard_hook_proc(
         }
     }
 
-    // Clear auto-repeat latches on key release
+    // Clear auto-repeat latches and swallow matching `KEYUP` of swallowed hotkeys (`BUG-31`)
     if is_keyup {
         if vk == 0x5A {
             ALT_Z_HELD.store(false, Ordering::Relaxed);
-        } else if vk == 0x20 {
+        }
+        let swallowed = SWALLOWED_HOTKEY_VK.load(Ordering::Relaxed);
+        if swallowed != 0 && swallowed == vk {
+            SWALLOWED_HOTKEY_VK.store(0, Ordering::Relaxed);
             AI_HOTKEY_HELD.store(false, Ordering::Relaxed);
+            QUICK_CONVERT_HELD.store(false, Ordering::Relaxed);
+            return LRESULT(1);
         }
     }
 
@@ -797,41 +933,65 @@ unsafe extern "system" fn keyboard_hook_proc(
     // 2. Fullscreen Game / Per-App `BypassHook`: pass EVERY physical key directly through untouched!
     if state.is_bypassed_for_current_app() {
         CTRL_SHIFT_ARMED.store(false, Ordering::Relaxed);
+        ALT_SHIFT_ARMED.store(false, Ordering::Relaxed);
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
 
     let mods = query_deterministic_modifiers(Some(&state));
 
-    // Ignore AltGr's synthetic `VK_LCONTROL` (scanCode == 0x21D / extended flag) so `Shift+AltGr` never arms `Ctrl+Shift`
-    let is_altgr_lctrl = vk == u32::from(VK_LCONTROL.0)
-        && (kb.scanCode == 0x21D || (kb.flags.0 & LLKHF_EXTENDED.0) != 0);
-
-    // 3. Smart `Ctrl + Shift` chord detection (fires ONLY on clean release with no 3rd key/scroll!)
+    // 3a. Smart `Ctrl + Shift` chord detection (fires ONLY on clean release with no 3rd key/scroll!)
     if (is_ctrl_vk(vk) && !is_altgr_lctrl) || is_shift_vk(vk) {
         if is_keydown {
             let both_now = (is_ctrl_vk(vk) && mods.shift) || (is_shift_vk(vk) && mods.ctrl);
             if both_now && !mods.alt && !mods.win {
                 CTRL_SHIFT_ARMED.store(true, Ordering::Relaxed);
             }
-        } else if is_keyup
-            && CTRL_SHIFT_ARMED.swap(false, Ordering::Relaxed)
-            && state.is_ctrl_shift_toggle_enabled()
-        {
-            state.toggle_vietnamese_mode();
+            let alt_shift_now = is_shift_vk(vk) && mods.alt && !mods.ctrl && !mods.win;
+            if alt_shift_now {
+                ALT_SHIFT_ARMED.store(true, Ordering::Relaxed);
+            }
+        } else if is_keyup {
+            let triggered_cs = CTRL_SHIFT_ARMED.swap(false, Ordering::Relaxed)
+                && state.is_ctrl_shift_toggle_enabled();
+            let triggered_as = !triggered_cs
+                && is_shift_vk(vk)
+                && ALT_SHIFT_ARMED.swap(false, Ordering::Relaxed)
+                && state.is_alt_shift_toggle_enabled();
+            if triggered_cs || triggered_as {
+                let next_vi = state.toggle_vietnamese_mode();
+                play_switch_sound_async(&state, next_vi);
+            }
         }
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
 
-    // Any non-Ctrl/Shift key immediately disarms `Ctrl + Shift` so `Ctrl+Shift+P/T/Arrow` never toggles IME!
+    // 3b. Smart `Alt + Shift` chord detection (`FEAT-08`)
+    if is_alt_vk(vk) {
+        if is_keydown {
+            if mods.shift && !mods.ctrl && !mods.win {
+                ALT_SHIFT_ARMED.store(true, Ordering::Relaxed);
+            }
+        } else if is_keyup
+            && ALT_SHIFT_ARMED.swap(false, Ordering::Relaxed)
+            && state.is_alt_shift_toggle_enabled()
+        {
+            let next_vi = state.toggle_vietnamese_mode();
+            play_switch_sound_async(&state, next_vi);
+        }
+        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    }
+
+    // Any non-modifier key immediately disarms modifier chords so `Ctrl+Shift+P`/`Alt+Shift+Tab` never toggle IME!
     if is_keydown {
         CTRL_SHIFT_ARMED.store(false, Ordering::Relaxed);
+        ALT_SHIFT_ARMED.store(false, Ordering::Relaxed);
     }
 
     if !is_keydown {
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
 
-    // 4. Global Hotkeys (`Alt + Z` toggle VI/EN, `Ctrl + Shift + Space` AI Inline Bar when enabled)
+    // 4. Global Hotkeys (`Alt + Z` toggle VI/EN, custom AI Bar hotkey, custom Quick Convert Clipboard hotkey)
     // `Alt + Z` (`0x5A`) — mask Alt menu activation (`SC_KEYMENU`) and ignore key auto-repeat!
     if vk == 0x5A
         && mods.alt
@@ -840,24 +1000,39 @@ unsafe extern "system" fn keyboard_hook_proc(
         && !mods.shift
         && state.is_alt_z_toggle_enabled()
     {
+        SWALLOWED_HOTKEY_VK.store(vk, Ordering::Relaxed);
         if !ALT_Z_HELD.swap(true, Ordering::Relaxed) {
             unsafe { send_menu_mask_key() };
-            state.toggle_vietnamese_mode();
+            let next_vi = state.toggle_vietnamese_mode();
+            play_switch_sound_async(&state, next_vi);
         }
         return LRESULT(1);
     }
 
-    // `Ctrl + Shift + Space` (`0x20`) -> Trigger AI Inline Assistant ONCE per press (ignore auto-repeat!)
-    if vk == 0x20
-        && mods.ctrl
-        && mods.shift
-        && !mods.alt
-        && !mods.win
-        && state.is_ai_hotkey_enabled()
-    {
+    // Configurable AI Inline Assistant hotkey (default `Ctrl + Shift + Space`, `FEAT-08`)
+    let ai_hk = state.ai_hotkey();
+    if ai_hk.matches(vk, mods) {
+        SWALLOWED_HOTKEY_VK.store(vk, Ordering::Relaxed);
         if !AI_HOTKEY_HELD.swap(true, Ordering::Relaxed) {
+            if mods.alt {
+                unsafe { send_menu_mask_key() };
+            }
             state.reset_word_buffer();
             state.emit(PlatformEvent::AiAssistantHotkey);
+        }
+        return LRESULT(1);
+    }
+
+    // Configurable Quick Convert Clipboard Charset hotkey (default `Ctrl + Shift + F6`, `FEAT-03`)
+    let qc_hk = state.quick_convert_hotkey();
+    if qc_hk.matches(vk, mods) {
+        SWALLOWED_HOTKEY_VK.store(vk, Ordering::Relaxed);
+        if !QUICK_CONVERT_HELD.swap(true, Ordering::Relaxed) {
+            if mods.alt {
+                unsafe { send_menu_mask_key() };
+            }
+            state.reset_word_buffer();
+            state.emit(PlatformEvent::QuickConvertClipboardRequested);
         }
         return LRESULT(1);
     }
@@ -878,7 +1053,15 @@ unsafe extern "system" fn keyboard_hook_proc(
             state.reset_word_buffer();
             return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         }
-        MappedKey::Backspace => state.process_backspace_locked(),
+        MappedKey::Escape => {
+            if state.is_esc_restore_enabled() {
+                state.restore_raw_word_locked(start_ts)
+            } else {
+                state.reset_word_buffer();
+                return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+            }
+        }
+        MappedKey::Backspace => state.process_backspace_locked(start_ts),
         MappedKey::Char(ch) => {
             // Lock-free atomic check + cached clipboard read (populated off-hook via `WM_CLIPBOARDUPDATE`):
             // 0ms latency, NEVER calls `OpenClipboard` or sleeps inside `WH_KEYBOARD_LL`!
@@ -891,12 +1074,9 @@ unsafe extern "system" fn keyboard_hook_proc(
                 timestamp: chrono::Local::now(),
                 clipboard_text: clip_text,
             };
-            state.process_char_locked(ch, &ctx)
+            state.process_char_locked(ch, &ctx, start_ts)
         }
     };
-
-    let elapsed_us = start_ts.elapsed().as_micros() as u64;
-    state.record_latency_us(elapsed_us);
 
     // 7. Execute OS injection OUTSIDE any Mutex lock!
     match action {
@@ -906,13 +1086,32 @@ unsafe extern "system" fn keyboard_hook_proc(
             insert_text,
             cursor_move_left,
         } => {
+            let auto_focus = state.is_browser_autocomplete_focused();
+            // Offload very large expansions (> 200 chars) off-hook so `WH_KEYBOARD_LL` NEVER exceeds
+            // Windows' 300ms `LowLevelHooksTimeout` (`BUG-13`)!
+            if insert_text.chars().count() > 200 {
+                let _ = thread::Builder::new()
+                    .name("minkey-long-inject".to_string())
+                    .spawn(move || {
+                        let _ = inject_replacement_with_context(
+                            backspace_count,
+                            &insert_text,
+                            cursor_move_left,
+                            injection_mode,
+                            &fg_exe_lower,
+                            auto_focus,
+                        );
+                    });
+                return LRESULT(1);
+            }
+
             let sent_ok = inject_replacement_with_context(
                 backspace_count,
                 &insert_text,
                 cursor_move_left,
                 injection_mode,
                 &fg_exe_lower,
-                state.is_browser_autocomplete_focused(),
+                auto_focus,
             );
             if !sent_ok {
                 // If `SendInput` was blocked (e.g., UIPI mismatch against an elevated window),

@@ -80,16 +80,34 @@ pub fn validate_trusted_update_url(raw_url: &str) -> Result<Url, String> {
         .host_str()
         .ok_or_else(|| "URL tải bản cập nhật thiếu tên miền.".to_string())?
         .to_ascii_lowercase();
-    let trusted = host == "github.com"
-        || host == "objects.githubusercontent.com"
-        || host == "release-assets.githubusercontent.com"
-        || host.ends_with(".githubusercontent.com");
+    if parsed.path().contains('\\') {
+        return Err("Chặn URL tải bản cập nhật chứa ký tự đường dẫn không hợp lệ.".to_string());
+    }
+    let trusted = if host == "github.com" {
+        parsed
+            .path()
+            .to_ascii_lowercase()
+            .starts_with("/pqminh-4/minkey/releases/")
+    } else {
+        host == "objects.githubusercontent.com"
+            || host == "release-assets.githubusercontent.com"
+    };
     if !trusted {
         return Err(format!(
-            "Chặn URL tải bản cập nhật từ máy chủ không tin cậy: '{host}'."
+            "Chặn URL tải bản cập nhật từ máy chủ hoặc kho lưu trữ không tin cậy: '{host}{}'.",
+            parsed.path()
         ));
     }
     Ok(parsed)
+}
+
+pub fn canonical_asset_filename(version: &str, is_portable: bool) -> String {
+    let norm = normalize_version_tag(version);
+    if is_portable {
+        format!("MinKey_{norm}_x64_portable.exe")
+    } else {
+        format!("MinKey_{norm}_x64-setup.exe")
+    }
 }
 
 pub fn normalize_version_tag(raw: &str) -> String {
@@ -138,9 +156,19 @@ pub fn extract_short_summary(release_notes: &str) -> String {
 }
 
 fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 6 {
+            return attempt.error("Chặn chuỗi chuyển hướng quá dài khi tải bản cập nhật.");
+        }
+        match validate_trusted_update_url(attempt.url().as_str()) {
+            Ok(_) => attempt.follow(),
+            Err(err) => attempt.error(err),
+        }
+    });
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(timeout_secs))
+        .redirect(redirect_policy)
         .user_agent(format!("MinKey/{}", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| format!("Không thể khởi tạo kết nối HTTPS: {e}"))
@@ -187,21 +215,25 @@ pub async fn check_for_updates(
         return Ok(None);
     }
 
-    let platform = manifest
-        .platforms
-        .get("windows-x86_64")
-        .or_else(|| manifest.platforms.get("windows-x86_64-nsis"))
-        .ok_or_else(|| "Gói phát hành chưa chứa bản cài đặt Windows x64.".to_string())?;
-
-    validate_trusted_update_url(&platform.url)?;
-
     let portable = is_portable_runtime();
-    let download_url = if portable {
-        let u = format!("{GITHUB_DOWNLOAD_BASE}/v{latest_norm}/MinKey_{latest_norm}_x64_portable.exe");
-        validate_trusted_update_url(&u)?;
-        u
+    let (download_url, signature) = if portable {
+        if let Some(port_plat) = manifest.platforms.get("windows-x86_64-portable") {
+            validate_trusted_update_url(&port_plat.url)?;
+            (port_plat.url.clone(), port_plat.signature.clone())
+        } else {
+            let asset = canonical_asset_filename(&latest_norm, true);
+            let u = format!("{GITHUB_DOWNLOAD_BASE}/v{latest_norm}/{asset}");
+            validate_trusted_update_url(&u)?;
+            (u, None)
+        }
     } else {
-        platform.url.clone()
+        let platform = manifest
+            .platforms
+            .get("windows-x86_64")
+            .or_else(|| manifest.platforms.get("windows-x86_64-nsis"))
+            .ok_or_else(|| "Gói phát hành chưa chứa bản cài đặt Windows x64.".to_string())?;
+        validate_trusted_update_url(&platform.url)?;
+        (platform.url.clone(), platform.signature.clone())
     };
 
     let release_notes = manifest
@@ -215,7 +247,7 @@ pub async fn check_for_updates(
         release_notes,
         published_at: manifest.pub_date,
         download_url,
-        signature: if portable { None } else { platform.signature.clone() },
+        signature,
         releases_page_url: GITHUB_RELEASES_URL.to_string(),
         is_portable: portable,
     }))
@@ -346,12 +378,8 @@ where
         message: Some("Đang xác thực chữ ký mật mã Ed25519...".to_string()),
     });
 
-    let expected_filename = info
-        .download_url
-        .rsplit('/')
-        .next()
-        .unwrap_or("");
-    verify_artifact_ed25519(&buffer, &sig_text, &latest_ver, expected_filename)?;
+    let canonical_filename = canonical_asset_filename(&latest_ver, info.is_portable);
+    verify_artifact_ed25519(&buffer, &sig_text, &latest_ver, &canonical_filename)?;
 
     // 4. Write verified artifact to disk
     if info.is_portable {
@@ -361,9 +389,8 @@ where
             .parent()
             .ok_or_else(|| "Không xác định được thư mục chứa bản Portable.".to_string())?
             .to_path_buf();
-        let asset_name = format!("MinKey_{latest_ver}_x64_portable.exe");
-        let target_exe = parent_dir.join(&asset_name);
-        let staging_exe = parent_dir.join(format!("{asset_name}.downloading"));
+        let target_exe = parent_dir.join(&canonical_filename);
+        let staging_exe = parent_dir.join(format!("{canonical_filename}.downloading"));
         write_file_synced(&staging_exe, &buffer)?;
 
         Ok(StagedUpdate::Portable {
@@ -372,7 +399,17 @@ where
             target_exe,
         })
     } else {
-        let installer_path = std::env::temp_dir().join(format!("MinKey_{latest_ver}_x64-setup.exe"));
+        let staging_dir = update_staging_dir();
+        fs::create_dir_all(&staging_dir).map_err(|e| {
+            format!(
+                "Không thể tạo thư mục lưu tạm bản cập nhật ({}): {e}",
+                staging_dir.display()
+            )
+        })?;
+        let installer_path = staging_dir.join(format!(
+            "MinKey_{latest_ver}_{}_x64-setup.exe",
+            std::process::id()
+        ));
         write_file_synced(&installer_path, &buffer)?;
         Ok(StagedUpdate::Installer { installer_path })
     }
@@ -389,15 +426,90 @@ pub enum StagedUpdate {
     },
 }
 
+fn update_staging_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("MinKey")
+        .join("updates")
+}
+
+/// Removes stale staged NSIS setup executables from previous update sessions (`BUG-26`).
+pub fn cleanup_stale_update_installers() {
+    let dir = update_staging_dir();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if name.starts_with("minkey_") && name.ends_with("_x64-setup.exe") {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn launch_installer_elevated(installer_path: &Path) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::UI::Shell::{SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::PCWSTR;
+
+    let to_wide = |s: &OsStr| -> Vec<u16> { s.encode_wide().chain(std::iter::once(0)).collect() };
+    let verb = to_wide(OsStr::new("runas"));
+    let file = to_wide(installer_path.as_os_str());
+    let params = to_wide(OsStr::new("/S /UPDATE"));
+
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(params.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+
+    // SAFETY: `info` points to null-terminated wide buffers alive for the duration of the call.
+    unsafe { ShellExecuteExW(&mut info) }.map_err(|e| {
+        if e.code().0 as u32 == 0x8007_04C7 {
+            "Bạn đã hủy yêu cầu cấp quyền Administrator (UAC) để cài bản cập nhật.".to_string()
+        } else {
+            format!("Không thể khởi chạy bộ cài đặt cập nhật với quyền Administrator: {e}")
+        }
+    })
+}
+
 /// Launches the already-verified staged update (called ONLY AFTER hooks/tray/mutex are shut down).
 pub fn launch_staged_update(staged: StagedUpdate) -> Result<(), String> {
     match staged {
         StagedUpdate::Installer { installer_path } => {
-            std::process::Command::new(&installer_path)
-                .args(["/S", "/UPDATE"])
-                .spawn()
-                .map_err(|e| format!("Không thể chạy bộ cài đặt cập nhật: {e}"))?;
-            Ok(())
+            if minkey_platform_win::is_running_as_admin() {
+                std::process::Command::new(&installer_path)
+                    .env_remove("ICED_BACKEND")
+                    .args(["/S", "/UPDATE"])
+                    .spawn()
+                    .map_err(|e| format!("Không thể chạy bộ cài đặt cập nhật: {e}"))?;
+                Ok(())
+            } else {
+                #[cfg(windows)]
+                {
+                    launch_installer_elevated(&installer_path)
+                }
+                #[cfg(not(windows))]
+                {
+                    std::process::Command::new(&installer_path)
+                        .env_remove("ICED_BACKEND")
+                        .args(["/S", "/UPDATE"])
+                        .spawn()
+                        .map_err(|e| format!("Không thể chạy bộ cài đặt cập nhật: {e}"))?;
+                    Ok(())
+                }
+            }
         }
         StagedUpdate::Portable {
             current_exe,
@@ -438,6 +550,7 @@ pub fn launch_staged_update(staged: StagedUpdate) -> Result<(), String> {
 
             let my_pid = std::process::id().to_string();
             let spawn_res = std::process::Command::new(&target_exe)
+                .env_remove("ICED_BACKEND")
                 .args([
                     "--relaunch",
                     "--portable-cleanup-old",
@@ -534,19 +647,37 @@ pub fn verify_artifact_ed25519(
     })?;
 
     let expected_norm = normalize_version_tag(expected_version);
+    if expected_norm.is_empty() || expected_filename.trim().is_empty() {
+        return Err("Thiếu thông tin phiên bản hoặc tên tệp chuẩn để đối chiếu chữ ký Ed25519.".to_string());
+    }
+    verify_trusted_comment_binding(signature.trusted_comment(), &expected_norm, expected_filename)?;
+
+    Ok(())
+}
+
+/// Enforces strict AND binding between trusted comment `version:<ver>` and `file:<canonical_name>` (`BUG-01`).
+fn verify_trusted_comment_binding(
+    comment: &str,
+    expected_norm: &str,
+    expected_filename: &str,
+) -> Result<(), String> {
     let expected_ver_field = format!("version:{expected_norm}");
     let expected_file_field = format!("file:{expected_filename}");
-    let comment = signature.trusted_comment();
-    let version_bound = comment.split('\t').any(|field| {
-        field == expected_ver_field
-            || (!expected_filename.is_empty() && field.eq_ignore_ascii_case(&expected_file_field))
-    });
-    if !version_bound {
+    let mut has_version = false;
+    let mut has_file = false;
+    for field in comment.split('\t') {
+        if field == expected_ver_field {
+            has_version = true;
+        }
+        if field.eq_ignore_ascii_case(&expected_file_field) {
+            has_file = true;
+        }
+    }
+    if !(has_version && has_file) {
         return Err(format!(
-            "Chữ ký Ed25519 hợp lệ nhưng không khớp phiên bản v{expected_norm} (chống hạ cấp)."
+            "Chữ ký Ed25519 hợp lệ nhưng không khớp đồng thời phiên bản v{expected_norm} và tệp '{expected_filename}' (chống hạ cấp/hoán đổi)."
         ));
     }
-
     Ok(())
 }
 
@@ -555,7 +686,23 @@ fn paths_equal_case_insensitive(a: &Path, b: &Path) -> bool {
         .eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
-pub fn cleanup_old_portable_exe(old_path_str: &str, _old_pid: Option<u32>) {
+#[cfg(windows)]
+fn wait_for_old_pid_exit(pid: u32) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+
+    // SAFETY: `OpenProcess` with `PROCESS_SYNCHRONIZE` safely waits on process exit up to 5s.
+    unsafe {
+        if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            let _ = WaitForSingleObject(handle, 5_000);
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
+pub fn cleanup_old_portable_exe(old_path_str: &str, old_pid: Option<u32>) {
     let old_path = PathBuf::from(old_path_str);
     let Ok(current_exe) = std::env::current_exe() else {
         return;
@@ -573,10 +720,17 @@ pub fn cleanup_old_portable_exe(old_path_str: &str, _old_pid: Option<u32>) {
         .and_then(|n| n.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if !fname_lower.starts_with("minkey")
+    if fname_lower.is_empty()
         || !(fname_lower.ends_with(".exe") || fname_lower.ends_with(".exe.old"))
     {
         return;
+    }
+
+    if let Some(pid) = old_pid
+        && pid != std::process::id()
+    {
+        #[cfg(windows)]
+        wait_for_old_pid_exit(pid);
     }
 
     for _ in 0..25 {
@@ -617,10 +771,10 @@ mod tests {
     }
 
     #[test]
-    fn test_trusted_update_url_and_sig_rejection() {
+    fn test_trusted_update_url_and_strict_binding() {
         assert!(
             validate_trusted_update_url(
-                "https://github.com/pqminh-4/MinKey/releases/download/v0.5.0/MinKey_0.5.0_x64-setup.exe"
+                "https://github.com/pqminh-4/MinKey/releases/download/v0.6.0/MinKey_0.6.0_x64-setup.exe"
             )
             .is_ok()
         );
@@ -630,11 +784,77 @@ mod tests {
             )
             .is_ok()
         );
-        assert!(validate_trusted_update_url("http://github.com/evil.exe").is_err());
-        assert!(validate_trusted_update_url("https://evil.example/minkey.exe").is_err());
         assert!(
-            verify_artifact_ed25519(b"fake-exe", "not-a-valid-sig", "0.5.0", "MinKey_0.5.0_x64_portable.exe")
-                .is_err()
+            validate_trusted_update_url(
+                "https://release-assets.githubusercontent.com/github-production-release-asset/bar"
+            )
+            .is_ok()
+        );
+        // Reject other GitHub accounts/repos, raw.githubusercontent.com, path traversal, and HTTP (`BUG-01`)
+        assert!(
+            validate_trusted_update_url(
+                "https://github.com/attacker/MinKey/releases/download/v0.6.0/MinKey_0.6.0_x64-setup.exe"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_trusted_update_url(
+                "https://github.com/pqminh-4/MinKey/releases/../../attacker/evil/releases/x.exe"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_trusted_update_url(
+                "https://raw.githubusercontent.com/attacker/repo/main/evil.exe"
+            )
+            .is_err()
+        );
+        assert!(validate_trusted_update_url("http://github.com/pqminh-4/MinKey/releases/x.exe").is_err());
+        assert!(validate_trusted_update_url("https://evil.example/minkey.exe").is_err());
+
+        // Strict AND binding of version AND canonical filename (`BUG-01`)
+        assert_eq!(
+            canonical_asset_filename("v0.6.0", false),
+            "MinKey_0.6.0_x64-setup.exe"
+        );
+        assert_eq!(
+            canonical_asset_filename("v0.6.0", true),
+            "MinKey_0.6.0_x64_portable.exe"
+        );
+        assert!(
+            verify_trusted_comment_binding(
+                "timestamp:1796988469\tfile:MinKey_0.6.0_x64-setup.exe\tversion:0.6.0",
+                "0.6.0",
+                "MinKey_0.6.0_x64-setup.exe"
+            )
+            .is_ok()
+        );
+        // Must REJECT when version matches but file is swapped (installer vs portable)
+        assert!(
+            verify_trusted_comment_binding(
+                "timestamp:1796988469\tfile:MinKey_0.6.0_x64_portable.exe\tversion:0.6.0",
+                "0.6.0",
+                "MinKey_0.6.0_x64-setup.exe"
+            )
+            .is_err()
+        );
+        // Must REJECT when file matches but version mismatches
+        assert!(
+            verify_trusted_comment_binding(
+                "timestamp:1796988469\tfile:MinKey_0.6.0_x64-setup.exe\tversion:0.5.1",
+                "0.6.0",
+                "MinKey_0.6.0_x64-setup.exe"
+            )
+            .is_err()
+        );
+        assert!(
+            verify_artifact_ed25519(
+                b"fake-exe",
+                "not-a-valid-sig",
+                "0.6.0",
+                "MinKey_0.6.0_x64_portable.exe"
+            )
+            .is_err()
         );
     }
 }

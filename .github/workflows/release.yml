@@ -17,7 +17,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Setup Node.js (for Ed25519 signing CLI)
+      - name: Setup Node.js (for pinned Ed25519 signing CLI)
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
@@ -55,11 +55,9 @@ jobs:
       - name: Build 100% Native Rust Release Binary
         run: cargo build --release -p minkey-desktop
 
-      - name: Package NSIS Installer, Portable .exe, Ed25519 Signatures & latest.json
+      # Isolated packaging step with ZERO signing secrets exposed to Chocolatey/NSIS (`BUG-10`).
+      - name: Package 64-bit NSIS Installer & Portable .exe
         shell: pwsh
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           $ErrorActionPreference = "Stop"
           $ver = "${{ steps.ver.outputs.version }}"
@@ -70,7 +68,7 @@ jobs:
           $portable = Join-Path $outDir "MinKey_${ver}_x64_portable.exe"
           Copy-Item "target/release/minkey-app.exe" $portable -Force
 
-          # 2. Install NSIS if not preinstalled on windows-latest, then build perMachine installer
+          # 2. Locate or install NSIS, then build 64-bit perMachine installer
           $nsisExe = (Get-Command makensis -ErrorAction SilentlyContinue)?.Source
           if (-not $nsisExe -and (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
             $nsisExe = "C:\Program Files (x86)\NSIS\makensis.exe"
@@ -89,11 +87,56 @@ jobs:
           & $nsisExe "/DAPP_VERSION=$ver" "/DBIN_PATH=$binPath" "/DOUT_FILE=$setup" "packaging/installer.nsi"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          # 3. Sign both NSIS installer and Portable binary with existing Ed25519 signing key + version binding
-          #    (100% compatible with both MinKey v0.4.x Tauri updater and MinKey v0.5+ pure-Rust updater!)
-          npx --yes @tauri-apps/cli@2 signer sign $setup --app-version $ver
+      # End-to-end 64-bit NSIS silent install & uninstall smoke test (ZERO secrets in env).
+      - name: Smoke-Test 64-bit NSIS Silent Install & Uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ steps.ver.outputs.version }}"
+          $setup = Join-Path (Get-Location) "dist-release\MinKey_${ver}_x64-setup.exe"
+          $installDir = "C:\Program Files\MinKey"
+          $uninstKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MinKey"
+
+          $proc = Start-Process -FilePath $setup -ArgumentList "/S" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "Silent NSIS install failed with code $($proc.ExitCode)" }
+          if (-not (Test-Path (Join-Path $installDir "minkey-app.exe"))) {
+            throw "Expected installed binary missing at $installDir\minkey-app.exe"
+          }
+          if (-not (Test-Path $uninstKey)) {
+            throw "Expected native 64-bit Uninstall registry key missing at $uninstKey"
+          }
+          $running = Get-Process -Name "minkey-app" -ErrorAction SilentlyContinue
+          if ($running) {
+            throw "Silent install without /UPDATE must not launch minkey-app.exe"
+          }
+
+          $uproc = Start-Process -FilePath (Join-Path $installDir "uninstall.exe") -ArgumentList "/S" -Wait -PassThru
+          if ($uproc.ExitCode -ne 0) { throw "Silent NSIS uninstall failed with code $($uproc.ExitCode)" }
+          Start-Sleep -Seconds 2
+          if (Test-Path (Join-Path $installDir "minkey-app.exe")) {
+            throw "Installed binary was not removed by uninstaller"
+          }
+          if (Test-Path $uninstKey) {
+            throw "64-bit Uninstall registry key was not removed by uninstaller"
+          }
+          Write-Host "64-bit NSIS silent install/uninstall smoke test PASSED!" -ForegroundColor Green
+
+      # Dedicated signing step with pinned CLI version — ONLY step receiving signing private key (`BUG-10`, `FEAT-14`).
+      - name: Sign Artifacts (Ed25519) & Generate latest.json + SHA256SUMS.txt
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ steps.ver.outputs.version }}"
+          $outDir = Join-Path (Get-Location) "dist-release"
+          $setup = Join-Path $outDir "MinKey_${ver}_x64-setup.exe"
+          $portable = Join-Path $outDir "MinKey_${ver}_x64_portable.exe"
+
+          npx --yes @tauri-apps/cli@2.13.0 signer sign $setup --app-version $ver
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npx --yes @tauri-apps/cli@2 signer sign $portable --app-version $ver
+          npx --yes @tauri-apps/cli@2.13.0 signer sign $portable --app-version $ver
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $setupSigPath = "${setup}.sig"
@@ -102,26 +145,32 @@ jobs:
             throw "Expected Ed25519 .sig files were not produced"
           }
           $setupSigContent = (Get-Content $setupSigPath -Raw -Encoding UTF8).Trim()
+          $portableSigContent = (Get-Content $portableSigPath -Raw -Encoding UTF8).Trim()
 
-          # 4. Build latest.json manifest (single-quoted here-string preserves Markdown backticks cleanly!)
           $notesTemplate = @'
           ## MinKey v__VERSION__ (by Quốc Minh)
 
-          - **Nâng cấp Giao diện 100% Native Rust lên chuẩn *Liquid Glass Studio* (Apple Liquid Glass / VisionOS — Không WebView2)**:
-            - **Hệ thống Kính mờ Quang học đa tầng**: Nền khí quyển xanh lam – xanh ngọc sương mờ (*Atmospheric Light-Field Backdrop*, dither 2×2 chống banding), viền kính khúc xạ sáng cạnh trên (*Top-Lit Fresnel Rim*) và quầng sáng **GPU Gaussian SDF Blur** mượt mà quanh quả cầu kính `VI/EN` trong suốt cùng 4 thẻ tính năng có màu riêng (*Smart English* Cyan · *Theo ứng dụng* Violet · *Caret HUD* Emerald · *Chế độ Game* Slate).
-            - **Thanh điều hướng kính mờ nổi bên trái (*Floating Left Frosted Glass Rail*)**: Bố cục `900×556` thoáng đãng, Hero 1 dòng ngang gọn gàng (`Telex | VNI | VIQR | Tuỳ chỉnh`) và ô **Thử gõ trực tiếp** không khung hộp ngay trên mặt kính cùng dãy thẻ âm tiết tinh gọn (`t · iê · ng · Sắc`).
-            - Hỗ trợ đầy đủ **Tối (*Liquid Glass Cobalt*)**, **Sáng (*Liquid Glass Glacial*)** và **5 màu nhấn Accent** (*Sapphire, Indigo, Emerald, Amber, Rose*) đồng bộ cả cửa sổ nổi AI Command Bar và Floating Caret HUD.
-          - **Hiệu năng 3 mức (`Tự động` / `Đẹp đầy đủ GPU` / `Siêu nhẹ CPU`)**:
-            - Chế độ **Đẹp đầy đủ (`wgpu` DX12/DX11)** dựng đầy đủ quầng sáng Gaussian SDF & bóng đổ kính mượt mà.
-            - Chế độ **Siêu nhẹ (`tiny-skia` CPU · 0 MB VRAM)** chỉ tiêu tốn **~12.9 MB Private RAM**, giữ nguyên vẻ đẹp Liquid Glass mượt mà trên mọi máy cấu hình yếu & Windows 10/RDP.
-          - **Tự động cập nhật OTA thuần Rust xác thực chữ ký Ed25519**:
-            - Cả bản Cài đặt NSIS (`perMachine`) lẫn bản Portable 1 file đều tự cập nhật an toàn có xác thực chữ ký mật mã **Ed25519** + chống hạ cấp phiên bản.
+          - **Nâng cấp Lõi Gõ Tiếng Việt & Tiện ích IME (Tầng A + B)**:
+            - **Phím `Esc` khôi phục từ gốc & `Backspace` hoàn tác gõ tắt 1 nhịp**: Trả tức thì về từ tiếng Anh gốc khi gõ nhầm và hoàn tác snippet vừa bung ngay bằng Backspace.
+            - **Bảo vệ URL / Email / Biến Code & Từ điển ngoại lệ cá nhân**: Tự động giữ nguyên `.vn`, email, `snake_case` và cho phép thêm từ điển Tiếng Anh / Tiếng Việt tuỳ chỉnh + **Tự viết hoa đầu câu** (`Auto-Capitalize`).
+            - **Chuyển mã nhanh Clipboard toàn cục (`Ctrl+Shift+F6`) & Tự nhận diện bảng mã (`detect_charset`)**: Tự phân biệt Unicode, VNI Windows, TCVN3 (ABC), CP1258; hỗ trợ kéo-thả tệp `.txt` UniKey (UTF-8 & UTF-16) và biến động `{{weekday}}`.
+            - **System Tray mở rộng + Dark Mode menu Windows 11**: Đổi nhanh Kiểu gõ, Bảng mã, Quy tắc đặt dấu, Hồ sơ, Gõ tắt, Quy tắc ứng dụng đang mở và Kiểm tra cập nhật trực tiếp từ khay hệ thống.
+          - **Trải nghiệm AI Pro, Giao diện & Hệ thống Windows 11**:
+            - **AI Command Bar Streaming thời gian thực**: Hiển thị chữ chảy trực tiếp cho Gemini / OpenAI / Ollama, hỗ trợ Huỷ/Thử lại, Lịch sử 10 lần gần nhất, Preset tuỳ chỉnh, lưu cấu hình riêng từng Provider và tự quét model Ollama cục bộ (`/api/tags`).
+            - **Giao diện Theo Windows (`System` Theme) & Chuẩn tương phản WCAG AA**: Tự đồng bộ Sáng/Tối theo Windows 11, ô nhập đa dòng (`text_editor`), toàn bộ 7 provider trên AI Bar và Floating Toast không che nút cửa sổ.
+            - **Smart Per-App nâng cao & Caret UI Automation**: Nhận diện chính xác ứng dụng UWP (`ApplicationFrameHost`), chọn `.exe`, ghi đè Bảng mã / Kiểu gõ / Gõ tắt riêng từng ứng dụng và định vị con trỏ qua UI Automation (`IUIAutomationTextPattern2`) cho VS Code / Win11 Notepad / Discord.
+            - **Portable Local Config, Thống kê & Nhật ký Chẩn đoán**: Tùy chọn lưu cấu hình cạnh `.exe` cho bản Portable, thống kê gõ phím, trình xem & xuất báo cáo chẩn đoán kèm tự động fallback `wgpu` → `tiny-skia` an toàn.
+          - **Bảo mật & Đóng gói 64-bit chuẩn Production**:
+            - Siết chặt xác thực OTA **Ed25519** (ràng buộc đồng thời `version` & tên tệp chuẩn, chặn redirect ra ngoài kho lưu trữ chính chủ, hỗ trợ nâng quyền UAC từ Standard User & manifest `windows-x86_64-portable`).
+            - Hạ quyền bắt buộc xuống **Standard User** (COM `IShellWindows` + `CreateProcessWithTokenW` tách môi trường sạch) cho trình duyệt, Terminal OAuth và tiến trình AI CLI khi MinKey chạy quyền Administrator.
+            - Bộ cài đặt NSIS **64-bit chuẩn (`SetRegView 64` + `SetShellVarContext all`)**, tôn trọng bảo mật Clipboard của trình quản lý mật khẩu và kiểm thử cài đặt/gỡ cài đặt tự động trên CI.
           '@
           $notes = $notesTemplate.Replace('__VERSION__', $ver)
 
           $repo = $env:GITHUB_REPOSITORY
           $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
           $setupUrl = "https://github.com/$repo/releases/download/v$ver/MinKey_${ver}_x64-setup.exe"
+          $portableUrl = "https://github.com/$repo/releases/download/v$ver/MinKey_${ver}_x64_portable.exe"
           $manifestObj = [ordered]@{
             version   = $ver
             notes     = $notes
@@ -135,13 +184,16 @@ jobs:
                 signature = $setupSigContent
                 url       = $setupUrl
               }
+              "windows-x86_64-portable" = [ordered]@{
+                signature = $portableSigContent
+                url       = $portableUrl
+              }
             }
           }
           $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
           $latestJsonPath = Join-Path $outDir "latest.json"
           [System.IO.File]::WriteAllText($latestJsonPath, ($manifestObj | ConvertTo-Json -Depth 6), $utf8NoBom)
 
-          # 5. Generate SHA256SUMS.txt
           $hashTargets = @($setup, $setupSigPath, $portable, $portableSigPath)
           $lines = New-Object System.Collections.Generic.List[string]
           foreach ($item in $hashTargets) {
@@ -156,8 +208,8 @@ jobs:
           $footerTemplate = @'
 
           ### Tải xuống thủ công (Windows 10 / 11 x64)
-          - **`MinKey___VERSION___x64-setup.exe`** — Bộ cài đặt NSIS (`perMachine`, **Khuyên dùng nhất**)
-          - **`MinKey___VERSION___x64_portable.exe`** — Bản chạy độc lập 1 file (kèm chữ ký `.sig` hỗ trợ tự cập nhật)
+          - **`MinKey___VERSION___x64-setup.exe`** — Bộ cài đặt NSIS 64-bit (`perMachine`, **Khuyên dùng nhất**)
+          - **`MinKey___VERSION___x64_portable.exe`** — Bản chạy độc lập 1 file (hỗ trợ lưu cấu hình cạnh `.exe` & tự cập nhật Ed25519)
           - **`SHA256SUMS.txt`** — Mã băm SHA-256 kiểm chứng toàn vẹn tệp tải về
           '@
           $fullNotes = $notes + "`n" + $footerTemplate.Replace('__VERSION__', $ver)
@@ -173,6 +225,7 @@ jobs:
           $tag = "v$ver"
           $outDir = Join-Path (Get-Location) "dist-release"
           $notesFile = Join-Path $outDir "RELEASE_NOTES.md"
+          $title = "MinKey $tag — 100% Native Rust Vietnamese IME (by Quốc Minh)"
           $assets = @(
             (Join-Path $outDir "MinKey_${ver}_x64-setup.exe"),
             (Join-Path $outDir "MinKey_${ver}_x64-setup.exe.sig"),
@@ -182,12 +235,24 @@ jobs:
             (Join-Path $outDir "SHA256SUMS.txt")
           )
 
-          # Create as draft first, upload every asset & signature, then atomically publish as Latest
-          gh release create $tag $assets `
-            --draft `
-            --title "MinKey $tag — 100% Native Rust Vietnamese IME (by Quốc Minh)" `
-            --notes-file $notesFile
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Idempotent handling for `workflow_dispatch` re-runs (`BUG-38`)
+          $ErrorActionPreference = "Continue"
+          gh release view $tag *> $null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = "Stop"
 
-          gh release edit $tag --draft=false --latest
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($releaseExists) {
+            gh release upload $tag $assets --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit $tag --title $title --notes-file $notesFile --draft=false --latest
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            gh release create $tag $assets `
+              --draft `
+              --title $title `
+              --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            gh release edit $tag --draft=false --latest
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

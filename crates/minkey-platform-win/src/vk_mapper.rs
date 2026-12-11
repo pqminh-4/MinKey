@@ -13,6 +13,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 pub enum MappedKey {
     Char(char),
     Backspace,
+    /// `Esc` key — may restore the current Vietnamese word back to raw ASCII (`FEAT-01`),
+    /// otherwise passes straight through to the OS.
+    Escape,
     NavigationOrReset,
     Modifier,
     Ignore,
@@ -91,9 +94,12 @@ pub fn map_virtual_key(vk_code: u32, mods: ModifierSnapshot) -> MappedKey {
         return MappedKey::Modifier;
     }
 
-    // 2. Backspace
+    // 2. Backspace & Escape
     if vk == VK_BACK {
         return MappedKey::Backspace;
+    }
+    if vk == VK_ESCAPE {
+        return MappedKey::Escape;
     }
 
     // 3. Navigation, editing & function keys that move the caret or break typing flow
@@ -109,7 +115,6 @@ pub fn map_virtual_key(vk_code: u32, mods: ModifierSnapshot) -> MappedKey {
             | VK_NEXT
             | VK_DELETE
             | VK_INSERT
-            | VK_ESCAPE
             | VK_CLEAR
             | VK_APPS
             | VK_PACKET
@@ -160,7 +165,14 @@ pub fn map_virtual_key(vk_code: u32, mods: ModifierSnapshot) -> MappedKey {
 
     match vk {
         VK_SPACE => MappedKey::Char(' '),
-        VK_RETURN => MappedKey::Char('\n'),
+        // `Shift + Enter` inserts a soft line break in Zalo, Discord, Slack, Teams — NEVER inject plain `VK_RETURN`!
+        VK_RETURN => {
+            if mods.shift {
+                MappedKey::NavigationOrReset
+            } else {
+                MappedKey::Char('\n')
+            }
+        }
         VK_TAB => {
             if mods.shift {
                 MappedKey::NavigationOrReset
@@ -168,11 +180,8 @@ pub fn map_virtual_key(vk_code: u32, mods: ModifierSnapshot) -> MappedKey {
                 MappedKey::Char('\t')
             }
         }
-        VK_MULTIPLY => MappedKey::Char('*'),
-        VK_ADD => MappedKey::Char('+'),
-        VK_SUBTRACT => MappedKey::Char('-'),
-        VK_DECIMAL => MappedKey::Char('.'),
-        VK_DIVIDE => MappedKey::Char('/'),
+        // Numpad math operators should never trigger VIQR diacritics (`+`/`*`/`.`) or snippet expansions!
+        VK_MULTIPLY | VK_ADD | VK_SUBTRACT | VK_DECIMAL | VK_DIVIDE => MappedKey::NavigationOrReset,
         VK_OEM_1 => MappedKey::Char(if mods.shift { ':' } else { ';' }),
         VK_OEM_PLUS => MappedKey::Char(if mods.shift { '+' } else { '=' }),
         VK_OEM_COMMA => MappedKey::Char(if mods.shift { '<' } else { ',' }),
@@ -185,5 +194,35 @@ pub fn map_virtual_key(vk_code: u32, mods: ModifierSnapshot) -> MappedKey {
         VK_OEM_6 => MappedKey::Char(if mods.shift { '}' } else { ']' }),
         VK_OEM_7 => MappedKey::Char(if mods.shift { '"' } else { '\'' }),
         _ => MappedKey::Ignore,
+    }
+}
+
+pub fn is_alt_vk(vk: u32) -> bool {
+    vk == u32::from(VK_MENU.0) || vk == u32::from(VK_LMENU.0) || vk == u32::from(VK_RMENU.0)
+}
+
+/// Formats a Win32 Virtual-Key code into a human-readable UI keycap label (e.g. `Space`, `F6`, `Z`, `` ` ``).
+pub fn vk_to_label(vk: u32) -> String {
+    match vk {
+        0 => String::new(),
+        0x20 => "Space".to_string(),
+        0x09 => "Tab".to_string(),
+        0x0D => "Enter".to_string(),
+        0x1B => "Esc".to_string(),
+        0x30..=0x39 => ((vk as u8) as char).to_string(),
+        0x41..=0x5A => ((vk as u8) as char).to_string(),
+        0x70..=0x87 => format!("F{}", vk - 0x70 + 1),
+        0xC0 => "`".to_string(),
+        0xBA => ";".to_string(),
+        0xBB => "=".to_string(),
+        0xBC => ",".to_string(),
+        0xBD => "-".to_string(),
+        0xBE => ".".to_string(),
+        0xBF => "/".to_string(),
+        0xDB => "[".to_string(),
+        0xDC => "\\".to_string(),
+        0xDD => "]".to_string(),
+        0xDE => "'".to_string(),
+        other => format!("VK_{other:02X}"),
     }
 }

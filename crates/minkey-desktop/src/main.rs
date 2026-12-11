@@ -2,6 +2,7 @@
 
 mod app;
 mod config_store;
+mod diagnostics;
 mod icons;
 mod theme;
 mod updater;
@@ -16,14 +17,14 @@ use iced::Font;
 use minkey_platform_win::{
     PlatformService, SharedState, SingleInstanceGuard, accent_name_to_id,
     can_use_elevated_auto_start, detect_hardware_profile, disable_windows_restart_manager,
-    is_running_as_admin, reconcile_auto_start_silent, request_relaunch_as_admin_with_args,
-    resolve_effective_performance_mode, signal_existing_instance_open_dashboard,
-    try_handle_autostart_helper_cli,
+    is_running_as_admin, query_windows_apps_use_light_theme, reconcile_auto_start_silent,
+    request_relaunch_as_admin_with_args, resolve_effective_performance_mode,
+    signal_existing_instance_open_dashboard, try_handle_autostart_helper_cli,
 };
 
 use crate::app::{DaemonBootBridge, MinKeyApp, install_runtime_bridge};
-use crate::config_store::PersistentStore;
-use crate::updater::cleanup_old_portable_exe;
+use crate::config_store::{PersistentStore, resolve_is_dark_theme};
+use crate::updater::{cleanup_old_portable_exe, cleanup_stale_update_installers};
 
 fn extract_arg_value(args: &[String], flag: &str) -> Option<String> {
     args.windows(2)
@@ -32,6 +33,7 @@ fn extract_arg_value(args: &[String], flag: &str) -> Option<String> {
 }
 
 fn main() {
+    diagnostics::install_panic_hook();
     let args: Vec<String> = std::env::args().collect();
 
     // 0. Elevated self-helper mode (`--apply-autostart-task` / `--remove-autostart-task`)
@@ -65,6 +67,7 @@ fn main() {
         store.performance_mode = "lite".to_string();
     } else if force_quality_cli {
         store.performance_mode = "quality".to_string();
+        diagnostics::clear_gpu_fallback_flag();
     }
 
     // 2. Auto-elevate on cold manual launch when installed in Program Files and `auto_elevate_admin` is enabled
@@ -77,6 +80,12 @@ fn main() {
         let mut extra: Vec<&str> = Vec::new();
         if cli_minimized {
             extra.push("--minimized");
+        }
+        // Forward explicit renderer flags across UAC elevation (`BUG-35`)
+        if force_lite_cli {
+            extra.push("--lite");
+        } else if force_quality_cli {
+            extra.push("--quality");
         }
         if request_relaunch_as_admin_with_args(&extra).is_ok() {
             return;
@@ -94,12 +103,24 @@ fn main() {
         Some(guard)
     };
 
-    // Clean up replaced old Portable `.exe` in the background once we hold SingleInstanceGuard
+    diagnostics::log_line(
+        "INFO",
+        &format!(
+            "MinKey v{} starting (admin={}, portable={}, minimized={})",
+            env!("CARGO_PKG_VERSION"),
+            is_running_as_admin(),
+            updater::is_portable_runtime(),
+            cli_minimized
+        ),
+    );
+
+    // Clean up replaced old Portable `.exe` and stale staged NSIS installers in the background
     if let Some(old_path) = portable_cleanup_old {
         thread::spawn(move || {
             cleanup_old_portable_exe(&old_path, portable_old_pid);
         });
     }
+    thread::spawn(cleanup_stale_update_installers);
 
     // 3. Reconcile Windows auto-start state quietly (unless running in capture preview mode)
     if capture_preview_dir.is_none() {
@@ -114,13 +135,20 @@ fn main() {
     // 4. Detect hardware profile & select optimal native renderer (`wgpu` GPU vs `tiny-skia` CPU 0 MB VRAM)
     let hw_profile = detect_hardware_profile();
     let effective_perf = resolve_effective_performance_mode(&store.performance_mode, &hw_profile);
-    let is_lite = effective_perf == "lite";
+    let gpu_fallback_active = !force_quality_cli && diagnostics::check_and_record_gpu_crash_fallback();
+    let is_lite = effective_perf == "lite" || gpu_fallback_active;
 
     // SAFETY: called strictly on the main thread BEFORE launching any Iced worker threads or tokio runtimes.
-    if is_lite && std::env::var_os("ICED_BACKEND").is_none() {
+    // Explicitly remove inherited `ICED_BACKEND=tiny-skia` when switching Lite -> Quality (`BUG-03`)!
+    if is_lite {
         unsafe {
             std::env::set_var("ICED_BACKEND", "tiny-skia");
         }
+    } else {
+        unsafe {
+            std::env::remove_var("ICED_BACKEND");
+        }
+        diagnostics::mark_wgpu_boot_starting();
     }
 
     // 5. Initialize SharedState & start background Win32 PlatformService (`WH_KEYBOARD_LL`, AppWatcher, HUD, System Tray)
@@ -131,11 +159,9 @@ fn main() {
     ));
     shared.set_snippets(initial_profile.snippets);
     shared.set_ai_hotkey_enabled(initial_profile.ai.enabled);
-    shared.set_hud_visual_prefs(
-        is_lite,
-        store.ui_theme == "light",
-        accent_name_to_id(&store.ui_accent),
-    );
+    let win_uses_light = query_windows_apps_use_light_theme();
+    let is_dark = resolve_is_dark_theme(&store.ui_theme, win_uses_light);
+    shared.set_hud_visual_prefs(is_lite, !is_dark, accent_name_to_id(&store.ui_accent));
 
     let (tx, rx) = mpsc::channel();
     shared.subscribe(tx);
@@ -184,6 +210,14 @@ fn main() {
     }
 
     if let Err(err) = run_res {
-        eprintln!("[MinKey] Native UI daemon exited with error: {err}");
+        let msg = format!(
+            "MinKey gặp lỗi khởi tạo giao diện đồ hoạ ({err}).\n\nNếu sự cố xảy ra do driver GPU, hãy mở lại MinKey — ứng dụng sẽ tự chuyển sang chế độ Siêu nhẹ (tiny-skia CPU) an toàn.\nNhật ký lỗi: {}",
+            diagnostics::log_file_path().display()
+        );
+        diagnostics::log_line("ERROR", &format!("Native UI daemon exited with error: {err}"));
+        eprintln!("[MinKey] {msg}");
+        diagnostics::show_fatal_error_dialog("MinKey — Lỗi giao diện", &msg);
+    } else {
+        diagnostics::mark_wgpu_boot_succeeded();
     }
 }

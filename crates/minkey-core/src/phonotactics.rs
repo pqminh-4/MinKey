@@ -39,7 +39,8 @@ pub fn validate_in_progress(
     let vowel_slice = &letters[spans.vowel_start..spans.vowel_end];
     let coda_slice = &letters[spans.vowel_end..];
 
-    // Special chat abbreviation allowance: `đ` followed purely by consonants (`đc`, `đt`, `đk`, `đh`, `đv`)
+    // Special chat abbreviation allowance: `đ` alone (while typing) or 2-letter chat abbreviations
+    // (`đc`, `đt`, `đk`, `đh`, `đv`, `đn`, `đg`) — rejects unbounded junk like `đr`, `đns`, `đxyz`!
     if vowel_slice.is_empty()
         && matches!(
             initial_slice.first(),
@@ -50,7 +51,16 @@ pub fn validate_in_progress(
             })
         )
     {
-        return ValidationStatus::Valid;
+        if letters.len() == 1
+            || (letters.len() == 2
+                && matches!(
+                    letters[1].toneless_lower_char(),
+                    'c' | 't' | 'k' | 'h' | 'v' | 'n' | 'g'
+                ))
+        {
+            return ValidationStatus::Valid;
+        }
+        return ValidationStatus::Invalid("invalid_d_stroke_consonant_cluster");
     }
 
     // 2. Validate initial consonant or consonant cluster
@@ -81,17 +91,17 @@ pub fn validate_in_progress(
             return ValidationStatus::Invalid("c_before_front_vowel");
         }
     }
-    // - `g` never precedes `e`, `ê` (Vietnamese uses `gh` instead; `gi` is allowed)
+    // - `g` never precedes `e`, `ê`, `y` (Vietnamese uses `gh` before `e/ê`; `gi` is allowed)
     if initial_str == "g" && !vowel_slice.is_empty() {
         let first_v = vowel_slice[0].toneless_lower_char();
-        if matches!(first_v, 'e' | 'ê') {
-            return ValidationStatus::Invalid("g_before_e");
+        if matches!(first_v, 'e' | 'ê' | 'y') {
+            return ValidationStatus::Invalid("g_before_e_or_y");
         }
     }
-    // - `ng` never precedes `e`, `ê`, `i` (Vietnamese uses `ngh` instead)
+    // - `ng` never precedes `e`, `ê`, `i`, `y` (Vietnamese uses `ngh` instead)
     if initial_str == "ng" && !vowel_slice.is_empty() {
         let first_v = vowel_slice[0].toneless_lower_char();
-        if matches!(first_v, 'e' | 'ê' | 'i') {
+        if matches!(first_v, 'e' | 'ê' | 'i' | 'y') {
             return ValidationStatus::Invalid("ng_before_front_vowel");
         }
     }
@@ -124,7 +134,7 @@ pub fn validate_in_progress(
                 return ValidationStatus::Invalid("invalid_coda_consonant");
             }
 
-            if !can_vowel_take_coda_in_progress(&vowel_str, &coda_str) {
+            if !can_vowel_take_coda_in_progress(&initial_str, &vowel_str, &coda_str) {
                 return ValidationStatus::Invalid("vowel_cannot_take_coda");
             }
 
@@ -158,8 +168,10 @@ pub fn validate_complete_word(
         return in_prog;
     }
 
-    // Check if any Vietnamese transformation was actually applied
+    // Check if any Vietnamese transformation (diacritic, tone, `đ`, standalone `w`, or shorthand expansion) was applied
+    let letters_lower: String = letters.iter().map(|l| l.toneless_lower_char()).collect();
     let has_any_vn_transform = active_tone != Tone::Ngang
+        || letters_lower != raw_ascii_lower
         || letters.iter().any(|l| match *l {
             VnLetter::Vowel {
                 from_standalone_w, ..
@@ -211,8 +223,13 @@ pub fn validate_complete_word(
     let coda_str: String = coda_slice.iter().map(|l| l.toneless_lower_char()).collect();
 
     // Complete coda check (`c` and `n` are valid, `ch`, `ng`, `nh`, `m`, `p`, `t` are valid)
-    if !coda_str.is_empty() && !is_valid_complete_coda(&coda_str) {
-        return ValidationStatus::Invalid("incomplete_coda");
+    if !coda_str.is_empty() {
+        if !is_valid_complete_coda(&coda_str) {
+            return ValidationStatus::Invalid("incomplete_coda");
+        }
+        if !can_vowel_take_coda_complete(&initial_str, &vowel_str, &coda_str) {
+            return ValidationStatus::Invalid("invalid_vowel_coda_combination");
+        }
     }
 
     // Complete vowel nucleus check (rejects unfinished transient pairs like bare `ie`, `ue`, `eu`, `uo`)
@@ -220,11 +237,14 @@ pub fn validate_complete_word(
         return ValidationStatus::Invalid("incomplete_or_invalid_vowel_nucleus");
     }
 
-    // Short vowel `ă` / `oă` cannot end an open syllable (except bare toneless `"ă"`):
-    // restores English `raw`, `law`, `saw`, `draw`, `AWS`, `laws`, `raws`, `saws` on Space.
+    // Short vowels `ă` / `oă` cannot end an open syllable (except bare toneless `"ă"`):
+    // restores English `raw`, `law`, `saw`, `draw`, `AWS`, `laws`.
+    // Short vowels `â` / `uâ` cannot end a toned or 3+ letter open syllable (`SaaS`, `PaaS`, `BaaS`).
     if coda_str.is_empty()
-        && matches!(vowel_str.as_str(), "ă" | "oă")
-        && (letters.len() > 1 || active_tone != Tone::Ngang)
+        && ((matches!(vowel_str.as_str(), "ă" | "oă")
+            && (letters.len() > 1 || active_tone != Tone::Ngang))
+            || (matches!(vowel_str.as_str(), "â" | "uâ")
+                && (active_tone != Tone::Ngang || letters.len() > 2)))
     {
         return ValidationStatus::Invalid("open_short_vowel");
     }
@@ -321,17 +341,58 @@ fn is_stop_coda(coda: &str) -> bool {
     matches!(coda, "c" | "ch" | "p" | "t")
 }
 
-fn can_vowel_take_coda_in_progress(vowel_str: &str, coda_str: &str) -> bool {
+fn can_vowel_take_coda_in_progress(initial_str: &str, vowel_str: &str, coda_str: &str) -> bool {
     // Any diphthong/triphthong already ending in semi-vowel `i, y, u, o` (except `uy` and `oo`)
     // or open `ia`, `ưa` can NEVER take a consonant coda!
     match vowel_str {
         "ai" | "ao" | "au" | "ay" | "âu" | "ây" | "eo" | "eu" | "êu" | "ia" | "iu" | "oi"
         | "ôi" | "ơi" | "ui" | "ưi" | "ưa" | "ưu" | "ieu" | "iêu" | "yeu" | "yêu" | "oai"
         | "oay" | "oao" | "oeo" | "uay" | "uây" | "uoi" | "uôi" | "uơi" | "ươi" | "uou"
-        | "ưou" | "ươu" | "uya" | "uyu" => false,
-        "oo" => matches!(coda_str, "c" | "n" | "ng"),
-        _ => true,
+        | "ưou" | "ươu" | "uya" | "uyu" => return false,
+        "oo" => return matches!(coda_str, "c" | "n" | "ng"),
+        _ => {}
     }
+
+    // `gi` + `ê` represents the diphthong `iê` (`giếng`, `giềng`, `giếc`), so `ng` / `c` ARE valid!
+    let is_gi_ie = initial_str == "gi" && vowel_str == "ê";
+
+    // Velar `ng` cannot follow front/palatal vowels `i, y, ê, uy, ơ, oe, uê` (catches `things`, `rings`, `kings`)
+    if !is_gi_ie
+        && coda_str == "ng"
+        && matches!(vowel_str, "i" | "y" | "ê" | "uy" | "ơ" | "oe" | "uê")
+    {
+        return false;
+    }
+
+    // Palatal `ch` / `nh` can only follow `a, ê, i, y, oa, uê, uy` (plus transient `e`/`oe` in-progress
+    // so free-tone typing like `benhej` -> `bệnh` and `cheches` -> `chếch` still succeeds!)
+    if matches!(coda_str, "ch" | "nh")
+        && !matches!(vowel_str, "a" | "e" | "ê" | "i" | "y" | "oa" | "oe" | "uê" | "uy")
+    {
+        return false;
+    }
+
+    true
+}
+
+fn can_vowel_take_coda_complete(initial_str: &str, vowel_str: &str, coda_str: &str) -> bool {
+    if !can_vowel_take_coda_in_progress(initial_str, vowel_str, coda_str) {
+        return false;
+    }
+    let is_gi_ie = initial_str == "gi" && vowel_str == "ê";
+    // Complete syllable restrictions:
+    // - `c` cannot close front vowels `i, y, ê, uy, oe, uê` (Vietnamese uses `ch`: catches `pics`, `mics`, `tics`)
+    if !is_gi_ie
+        && coda_str == "c"
+        && matches!(vowel_str, "i" | "y" | "ê" | "uy" | "oe" | "uê")
+    {
+        return false;
+    }
+    // - `ch` / `nh` cannot close plain `e` / `oe` once complete (Vietnamese uses `êch`/`ênh`: catches `techs`)
+    if matches!(coda_str, "ch" | "nh") && matches!(vowel_str, "e" | "oe") {
+        return false;
+    }
+    true
 }
 
 fn is_common_bare_w_english_word(raw: &str) -> bool {
@@ -339,22 +400,36 @@ fn is_common_bare_w_english_word(raw: &str) -> bool {
         raw,
         "w" | "was"
             | "war"
+            | "wars"
             | "way"
+            | "ways"
             | "wax"
             | "wan"
             | "wad"
+            | "wads"
             | "wag"
+            | "wags"
             | "win"
+            | "wins"
             | "wit"
+            | "wits"
             | "wig"
+            | "wigs"
             | "wet"
+            | "wets"
             | "wed"
+            | "weds"
             | "who"
             | "why"
             | "wow"
+            | "wows"
             | "won"
+            | "wons"
+            | "wom"
             | "worm"
+            | "worms"
             | "worn"
             | "wong"
+            | "wongs"
     )
 }

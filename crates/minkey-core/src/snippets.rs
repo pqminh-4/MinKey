@@ -1,4 +1,4 @@
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Datelike, Local, Weekday};
 use serde::{Deserialize, Serialize};
 
 /// A single Dynamic Snippet / Macro entry in MinKey.
@@ -140,9 +140,31 @@ impl SnippetStore {
             self.entries.retain(|e| e.trigger != trigger);
         } else {
             let lower = trigger.to_lowercase();
-            self.entries.retain(|e| e.trigger.to_lowercase() != lower);
+            // Never delete a `case_sensitive: true` entry when doing a case-insensitive fallback removal!
+            self.entries
+                .retain(|e| e.case_sensitive || e.trigger.to_lowercase() != lower);
         }
         self.entries.len() != before
+    }
+
+    /// Returns `true` if any enabled snippet trigger starts with `prefix` (respecting `case_sensitive`).
+    /// Used by `Engine` to support triggers containing digits, `_`, `#`, `/`, `;`, `@` without disrupting
+    /// ordinary word boundaries when no such snippet exists.
+    pub fn has_enabled_trigger_prefix(&self, prefix: &str) -> bool {
+        if prefix.is_empty() {
+            return false;
+        }
+        let prefix_lower = prefix.to_lowercase();
+        self.entries.iter().any(|entry| {
+            if !entry.enabled {
+                return false;
+            }
+            if entry.case_sensitive {
+                entry.trigger.starts_with(prefix)
+            } else {
+                entry.trigger.to_lowercase().starts_with(&prefix_lower)
+            }
+        })
     }
 
     pub fn clear(&mut self) {
@@ -219,16 +241,19 @@ impl SnippetStore {
         let mut count = 0usize;
         let clean_content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
         for raw_line in clean_content.lines() {
-            let line = raw_line.trim_start_matches('\u{FEFF}').trim();
-            if line.is_empty()
-                || line.starts_with(';')
-                || (line.starts_with('#') && !line.contains(':'))
+            let line = raw_line.trim_start_matches('\u{FEFF}').trim_end_matches('\r');
+            let trimmed = line.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with(";DO NOT DELETE")
+                || (trimmed.starts_with(';') && !trimmed.contains(':'))
+                || (trimmed.starts_with('#') && !trimmed.contains(':'))
             {
                 continue;
             }
             if let Some((left, right)) = line.split_once(':') {
                 let trigger = left.trim();
-                let expansion = unescape_unikey_expansion(right.trim());
+                // Preserve intentional leading/trailing spaces in the expansion (only unescape `\n`/`\\`)
+                let expansion = unescape_unikey_expansion(right);
                 if !trigger.is_empty() && !expansion.is_empty() {
                     self.upsert(SnippetEntry {
                         trigger: trigger.to_string(),
@@ -303,6 +328,9 @@ fn render_template_variables(
                 "datetime" => {
                     out.push_str(&ctx.timestamp.format("%d/%m/%Y %H:%M").to_string());
                 }
+                "weekday" => {
+                    out.push_str(vietnamese_weekday(ctx.timestamp.weekday()));
+                }
                 "clipboard" => {
                     if defer_clipboard {
                         // Defer clipboard substitution until after `adapt_casing` so URLs/tokens are never uppercased!
@@ -343,14 +371,73 @@ fn render_template_variables(
     out
 }
 
+fn vietnamese_weekday(wd: Weekday) -> &'static str {
+    match wd {
+        Weekday::Mon => "Thứ Hai",
+        Weekday::Tue => "Thứ Ba",
+        Weekday::Wed => "Thứ Tư",
+        Weekday::Thu => "Thứ Năm",
+        Weekday::Fri => "Thứ Sáu",
+        Weekday::Sat => "Thứ Bảy",
+        Weekday::Sun => "Chủ Nhật",
+    }
+}
+
+/// Single-pass tokenizer converting human date patterns (`YYYY`, `YY`, `MM`, `DD`, `HH`, `mm`, `ss`)
+/// into `chrono` strftime items without corrupting literal English words such as `Summer` or `Pass`.
 fn human_date_fmt_to_chrono(fmt: &str) -> String {
-    fmt.replace("YYYY", "%Y")
-        .replace("YY", "%y")
-        .replace("MM", "%m")
-        .replace("DD", "%d")
-        .replace("HH", "%H")
-        .replace("mm", "%M")
-        .replace("ss", "%S")
+    let bytes = fmt.as_bytes();
+    let mut out = String::with_capacity(fmt.len() + 8);
+    let mut i = 0usize;
+    let mut prev_was_token = false;
+
+    while i < bytes.len() {
+        let rest = &fmt[i..];
+        let prev_is_lower = i > 0 && !prev_was_token && bytes[i - 1].is_ascii_lowercase();
+
+        if rest.starts_with("YYYY") {
+            out.push_str("%Y");
+            i += 4;
+            prev_was_token = true;
+        } else if rest.starts_with("YY") {
+            out.push_str("%y");
+            i += 2;
+            prev_was_token = true;
+        } else if rest.starts_with("MM") {
+            out.push_str("%m");
+            i += 2;
+            prev_was_token = true;
+        } else if rest.starts_with("DD") {
+            out.push_str("%d");
+            i += 2;
+            prev_was_token = true;
+        } else if rest.starts_with("HH") {
+            out.push_str("%H");
+            i += 2;
+            prev_was_token = true;
+        } else if rest.starts_with("mm")
+            && !prev_is_lower
+            && (bytes.get(i + 2).is_none_or(|b| !b.is_ascii_lowercase())
+                || rest[2..].starts_with("ss"))
+        {
+            out.push_str("%M");
+            i += 2;
+            prev_was_token = true;
+        } else if rest.starts_with("ss")
+            && !prev_is_lower
+            && bytes.get(i + 2).is_none_or(|b| !b.is_ascii_lowercase())
+        {
+            out.push_str("%S");
+            i += 2;
+            prev_was_token = true;
+        } else {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            prev_was_token = false;
+        }
+    }
+    out
 }
 
 fn adapt_casing(typed: &str, expansion: &str) -> String {

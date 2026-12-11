@@ -2080,7 +2080,7 @@ dependencies = [
 
 [[package]]
 name = "minkey-ai"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "keyring",
  "minkey-platform-win",
@@ -2095,7 +2095,7 @@ dependencies = [
 
 [[package]]
 name = "minkey-core"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "serde",
@@ -2106,7 +2106,7 @@ dependencies = [
 
 [[package]]
 name = "minkey-desktop"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "dirs",
@@ -2122,12 +2122,13 @@ dependencies = [
  "serde_json",
  "tokio",
  "url",
+ "windows",
  "winresource",
 ]
 
 [[package]]
 name = "minkey-platform-win"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "minkey-core",

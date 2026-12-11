@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
@@ -11,7 +12,7 @@ use windows::Win32::Graphics::Gdi::{
     BLENDFUNCTION, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
     DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_LEFT, DT_NOCLIP, DT_NOPREFIX, DT_SINGLELINE,
     DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FF_DONTCARE, FW_BOLD, FW_MEDIUM, FW_SEMIBOLD,
-    GetDC, OUT_TT_PRECIS, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    GetDC, HBITMAP, OUT_TT_PRECIS, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -25,7 +26,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
-use crate::app_watcher::{get_monitor_dpi_at_point, query_caret_or_cursor_point};
+use crate::app_watcher::{
+    clamp_hud_to_monitor, get_monitor_dpi_at_point, query_caret_or_cursor_point,
+};
 use crate::state::{PlatformEvent, SharedState};
 use crate::tray::is_segoe_variable_installed;
 
@@ -59,6 +62,18 @@ struct HudCacheKey {
     method_discriminant: u8,
     dpi: i32,
     style: HudVisualStyle,
+}
+
+struct CachedHudDib {
+    key: HudCacheKey,
+    hbm: HBITMAP,
+    width: i32,
+    height: i32,
+}
+
+thread_local! {
+    static CACHED_HUD_DIB: RefCell<Option<CachedHudDib>> = const { RefCell::new(None) };
+    static HUD_IN_FADEOUT_TIMER: RefCell<bool> = const { RefCell::new(false) };
 }
 
 static HUD_SURFACE_CACHE: OnceLock<Mutex<HashMap<HudCacheKey, RenderedHudFrame>>> = OnceLock::new();
@@ -132,7 +147,10 @@ impl FloatingHudRunner {
                         {
                             continue;
                         }
-                        let resolved_pt = hud_point.unwrap_or_else(query_caret_or_cursor_point);
+                        let resolved_pt = match hud_point {
+                            Some((x, y)) => clamp_hud_to_monitor(x, y),
+                            None => query_caret_or_cursor_point(),
+                        };
                         if let Ok(guard) = GLOBAL_HUD_CTX.read()
                             && let Some(c) = guard.as_ref()
                         {
@@ -294,6 +312,7 @@ unsafe extern "system" fn hud_wnd_proc(
                 .ok()
                 .and_then(|g| g.as_ref().map(|c| c.state.hud_visual_prefs().0))
                 .unwrap_or(false);
+            HUD_IN_FADEOUT_TIMER.with(|c| *c.borrow_mut() = false);
             unsafe {
                 let _ = KillTimer(hwnd, HUD_TIMER_ID);
                 if is_lite {
@@ -317,6 +336,13 @@ unsafe extern "system" fn hud_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            CACHED_HUD_DIB.with(|cell| {
+                if let Some(old) = cell.borrow_mut().take() {
+                    unsafe {
+                        let _ = DeleteObject(old.hbm);
+                    }
+                }
+            });
             unsafe {
                 let _ = KillTimer(hwnd, HUD_TIMER_ID);
                 PostQuitMessage(0);
@@ -355,7 +381,7 @@ unsafe extern "system" fn hud_wnd_proc(
                 let y_offset = ((1.0 - ease) * 6.0).round() as i32;
                 unsafe { present_animated_frame(hwnd, alpha, y_offset) };
             } else if elapsed_ms < 860.0 {
-                // Steady crystal-clear hold: draw full-opacity frame ONCE instead of reallocating GDI DIBs every 15ms!
+                // Steady hold: draw ONCE and reschedule timer directly to fade-out start (0 wasted wakeups — `BUG-25`)!
                 let should_draw = GLOBAL_HUD_CTX
                     .read()
                     .ok()
@@ -367,7 +393,22 @@ unsafe extern "system" fn hud_wnd_proc(
                 if should_draw {
                     unsafe { present_animated_frame(hwnd, 255, 0) };
                 }
+                let sleep_ms = ((860.0 - elapsed_ms).ceil() as u32).clamp(16, 750);
+                unsafe {
+                    let _ = SetTimer(hwnd, HUD_TIMER_ID, sleep_ms, None);
+                }
             } else if elapsed_ms < 1140.0 {
+                // Restore smooth 15ms animation cadence for fade-out drift
+                let needs_fast = HUD_IN_FADEOUT_TIMER.with(|c| {
+                    let prev = *c.borrow();
+                    *c.borrow_mut() = true;
+                    !prev
+                });
+                if needs_fast {
+                    unsafe {
+                        let _ = SetTimer(hwnd, HUD_TIMER_ID, 15, None);
+                    }
+                }
                 // Gentle upward drift (0px -> -4px) + smooth fade out
                 let t = ((elapsed_ms - 860.0) / 280.0).clamp(0.0, 1.0);
                 let ease = t * t * (3.0 - 2.0 * t);
@@ -411,70 +452,109 @@ unsafe fn present_animated_frame(hwnd: HWND, master_alpha: u8, y_offset_96dpi: i
     let scale = (dpi as f32 / 96.0).clamp(1.0, 2.5);
     let y_offset = ((y_offset_96dpi as f32) * scale).round() as i32;
     let screen_dc = unsafe { GetDC(None) };
-    let frame = render_or_get_cached_hud(vi, method, dpi, style);
+    if screen_dc.is_invalid() {
+        return;
+    }
+    let mem_dc = unsafe { CreateCompatibleDC(screen_dc) };
+    if mem_dc.is_invalid() {
+        unsafe {
+            let _ = ReleaseDC(None, screen_dc);
+        }
+        return;
+    }
 
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: frame.width,
-            biHeight: -frame.height,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
+    let key = HudCacheKey {
+        vi,
+        method_discriminant: method_id(method),
+        dpi,
+        style,
     };
 
-    let mem_dc = unsafe { CreateCompatibleDC(screen_dc) };
-    let mut bits_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+    // Reuse cached GDI `HBITMAP` across all fade frames instead of calling `CreateDIBSection` 30x/sec (`BUG-25`)!
+    let dib_info: Option<(HBITMAP, i32, i32)> = CACHED_HUD_DIB.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if let Some(ref cached) = *slot
+            && cached.key == key
+        {
+            return Some((cached.hbm, cached.width, cached.height));
+        }
 
-    if let Ok(dib) =
-        unsafe { CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) }
-    {
-        if !bits_ptr.is_null() {
+        let frame = render_or_get_cached_hud(vi, method, dpi, style);
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: frame.width,
+                biHeight: -frame.height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+        let Ok(dib) =
+            (unsafe { CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) })
+        else {
+            return None;
+        };
+        if bits_ptr.is_null() {
             unsafe {
-                std::ptr::copy_nonoverlapping(
-                    frame.pixels.as_ptr(),
-                    bits_ptr as *mut u32,
-                    frame.pixels.len(),
-                );
+                let _ = DeleteObject(dib);
             }
-
-            let old_obj = unsafe { SelectObject(mem_dc, dib) };
-            let pt_dst = POINT {
-                x: base_x,
-                y: base_y + y_offset,
-            };
-            let size = SIZE {
-                cx: frame.width,
-                cy: frame.height,
-            };
-            let pt_src = POINT { x: 0, y: 0 };
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: master_alpha,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-
-            unsafe {
-                let _ = UpdateLayeredWindow(
-                    hwnd,
-                    screen_dc,
-                    Some(&pt_dst),
-                    Some(&size),
-                    mem_dc,
-                    Some(&pt_src),
-                    COLORREF(0),
-                    Some(&blend),
-                    ULW_ALPHA,
-                );
-                let _ = SelectObject(mem_dc, old_obj);
-            }
+            return None;
         }
         unsafe {
-            let _ = DeleteObject(dib);
+            std::ptr::copy_nonoverlapping(
+                frame.pixels.as_ptr(),
+                bits_ptr as *mut u32,
+                frame.pixels.len(),
+            );
+        }
+        if let Some(old) = slot.replace(CachedHudDib {
+            key,
+            hbm: dib,
+            width: frame.width,
+            height: frame.height,
+        }) {
+            unsafe {
+                let _ = DeleteObject(old.hbm);
+            }
+        }
+        Some((dib, frame.width, frame.height))
+    });
+
+    if let Some((dib, width, height)) = dib_info {
+        let old_obj = unsafe { SelectObject(mem_dc, dib) };
+        let pt_dst = POINT {
+            x: base_x,
+            y: base_y + y_offset,
+        };
+        let size = SIZE {
+            cx: width,
+            cy: height,
+        };
+        let pt_src = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: master_alpha,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+
+        unsafe {
+            let _ = UpdateLayeredWindow(
+                hwnd,
+                screen_dc,
+                Some(&pt_dst),
+                Some(&size),
+                mem_dc,
+                Some(&pt_src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+            let _ = SelectObject(mem_dc, old_obj);
         }
     }
 

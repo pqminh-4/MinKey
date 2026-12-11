@@ -15,8 +15,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::app_watcher::{query_caret_or_cursor_point, query_foreground_app};
 use crate::clipboard::{
-    clear_clipboard, has_non_text_clipboard_content, read_clipboard_text,
-    write_clipboard_text_transient,
+    clear_clipboard, clipboard_sequence_number, has_irreplaceable_clipboard_content,
+    is_clipboard_excluded_from_monitoring, read_clipboard_text, write_clipboard_text_transient,
 };
 use crate::injector::{MINKEY_EXTRA_INFO, inject_unicode_text_direct};
 
@@ -81,8 +81,9 @@ pub fn capture_inline_selection() -> CapturedSelection {
         };
     }
 
-    // Do not destroy non-text clipboard items (images, copied files, rich HTML/RTF/Excel cells) with our probe!
-    if has_non_text_clipboard_content() {
+    // Do not destroy genuinely irreplaceable clipboard items (screenshots, copied files, Excel sheets)
+    // or password-manager secrets (`BUG-11`, `BUG-12`). HTML/RTF bundled with Chrome/VS Code plain text IS safe!
+    if has_irreplaceable_clipboard_content() || is_clipboard_excluded_from_monitoring() {
         return CapturedSelection {
             target_hwnd,
             selected_text: String::new(),
@@ -91,16 +92,25 @@ pub fn capture_inline_selection() -> CapturedSelection {
     }
 
     let previous_clip = read_clipboard_text();
-    let _ = write_clipboard_text_transient(CAPTURE_SENTINEL);
+    // Abort safely if sentinel write failed (clipboard locked by another app) so we NEVER send stale clipboard to AI!
+    if !write_clipboard_text_transient(CAPTURE_SENTINEL) {
+        return CapturedSelection {
+            target_hwnd,
+            selected_text: String::new(),
+            anchor_point,
+        };
+    }
+    let seq_after_sentinel = clipboard_sequence_number();
 
-    // Brief yield so physical hotkey modifiers (`Ctrl+Shift+Space`) settle
+    // Brief yield so physical hotkey modifiers settle cleanly
     thread::sleep(Duration::from_millis(35));
     send_ctrl_chord(VK_C);
 
     let mut captured = String::new();
-    for _ in 0..10 {
+    for _ in 0..14 {
         thread::sleep(Duration::from_millis(18));
-        if let Some(now) = read_clipboard_text()
+        if clipboard_sequence_number() != seq_after_sentinel
+            && let Some(now) = read_clipboard_text()
             && now != CAPTURE_SENTINEL
         {
             captured = now;
@@ -111,7 +121,7 @@ pub fn capture_inline_selection() -> CapturedSelection {
     // Immediately restore previous Clipboard content without polluting `Win+V` history
     if let Some(prev) = previous_clip {
         let _ = write_clipboard_text_transient(&prev);
-    } else if read_clipboard_text().as_deref() == Some(CAPTURE_SENTINEL) {
+    } else {
         let _ = clear_clipboard();
     }
 
@@ -125,34 +135,35 @@ pub fn capture_inline_selection() -> CapturedSelection {
 /// Refocuses the original window (`target_hwnd`) and inserts `replacement` cleanly in-place:
 /// - Verifies `IsWindow(target_hwnd)` and `GetForegroundWindow() == target_hwnd` before pasting
 ///   so AI output is NEVER accidentally pasted into an unrelated window!
-/// - Preserves non-text clipboard items (screenshots/files/HTML/Excel) by injecting short replacements
-///   directly via `SendInput` Unicode instead of overwriting the clipboard!
-pub fn commit_inline_replacement(target_hwnd: isize, replacement: &str) {
+/// - Preserves irreplaceable clipboard items (screenshots/files/Excel) by injecting directly via
+///   `SendInput` Unicode instead of overwriting the clipboard (`BUG-12`)!
+///
+/// Returns `true` if replacement succeeded.
+pub fn commit_inline_replacement(target_hwnd: isize, replacement: &str) -> bool {
     if replacement.is_empty() {
-        let _ = refocus_window_verified(target_hwnd);
-        return;
+        return refocus_window_verified(target_hwnd);
     }
 
     if !refocus_window_verified(target_hwnd) {
         // Focus could not be restored to target_hwnd (closed or foreground-locked): abort safely!
-        return;
+        return false;
     }
 
-    // Preserve images/files/rich HTML/Excel on the clipboard by using direct Unicode `SendInput`
-    // for reasonably sized replacements (also works cleanly inside terminals where `Ctrl+V` fails).
-    let had_non_text = has_non_text_clipboard_content();
+    // Preserve screenshots/files/Excel/secrets on the clipboard (or inside terminals where Ctrl+V fails)
+    // by using direct Unicode `SendInput` instead of touching the clipboard!
+    let had_irreplaceable =
+        has_irreplaceable_clipboard_content() || is_clipboard_excluded_from_monitoring();
     let target_is_terminal = query_foreground_app()
         .is_some_and(|f| is_terminal_executable(&f.exe_name));
 
-    if (had_non_text || target_is_terminal) && replacement.chars().count() <= 2000 {
+    if had_irreplaceable || (target_is_terminal && replacement.chars().count() <= 4096) {
         thread::sleep(Duration::from_millis(45));
-        let _ = inject_unicode_text_direct(replacement);
-        return;
+        return inject_unicode_text_direct(replacement);
     }
 
     let previous_clip = read_clipboard_text();
     if !write_clipboard_text_transient(replacement) {
-        return;
+        return false;
     }
 
     thread::sleep(Duration::from_millis(55));
@@ -162,22 +173,23 @@ pub fn commit_inline_replacement(target_hwnd: isize, replacement: &str) {
         if fg.0 as isize != target_hwnd {
             if let Some(prev) = previous_clip {
                 let _ = write_clipboard_text_transient(&prev);
-            } else if !had_non_text {
+            } else {
                 let _ = clear_clipboard();
             }
-            return;
+            return false;
         }
     }
 
     send_ctrl_chord(VK_V);
 
-    // Allow target app to consume `Ctrl + V` before restoring user's original Clipboard
-    thread::sleep(Duration::from_millis(120));
+    // Allow slow Electron / Chrome / Office targets enough time (280ms) to consume `Ctrl + V` before restoring!
+    thread::sleep(Duration::from_millis(280));
     if let Some(prev) = previous_clip {
         let _ = write_clipboard_text_transient(&prev);
-    } else if !had_non_text {
+    } else {
         let _ = clear_clipboard();
     }
+    true
 }
 
 /// Restores focus cleanly back to `target_hwnd` (e.g. when dismissing AI Bar with Escape).

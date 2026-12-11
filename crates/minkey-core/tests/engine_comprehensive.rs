@@ -865,3 +865,277 @@ fn test_v031_viqr_simpletelex_custom_and_english_double_tone() {
         "50.000₫"
     );
 }
+
+#[test]
+fn test_v060_english_telex_vni_viqr_and_phonotactics_fixes() {
+    // 1. BUG-06: Prior-transform double-undo & expanded English double-tone stems
+    let english_words = [
+        "referred ",
+        "referral ",
+        "deferred ",
+        "harass ",
+        "harassment ",
+        "giraffe ",
+        "tariff ",
+        "tariffs ",
+        "morass ",
+        "reseed ",
+        "beseech ",
+        "effect ",
+        "effort ",
+        "affect ",
+        "afford ",
+        "affair ",
+        "suffer ",
+        "suffix ",
+        "sufficient ",
+        "traffic ",
+        "essay ",
+        "essential ",
+        "vessel ",
+        "hassle ",
+        "cassette ",
+        "chassis ",
+        "mirror ",
+        "borrow ",
+        "surround ",
+        "surrender ",
+        "irregular ",
+        "irrelevant ",
+        "quarrel ",
+        "cherry ",
+        "parrot ",
+        "lorry ",
+    ];
+    for w in english_words {
+        assert_eq!(telex_modern(w), w, "English word corrupted in Telex: {w:?}");
+    }
+
+    // 2. BUG-21: Tightened phonotactics (`ng`/`c`/`ch`/`nh`, open `â`, `gyms`, `ddr`, `wars`, `quick_end`)
+    for w in [
+        "things ", "rings ", "sings ", "kings ", "pings ", "pics ", "mics ", "tics ",
+        "techs ", "lochs ", "moochs ", "SaaS ", "PaaS ", "BaaS ", "gyms ", "ddr ", "ddns ",
+        "ddxyz ", "wars ", "wons ", "wongs ", "wom ",
+    ] {
+        assert_eq!(telex_modern(w), w, "Phonotactic false negative for {w:?}");
+    }
+    // Valid Vietnamese words with `c`/`ch`/`nh`/`ng` MUST keep working!
+    assert_eq!(
+        telex_modern("tichs tinhs tinhf keenh beechnh benhej cheches xengf xeng3 "),
+        "tích tính tình kênh beechnh bệnh chếch xèng xeng3 "
+    );
+    let mut quick_end = Engine::new(EngineConfig {
+        quick_end_consonants: true,
+        snippets_enabled: false,
+        ..Default::default()
+    });
+    assert_eq!(quick_end.feed_str("big bak oak books looks "), "big bak oak books looks ");
+
+    // 3. BUG-15: VNI unapplicable digits & non-adjacent `9` after `đ`
+    let mut vni = Engine::new(EngineConfig {
+        input_method: InputMethod::Vni,
+        snippets_enabled: false,
+        ..Default::default()
+    });
+    assert_eq!(
+        vni.feed_str("ngay28 mai18 bao17 tieu617 toan17 chao27 vie65t2 ho5c3 ca1c2 "),
+        "ngày8 mái8 báo7 tiếu7 toán7 chào7 việt2 học3 các2 "
+    );
+    assert_eq!(
+        vni.feed_str("d9e629 d9o659 d9u7o75c9 "),
+        "đề9 độ9 được9 "
+    );
+
+    // 4. BUG-15: VIQR sentence punctuation on Nặng/Hỏi & `\` escape (empty buffer, C:\doc, Backspace)
+    let mut viqr = Engine::new(EngineConfig {
+        input_method: InputMethod::Viqr,
+        snippets_enabled: false,
+        ..Default::default()
+    });
+    assert_eq!(
+        viqr.feed_str("To^i la` ngu+o+`i Vie^.t. Ho.c Vie^.t. Ba.n pha?i ho?i? "),
+        "Tôi là người Việt. Học Việt. Bạn phải hỏi? "
+    );
+    assert_eq!(viqr.feed_str("\\. to^i "), ". tôi ");
+    assert_eq!(viqr.feed_str("C:\\doc D:\\data "), "C:\\doc D:\\data ");
+    assert_eq!(viqr.feed_str("ddi\\\u{0008} "), "đi ");
+    assert_eq!(viqr.feed_str("a\n\\\u{0008}d "), "a\nd ");
+    assert_eq!(viqr.feed_str("d\\da\u{0008} "), "dd ");
+
+    // 5. BUG-22 & BUG-33: Standalone-`w` undo (`wuw`/`woww`), `thuowngr\b\b`, `dduow\b`, `wW`, `[w`, `coooo`
+    assert_eq!(telex_modern("wuw cwuw woww giwoww "), "wuw cwuw wow giwow ");
+    assert_eq!(telex_modern("thuowngr\u{0008}\u{0008} huowng\u{0008}\u{0008} "), "thuở huơ ");
+    assert_eq!(telex_modern("dduow\u{0008}k "), "dduwk ");
+    assert_eq!(telex_modern("wW [w ]w coooo "), "w [w ]w coooo ");
+
+    // CustomKeymap unbound digits end locked word cleanly; `.` respects VIQR punctuation
+    let mut custom = Engine::new(EngineConfig {
+        input_method: InputMethod::Custom,
+        snippets_enabled: false,
+        ..Default::default()
+    });
+    assert_eq!(custom.feed_str("hello2tieengs "), "hello2tiếng ");
+
+    // Disabling `spellcheck_enabled` alone unlocks `fee` -> `fê` & `did` -> `đi`
+    let mut no_spell = Engine::new(EngineConfig {
+        spellcheck_enabled: false,
+        snippets_enabled: false,
+        ..Default::default()
+    });
+    assert_eq!(no_spell.feed_str("fee did "), "fê đi ");
+
+    // Spellcheck-on, Smart-English-off rolls back invalid 2-vowel TelexW
+    let mut spell_only = Engine::new(EngineConfig {
+        spellcheck_enabled: true,
+        smart_english_restore: false,
+        snippets_enabled: false,
+        ..Default::default()
+    });
+    assert_eq!(spell_only.feed_str("hoaiw huayw "), "hoaiw huayw ");
+}
+
+#[test]
+fn test_v060_esc_restore_snippet_undo_url_protection_auto_cap_and_detect_charset() {
+    use minkey_core::detect_charset;
+
+    // 1. FEAT-02 & BUG-15: Intra-token protection (`shopee.vn`, `info@company.vn`, `my_ko`, `my_var_name`)
+    let mut eng = Engine::default();
+    assert_eq!(
+        eng.feed_str("shopee.vn google.com.vn info@company.vn my_ko a/vn a.dc my_var_name "),
+        "shopee.vn google.com.vn info@company.vn my_ko a/vn a.dc my_var_name "
+    );
+    // Closing delimiter snippet expansion `"(ko)"`
+    assert_eq!(eng.feed_str("(ko) "), "(không) ");
+
+    // 2. FEAT-01: Backspace right after snippet expansion reverts to original trigger
+    assert_eq!(eng.feed_str("ko \u{0008} "), "ko ");
+
+    // 3. BUG-15: Snippets with digits, `_`, `#`, `;` work directly through `Engine::feed_str`
+    eng.snippets_mut().upsert(SnippetEntry {
+        trigger: "#sig".to_string(),
+        expansion: "Quốc Minh".to_string(),
+        category: "Test".to_string(),
+        enabled: true,
+        case_sensitive: false,
+    });
+    eng.snippets_mut().upsert(SnippetEntry {
+        trigger: "t2".to_string(),
+        expansion: "Thứ Hai".to_string(),
+        category: "Test".to_string(),
+        enabled: true,
+        case_sensitive: false,
+    });
+    eng.snippets_mut().upsert(SnippetEntry {
+        trigger: "my_sig".to_string(),
+        expansion: "MinKey Team".to_string(),
+        category: "Test".to_string(),
+        enabled: true,
+        case_sensitive: false,
+    });
+    assert_eq!(eng.feed_str("#sig t2 my_sig "), "Quốc Minh Thứ Hai MinKey Team ");
+
+    // 4. FEAT-01: `Esc` (`restore_raw_word`) reverts valid-Vietnamese English collisions (`test`, `moon`, `rust`)
+    let mut esc_eng = Engine::new(EngineConfig {
+        snippets_enabled: false,
+        ..Default::default()
+    });
+    assert_eq!(esc_eng.feed_str("test"), "tét");
+    let res = esc_eng.restore_raw_word();
+    assert!(res.restored_to_english);
+    assert_eq!(res.word_surface, "test");
+    assert_eq!(
+        res.action,
+        KeyAction::Replace {
+            backspace_count: 2,
+            insert_text: "est".to_string(),
+            cursor_move_left: 0,
+        }
+    );
+    // Calling `restore_raw_word` on already-literal or empty word passes Esc through!
+    assert_eq!(esc_eng.restore_raw_word().action, KeyAction::PassThrough);
+
+    // 5. FEAT-04: User custom English whitelist, Vietnamese whitelist, and `auto_capitalize`
+    let mut custom_dict = Engine::new(EngineConfig {
+        snippets_enabled: false,
+        auto_capitalize: true,
+        user_english_whitelist: vec!["rust".to_string(), "moon".to_string()],
+        user_vietnamese_words: vec!["píc".to_string()],
+        ..Default::default()
+    });
+    assert_eq!(
+        custom_dict.feed_str("rust moon. tooi dungf minkey! ratas pics\nchao "),
+        "rust moon. Tôi dùng minkey! Rất píc\nChao "
+    );
+
+    // 6. BUG-23: SentenceCase with decimals/versions/domains, TitleCase with `—`, UniKey `;` + spacing, date tokenizer
+    assert_eq!(
+        convert_text(
+            "Số 3.5 là đẹp. MinKey v0.6.0 beta. Xem example.com nhé",
+            Charset::Unicode,
+            Charset::Unicode,
+            false,
+            TextCaseTransform::SentenceCase
+        ),
+        "Số 3.5 là đẹp. Minkey v0.6.0 beta. Xem example.com nhé"
+    );
+    assert_eq!(
+        convert_text(
+            "hà nội—sài gòn",
+            Charset::Unicode,
+            Charset::Unicode,
+            false,
+            TextCaseTransform::TitleCase
+        ),
+        "Hà Nội—Sài Gòn"
+    );
+
+    let mut store = minkey_core::SnippetStore::new();
+    let imp = store.import_unikey_format(";DO NOT DELETE\n;sig:Kính gửi \n");
+    assert_eq!(imp, 1);
+    let ctx = SnippetContext {
+        timestamp: chrono::Local
+            .with_ymd_and_hms(2026, 12, 11, 21, 30, 5)
+            .unwrap(),
+        clipboard_text: String::new(),
+    };
+    assert_eq!(store.expand(";sig", &ctx).unwrap().text, "Kính gửi ");
+    store.upsert(SnippetEntry {
+        trigger: "sum".to_string(),
+        expansion: "{{date:Summer YYYY}} {{date:Pass HH:mm:ss}} {{weekday}}".to_string(),
+        category: "Test".to_string(),
+        enabled: true,
+        case_sensitive: false,
+    });
+    assert_eq!(
+        store.expand("sum", &ctx).unwrap().text,
+        "Summer 2026 Pass 21:30:05 Thứ Sáu"
+    );
+
+    // Case-sensitive remove protection (`remove("VN")` must NOT delete `case_sensitive: true` `"vn"`)
+    let mut cs_store = minkey_core::SnippetStore::with_defaults();
+    assert!(!cs_store.remove("VN"));
+    assert!(cs_store.expand("vn", &ctx).is_some());
+
+    // 7. FEAT-03: Automatic source charset detection
+    let sample = "Cộng hoà xã hội chủ nghĩa Việt Nam được đặt tại Hà Nội";
+    for cs in [
+        Charset::Unicode,
+        Charset::UnicodeComposite,
+        Charset::VniWindows,
+        Charset::Tcvn3,
+        Charset::Cp1258,
+    ] {
+        let encoded = convert_text(
+            sample,
+            Charset::Unicode,
+            cs,
+            false,
+            TextCaseTransform::Keep,
+        );
+        assert_eq!(
+            detect_charset(&encoded),
+            cs,
+            "Failed to auto-detect charset {cs:?}"
+        );
+    }
+}

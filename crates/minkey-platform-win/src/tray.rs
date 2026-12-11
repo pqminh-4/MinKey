@@ -1,9 +1,9 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 
-use minkey_core::{InputMethod, ToneStyle};
+use minkey_core::{Charset, InputMethod, ToneStyle};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS, CreateBitmap,
@@ -12,7 +12,8 @@ use windows::Win32::Graphics::Gdi::{
     DeleteObject, DrawTextW, EnumFontFamiliesExW, FF_DONTCARE, FW_BOLD, GetDC, LOGFONTW,
     OUT_TT_PRECIS, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -21,17 +22,20 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetMessageW, HICON, ICONINFO, KillTimer, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-    MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu,
-    TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CANCELMODE,
-    WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    GetMessageW, GetSystemMetrics, HICON, ICONINFO, KillTimer, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, UnregisterClassW,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CANCELMODE, WM_DESTROY, WM_DPICHANGED,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
 };
-use windows::core::PCWSTR;
+use windows::core::{PCSTR, PCWSTR};
 
+use crate::app_watcher::AppInputRule;
 use crate::injector::InjectionMode;
 use crate::single_instance::{TRAY_WND_CLASS, WM_TRAY_OPEN_DASHBOARD_EXTERNAL};
-use crate::state::{PlatformEvent, SharedState};
+use crate::startup::is_running_as_admin;
+use crate::state::{PlatformEvent, SharedState, TrayQuickAction};
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 101;
 const WM_TRAY_REFRESH: u32 = WM_APP + 102;
@@ -41,6 +45,7 @@ const WM_TRAY_BALLOON: u32 = WM_APP + 106;
 const TRAY_ICON_ID: u32 = 1;
 const TRAY_CLICK_TIMER_ID: usize = 10;
 const TRAY_RETRY_ADD_TIMER_ID: usize = 11;
+const MAX_TRAY_ADD_RETRIES: u32 = 20;
 
 // Menu command IDs
 const CMD_TOGGLE_VI: usize = 1001;
@@ -49,13 +54,28 @@ const CMD_METHOD_SIMPLE_TELEX: usize = 1011;
 const CMD_METHOD_VNI: usize = 1012;
 const CMD_METHOD_VIQR: usize = 1013;
 const CMD_METHOD_CUSTOM: usize = 1014;
+const CMD_CHARSET_UNICODE: usize = 1015;
+const CMD_CHARSET_NFD: usize = 1016;
+const CMD_CHARSET_VNI: usize = 1017;
+const CMD_CHARSET_TCVN3: usize = 1018;
+const CMD_CHARSET_CP1258: usize = 1019;
 const CMD_TONE_MODERN: usize = 1020;
 const CMD_TONE_TRADITIONAL: usize = 1021;
 const CMD_SMART_ENGLISH: usize = 1030;
 const CMD_BROWSER_FIX: usize = 1031;
+const CMD_TOGGLE_SNIPPETS: usize = 1032;
+const CMD_QUICK_CONVERT_CLIP: usize = 1033;
 const CMD_OPEN_DASHBOARD: usize = 1040;
 const CMD_OPEN_UPDATE: usize = 1041;
 const CMD_REINSTALL_HOOK: usize = 1042;
+const CMD_CHECK_UPDATES: usize = 1043;
+const CMD_RELAUNCH_ADMIN: usize = 1044;
+const CMD_APP_RULE_REMEMBER: usize = 1050;
+const CMD_APP_RULE_FORCE_VI: usize = 1051;
+const CMD_APP_RULE_FORCE_EN: usize = 1052;
+const CMD_APP_RULE_BYPASS: usize = 1053;
+const CMD_PROFILE_BASE: usize = 2000;
+const CMD_PROFILE_MAX: usize = 2064;
 const CMD_QUIT: usize = 1099;
 
 static GLOBAL_TRAY_STATE: RwLock<Option<Arc<SharedState>>> = RwLock::new(None);
@@ -63,11 +83,64 @@ static PENDING_UPDATE_INFO: RwLock<Option<(String, String)>> = RwLock::new(None)
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static HAS_SEGOE_VARIABLE_DISPLAY: OnceLock<bool> = OnceLock::new();
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrayBadgeVisual {
+    Vietnamese,
+    English,
+    Paused,
+}
+
 thread_local! {
     static TRAY_ICON_VI: RefCell<Option<HICON>> = const { RefCell::new(None) };
     static TRAY_ICON_EN: RefCell<Option<HICON>> = const { RefCell::new(None) };
+    static TRAY_ICON_PAUSED: RefCell<Option<HICON>> = const { RefCell::new(None) };
+    static TRAY_ICON_SIZE: Cell<i32> = const { Cell::new(0) };
     static TRAY_ICON_ADDED: RefCell<bool> = const { RefCell::new(false) };
     static TRAY_SUPPRESS_NEXT_LUP: RefCell<bool> = const { RefCell::new(false) };
+    static TRAY_RETRY_COUNT: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Enables Windows 10 1903+ / Windows 11 native Dark Mode popup menus via `uxtheme.dll`
+/// ordinals `#135` (`SetPreferredAppMode(AllowDark = 1)`) and `#136` (`FlushMenuThemes`) (`FEAT-06`).
+unsafe fn enable_win32_dark_popup_menus() {
+    let dll_w: Vec<u16> = "uxtheme.dll\0".encode_utf16().collect();
+    let Ok(hmod) = (unsafe { LoadLibraryW(PCWSTR(dll_w.as_ptr())) }) else {
+        return;
+    };
+    if let Some(p_set) = unsafe { GetProcAddress(hmod, PCSTR(135usize as *const u8)) } {
+        let set_preferred_app_mode: unsafe extern "system" fn(i32) -> i32 =
+            unsafe { std::mem::transmute(p_set) };
+        let _ = unsafe { set_preferred_app_mode(1) }; // AllowDark
+    }
+    if let Some(p_flush) = unsafe { GetProcAddress(hmod, PCSTR(136usize as *const u8)) } {
+        let flush_menu_themes: unsafe extern "system" fn() =
+            unsafe { std::mem::transmute(p_flush) };
+        unsafe { flush_menu_themes() };
+    }
+}
+
+fn current_tray_icon_pixel_size() -> i32 {
+    let dpi = unsafe { GetDpiForSystem() }.max(96);
+    let sm = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) };
+    let px = if sm > 0 {
+        sm
+    } else {
+        unsafe { GetSystemMetrics(SM_CXSMICON) }
+    };
+    px.clamp(16, 64)
+}
+
+unsafe fn destroy_cached_tray_icons() {
+    for slot in [&TRAY_ICON_VI, &TRAY_ICON_EN, &TRAY_ICON_PAUSED] {
+        slot.with(|cell| {
+            if let Some(ic) = cell.borrow_mut().take() {
+                unsafe {
+                    let _ = DestroyIcon(ic);
+                }
+            }
+        });
+    }
+    TRAY_ICON_SIZE.with(|c| c.set(0));
 }
 
 /// Runs the native Win32 System Tray icon (`V` / `E` Aurora badge) and right-click quick menu.
@@ -206,7 +279,10 @@ impl SystemTrayRunner {
                     let _ = ChangeWindowMessageFilterEx(hwnd, taskbar_msg, MSGFLT_ALLOW, None);
                 }
 
-                // Initial add (with retry timer if Explorer's taskbar isn't ready yet during Admin logon!)
+                enable_win32_dark_popup_menus();
+                TRAY_RETRY_COUNT.with(|c| c.set(0));
+
+                // Initial add (with bounded retry timer if Explorer's taskbar isn't ready yet during Admin logon!)
                 let added = refresh_tray_icon_in_tls(hwnd, &state, true);
                 if !added {
                     let _ = SetTimer(hwnd, TRAY_RETRY_ADD_TIMER_ID, 1500, None);
@@ -219,19 +295,7 @@ impl SystemTrayRunner {
                     DispatchMessageW(&msg);
                 }
 
-                let _ = KillTimer(hwnd, TRAY_CLICK_TIMER_ID);
-                let _ = KillTimer(hwnd, TRAY_RETRY_ADD_TIMER_ID);
-                remove_tray_icon(hwnd);
-                TRAY_ICON_VI.with(|cell| {
-                    if let Some(ic) = cell.borrow_mut().take() {
-                        let _ = DestroyIcon(ic);
-                    }
-                });
-                TRAY_ICON_EN.with(|cell| {
-                    if let Some(ic) = cell.borrow_mut().take() {
-                        let _ = DestroyIcon(ic);
-                    }
-                });
+                destroy_cached_tray_icons();
                 TRAY_ICON_ADDED.with(|c| *c.borrow_mut() = false);
                 let _ = UnregisterClassW(PCWSTR(class_name.as_ptr()), hinstance);
                 stopped_clone.store(true, Ordering::SeqCst);
@@ -297,17 +361,24 @@ fn truncate_utf16_no_split_surrogate(s: &str, max_units: usize) -> Vec<u16> {
     out
 }
 
-unsafe fn get_or_create_cached_badge_hicon(vietnamese: bool) -> Option<HICON> {
-    let slot = if vietnamese {
-        &TRAY_ICON_VI
-    } else {
-        &TRAY_ICON_EN
+unsafe fn get_or_create_cached_badge_hicon(visual: TrayBadgeVisual) -> Option<HICON> {
+    let target_size = current_tray_icon_pixel_size();
+    let cached_size = TRAY_ICON_SIZE.with(Cell::get);
+    if cached_size != target_size {
+        unsafe { destroy_cached_tray_icons() };
+        TRAY_ICON_SIZE.with(|c| c.set(target_size));
+    }
+
+    let slot = match visual {
+        TrayBadgeVisual::Vietnamese => &TRAY_ICON_VI,
+        TrayBadgeVisual::English => &TRAY_ICON_EN,
+        TrayBadgeVisual::Paused => &TRAY_ICON_PAUSED,
     };
     slot.with(|cell| {
         if let Some(existing) = *cell.borrow() {
             return Some(existing);
         }
-        let created = unsafe { create_badge_hicon(vietnamese) };
+        let created = unsafe { create_badge_hicon_styled(visual, target_size) };
         *cell.borrow_mut() = created;
         created
     })
@@ -328,7 +399,16 @@ unsafe fn add_or_update_tray_icon(
     is_initial_add: bool,
 ) -> bool {
     let cfg = state.engine_config();
-    let badge_icon = unsafe { get_or_create_cached_badge_hicon(cfg.vietnamese_enabled) };
+    let plat = state.platform_settings();
+    let bypass = state.bypass_reason();
+    let visual = if bypass.is_some() {
+        TrayBadgeVisual::Paused
+    } else if cfg.vietnamese_enabled {
+        TrayBadgeVisual::Vietnamese
+    } else {
+        TrayBadgeVisual::English
+    };
+    let badge_icon = unsafe { get_or_create_cached_badge_hicon(visual) };
 
     let method_label = match cfg.input_method {
         InputMethod::Telex => "Telex",
@@ -337,12 +417,13 @@ unsafe fn add_or_update_tray_icon(
         InputMethod::Viqr => "VIQR",
         InputMethod::Custom => "Custom",
     };
-    let mode_str = if let Some(bypass) = state.bypass_reason() {
-        format!("MinKey — Tạm ngắt Hook ({bypass})\nClick phải để làm mới hoặc đổi quy tắc")
+    let hk_summary = plat.vi_toggle_hotkey_summary();
+    let mode_str = if let Some(reason) = bypass {
+        format!("MinKey — Tạm ngắt Hook ({reason})\nClick phải để làm mới hoặc đổi quy tắc")
     } else if cfg.vietnamese_enabled {
-        format!("MinKey by Quốc Minh — Tiếng Việt ({method_label})\nCtrl+Shift hoặc Alt+Z để chuyển")
+        format!("MinKey — Tiếng Việt ({method_label})\nPhím chuyển: {hk_summary}")
     } else {
-        "MinKey by Quốc Minh — Tiếng Anh (EN)\nCtrl+Shift hoặc Alt+Z để chuyển".to_string()
+        format!("MinKey — Tiếng Anh (EN)\nPhím chuyển: {hk_summary}")
     };
 
     let mut nid = NOTIFYICONDATAW {
@@ -475,6 +556,17 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_DPICHANGED => {
+            unsafe { destroy_cached_tray_icons() };
+            if let Some(state) = GLOBAL_TRAY_STATE.read().ok().and_then(|g| g.as_ref().cloned()) {
+                let _ = unsafe { refresh_tray_icon_in_tls(hwnd, &state, false) };
+            }
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            unsafe { enable_win32_dark_popup_menus() };
+            LRESULT(0)
+        }
         WM_TIMER => {
             if wparam.0 == TRAY_CLICK_TIMER_ID {
                 unsafe {
@@ -484,12 +576,22 @@ unsafe extern "system" fn tray_wnd_proc(
                 {
                     state.toggle_vietnamese_mode();
                 }
-            } else if wparam.0 == TRAY_RETRY_ADD_TIMER_ID
-                && let Some(state) = GLOBAL_TRAY_STATE.read().ok().and_then(|g| g.as_ref().cloned())
-                && unsafe { refresh_tray_icon_in_tls(hwnd, &state, true) }
-            {
-                unsafe {
-                    let _ = KillTimer(hwnd, TRAY_RETRY_ADD_TIMER_ID);
+            } else if wparam.0 == TRAY_RETRY_ADD_TIMER_ID {
+                let retries = TRAY_RETRY_COUNT.with(|c| {
+                    let n = c.get().saturating_add(1);
+                    c.set(n);
+                    n
+                });
+                let added = GLOBAL_TRAY_STATE
+                    .read()
+                    .ok()
+                    .and_then(|g| g.as_ref().cloned())
+                    .is_some_and(|state| unsafe { refresh_tray_icon_in_tls(hwnd, &state, true) });
+                // Stop retrying once added OR after MAX_TRAY_ADD_RETRIES (prevents infinite GPO timer — `BUG-34`)
+                if added || retries >= MAX_TRAY_ADD_RETRIES {
+                    unsafe {
+                        let _ = KillTimer(hwnd, TRAY_RETRY_ADD_TIMER_ID);
+                    }
                 }
             }
             LRESULT(0)
@@ -546,10 +648,40 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
-            unsafe { PostQuitMessage(0) };
+            // Clean up timers and tray icon BEFORE `HWND` finishes destroying (`BUG-24` — zero ghost icon!)
+            unsafe {
+                let _ = KillTimer(hwnd, TRAY_CLICK_TIMER_ID);
+                let _ = KillTimer(hwnd, TRAY_RETRY_ADD_TIMER_ID);
+                remove_tray_icon(hwnd);
+                PostQuitMessage(0);
+            }
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+unsafe fn append_menu_item(
+    menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
+    id: usize,
+    text: &str,
+    checked: bool,
+) {
+    let wide: Vec<u16> = format!("{text}\0").encode_utf16().collect();
+    let flags = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
+    unsafe {
+        let _ = AppendMenuW(menu, flags, id, PCWSTR(wide.as_ptr()));
+    }
+}
+
+unsafe fn append_submenu(
+    parent: windows::Win32::UI::WindowsAndMessaging::HMENU,
+    child: windows::Win32::UI::WindowsAndMessaging::HMENU,
+    title: &str,
+) {
+    let wide: Vec<u16> = format!("{title}\0").encode_utf16().collect();
+    unsafe {
+        let _ = AppendMenuW(parent, MF_POPUP, child.0 as usize, PCWSTR(wide.as_ptr()));
     }
 }
 
@@ -560,13 +692,11 @@ unsafe fn show_context_menu(hwnd: HWND, state: &SharedState) {
 
     let cfg = state.engine_config();
     let plat = state.platform_settings();
+    let profiles = state.tray_profiles();
+    let cur_app = state.current_external_app();
 
-    let add_item = |id: usize, text: &str, checked: bool| {
-        let wide: Vec<u16> = format!("{text}\0").encode_utf16().collect();
-        let flags = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
-        unsafe {
-            let _ = AppendMenuW(hmenu, flags, id, PCWSTR(wide.as_ptr()));
-        }
+    let add_item = |id: usize, text: &str, checked: bool| unsafe {
+        append_menu_item(hmenu, id, text, checked);
     };
     let add_sep = || unsafe {
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
@@ -581,49 +711,137 @@ unsafe fn show_context_menu(hwnd: HWND, state: &SharedState) {
         add_sep();
     }
 
+    let hk_label = plat.vi_toggle_hotkey_summary();
     add_item(
         CMD_TOGGLE_VI,
-        "Bật gõ Tiếng Việt (Ctrl+Shift / Alt+Z)",
+        &format!("Bật gõ Tiếng Việt ({hk_label})"),
         cfg.vietnamese_enabled,
     );
     add_sep();
-    add_item(
-        CMD_METHOD_TELEX,
-        "Kiểu gõ Telex",
-        cfg.input_method == InputMethod::Telex,
-    );
-    add_item(
-        CMD_METHOD_SIMPLE_TELEX,
-        "Kiểu gõ Simple Telex",
-        cfg.input_method == InputMethod::SimpleTelex,
-    );
-    add_item(
-        CMD_METHOD_VNI,
-        "Kiểu gõ VNI",
-        cfg.input_method == InputMethod::Vni,
-    );
-    add_item(
-        CMD_METHOD_VIQR,
-        "Kiểu gõ VIQR",
-        cfg.input_method == InputMethod::Viqr,
-    );
-    add_item(
-        CMD_METHOD_CUSTOM,
-        "Kiểu gõ Tự định nghĩa (Custom)",
-        cfg.input_method == InputMethod::Custom,
-    );
+
+    // Submenu: Kiểu gõ
+    if let Ok(sub_method) = unsafe { CreatePopupMenu() } {
+        unsafe {
+            append_menu_item(sub_method, CMD_METHOD_TELEX, "Telex", cfg.input_method == InputMethod::Telex);
+            append_menu_item(
+                sub_method,
+                CMD_METHOD_SIMPLE_TELEX,
+                "Simple Telex",
+                cfg.input_method == InputMethod::SimpleTelex,
+            );
+            append_menu_item(sub_method, CMD_METHOD_VNI, "VNI", cfg.input_method == InputMethod::Vni);
+            append_menu_item(sub_method, CMD_METHOD_VIQR, "VIQR", cfg.input_method == InputMethod::Viqr);
+            append_menu_item(
+                sub_method,
+                CMD_METHOD_CUSTOM,
+                "Tự định nghĩa (Custom)",
+                cfg.input_method == InputMethod::Custom,
+            );
+            let m_name = match cfg.input_method {
+                InputMethod::Telex => "Telex",
+                InputMethod::SimpleTelex => "Simple Telex",
+                InputMethod::Vni => "VNI",
+                InputMethod::Viqr => "VIQR",
+                InputMethod::Custom => "Custom",
+            };
+            append_submenu(hmenu, sub_method, &format!("Kiểu gõ ({m_name})"));
+        }
+    }
+
+    // Submenu: Bảng mã (`FEAT-06`)
+    if let Ok(sub_charset) = unsafe { CreatePopupMenu() } {
+        unsafe {
+            append_menu_item(
+                sub_charset,
+                CMD_CHARSET_UNICODE,
+                "Unicode dựng sẵn (Khuyên dùng)",
+                cfg.charset == Charset::Unicode,
+            );
+            append_menu_item(
+                sub_charset,
+                CMD_CHARSET_NFD,
+                "Unicode tổ hợp (NFD)",
+                cfg.charset == Charset::UnicodeComposite,
+            );
+            append_menu_item(
+                sub_charset,
+                CMD_CHARSET_VNI,
+                "VNI Windows",
+                cfg.charset == Charset::VniWindows,
+            );
+            append_menu_item(
+                sub_charset,
+                CMD_CHARSET_TCVN3,
+                "TCVN3 (ABC)",
+                cfg.charset == Charset::Tcvn3,
+            );
+            append_menu_item(
+                sub_charset,
+                CMD_CHARSET_CP1258,
+                "Windows CP1258",
+                cfg.charset == Charset::Cp1258,
+            );
+            let cs_name = match cfg.charset {
+                Charset::Unicode => "Unicode",
+                Charset::UnicodeComposite => "Unicode NFD",
+                Charset::VniWindows => "VNI Windows",
+                Charset::Tcvn3 => "TCVN3",
+                Charset::Cp1258 => "CP1258",
+            };
+            append_submenu(hmenu, sub_charset, &format!("Bảng mã ({cs_name})"));
+        }
+    }
+
+    // Submenu: Quy tắc đặt dấu
+    if let Ok(sub_tone) = unsafe { CreatePopupMenu() } {
+        unsafe {
+            append_menu_item(
+                sub_tone,
+                CMD_TONE_MODERN,
+                "Chuẩn mới (hoà, thuỷ)",
+                cfg.tone_style == ToneStyle::Modern,
+            );
+            append_menu_item(
+                sub_tone,
+                CMD_TONE_TRADITIONAL,
+                "Chuẩn cũ (hòa, thủy)",
+                cfg.tone_style == ToneStyle::Traditional,
+            );
+            let t_name = if cfg.tone_style == ToneStyle::Modern {
+                "Chuẩn mới"
+            } else {
+                "Chuẩn cũ"
+            };
+            append_submenu(hmenu, sub_tone, &format!("Quy tắc đặt dấu ({t_name})"));
+        }
+    }
+
+    // Submenu: Hồ sơ (`FEAT-06`)
+    if !profiles.is_empty()
+        && let Ok(sub_prof) = unsafe { CreatePopupMenu() }
+    {
+        for (idx, p) in profiles.iter().take(CMD_PROFILE_MAX - CMD_PROFILE_BASE).enumerate() {
+            unsafe {
+                append_menu_item(sub_prof, CMD_PROFILE_BASE + idx, &p.name, p.active);
+            }
+        }
+        unsafe {
+            append_submenu(hmenu, sub_prof, "Chuyển Hồ sơ (Profiles)");
+        }
+    }
+
     add_sep();
+    let qc_label = plat.quick_convert_hotkey.display_label();
     add_item(
-        CMD_TONE_MODERN,
-        "Đặt dấu chuẩn mới (hoà, thuỷ)",
-        cfg.tone_style == ToneStyle::Modern,
+        CMD_QUICK_CONVERT_CLIP,
+        &format!("Chuyển mã nhanh Clipboard ({qc_label})"),
+        false,
     );
     add_item(
-        CMD_TONE_TRADITIONAL,
-        "Đặt dấu chuẩn cũ (hòa, thủy)",
-        cfg.tone_style == ToneStyle::Traditional,
+        CMD_TOGGLE_SNIPPETS,
+        "Gõ tắt thông minh (Snippets)",
+        cfg.snippets_enabled,
     );
-    add_sep();
     add_item(
         CMD_SMART_ENGLISH,
         "Tự khôi phục từ Tiếng Anh",
@@ -634,12 +852,60 @@ unsafe fn show_context_menu(hwnd: HWND, state: &SharedState) {
         "Sửa lỗi gợi ý thanh địa chỉ trình duyệt",
         plat.injection_mode != InjectionMode::FastAtomic,
     );
+
+    // Quick Per-App rule for active external window (`FEAT-06`)
+    if !cur_app.exe_name.is_empty()
+        && let Ok(sub_app) = unsafe { CreatePopupMenu() }
+    {
+        let exe_l = cur_app.exe_name.to_ascii_lowercase();
+        let current_rule = plat
+            .per_app_rules
+            .get(&exe_l)
+            .copied()
+            .unwrap_or(AppInputRule::RememberLast);
+        unsafe {
+            append_menu_item(
+                sub_app,
+                CMD_APP_RULE_REMEMBER,
+                "Nhớ trạng thái gần nhất",
+                current_rule == AppInputRule::RememberLast,
+            );
+            append_menu_item(
+                sub_app,
+                CMD_APP_RULE_FORCE_VI,
+                "Luôn bật Tiếng Việt",
+                current_rule == AppInputRule::ForceVietnamese,
+            );
+            append_menu_item(
+                sub_app,
+                CMD_APP_RULE_FORCE_EN,
+                "Luôn bật Tiếng Anh",
+                current_rule == AppInputRule::ForceEnglish,
+            );
+            append_menu_item(
+                sub_app,
+                CMD_APP_RULE_BYPASS,
+                "Tạm ngắt Hook (Game / Anti-Cheat)",
+                current_rule == AppInputRule::BypassHook,
+            );
+            append_submenu(hmenu, sub_app, &format!("Ứng dụng: {}", cur_app.exe_name));
+        }
+    }
+
     add_sep();
     add_item(
         CMD_REINSTALL_HOOK,
         "Làm mới bộ gõ (Khởi động lại Hook)",
         false,
     );
+    add_item(CMD_CHECK_UPDATES, "Kiểm tra cập nhật...", false);
+    if !is_running_as_admin() {
+        add_item(
+            CMD_RELAUNCH_ADMIN,
+            "Chạy lại với quyền Administrator...",
+            false,
+        );
+    }
     add_item(CMD_OPEN_DASHBOARD, "Mở Bảng điều khiển MinKey...", false);
     add_item(CMD_QUIT, "Thoát MinKey", false);
 
@@ -692,6 +958,31 @@ unsafe fn show_context_menu(hwnd: HWND, state: &SharedState) {
                 c.input_method = InputMethod::Custom;
                 state.update_engine_config_from_tray(c);
             }
+            CMD_CHARSET_UNICODE => {
+                let mut c = state.engine_config();
+                c.charset = Charset::Unicode;
+                state.update_engine_config_from_tray(c);
+            }
+            CMD_CHARSET_NFD => {
+                let mut c = state.engine_config();
+                c.charset = Charset::UnicodeComposite;
+                state.update_engine_config_from_tray(c);
+            }
+            CMD_CHARSET_VNI => {
+                let mut c = state.engine_config();
+                c.charset = Charset::VniWindows;
+                state.update_engine_config_from_tray(c);
+            }
+            CMD_CHARSET_TCVN3 => {
+                let mut c = state.engine_config();
+                c.charset = Charset::Tcvn3;
+                state.update_engine_config_from_tray(c);
+            }
+            CMD_CHARSET_CP1258 => {
+                let mut c = state.engine_config();
+                c.charset = Charset::Cp1258;
+                state.update_engine_config_from_tray(c);
+            }
             CMD_TONE_MODERN => {
                 let mut c = state.engine_config();
                 c.tone_style = ToneStyle::Modern;
@@ -701,6 +992,16 @@ unsafe fn show_context_menu(hwnd: HWND, state: &SharedState) {
                 let mut c = state.engine_config();
                 c.tone_style = ToneStyle::Traditional;
                 state.update_engine_config_from_tray(c);
+            }
+            CMD_TOGGLE_SNIPPETS => {
+                let mut c = state.engine_config();
+                c.snippets_enabled = !c.snippets_enabled;
+                state.update_engine_config_from_tray(c);
+            }
+            CMD_QUICK_CONVERT_CLIP => {
+                state.emit(PlatformEvent::TrayQuickAction(
+                    TrayQuickAction::QuickConvertClipboard,
+                ));
             }
             CMD_SMART_ENGLISH => {
                 let mut c = state.engine_config();
@@ -716,8 +1017,37 @@ unsafe fn show_context_menu(hwnd: HWND, state: &SharedState) {
                 };
                 state.update_platform_settings_from_tray(p);
             }
+            CMD_APP_RULE_REMEMBER
+            | CMD_APP_RULE_FORCE_VI
+            | CMD_APP_RULE_FORCE_EN
+            | CMD_APP_RULE_BYPASS => {
+                if !cur_app.exe_name.is_empty() {
+                    let rule = match cmd {
+                        CMD_APP_RULE_FORCE_VI => AppInputRule::ForceVietnamese,
+                        CMD_APP_RULE_FORCE_EN => AppInputRule::ForceEnglish,
+                        CMD_APP_RULE_BYPASS => AppInputRule::BypassHook,
+                        _ => AppInputRule::RememberLast,
+                    };
+                    state.emit(PlatformEvent::TrayQuickAction(
+                        TrayQuickAction::SetCurrentAppRule {
+                            exe_name: cur_app.exe_name,
+                            rule,
+                        },
+                    ));
+                }
+            }
             CMD_REINSTALL_HOOK => {
                 state.emit(PlatformEvent::RequestReinstallHook);
+            }
+            CMD_CHECK_UPDATES => {
+                state.emit(PlatformEvent::TrayQuickAction(
+                    TrayQuickAction::CheckForUpdates,
+                ));
+            }
+            CMD_RELAUNCH_ADMIN => {
+                state.emit(PlatformEvent::TrayQuickAction(
+                    TrayQuickAction::RelaunchAsAdmin,
+                ));
             }
             CMD_OPEN_DASHBOARD => {
                 state.emit(PlatformEvent::RequestOpenDashboard);
@@ -729,6 +1059,16 @@ unsafe fn show_context_menu(hwnd: HWND, state: &SharedState) {
                 state.emit(PlatformEvent::RequestQuit);
                 let _ = PostMessageW(hwnd, WM_TRAY_SHUTDOWN, WPARAM(0), LPARAM(0));
             }
+            c if (CMD_PROFILE_BASE..CMD_PROFILE_MAX).contains(&c) => {
+                let idx = c - CMD_PROFILE_BASE;
+                if let Some(prof) = profiles.get(idx) {
+                    state.emit(PlatformEvent::TrayQuickAction(
+                        TrayQuickAction::SwitchProfile {
+                            profile_id: prof.id.clone(),
+                        },
+                    ));
+                }
+            }
             _ => {}
         }
     }
@@ -737,13 +1077,28 @@ unsafe fn show_context_menu(hwnd: HWND, state: &SharedState) {
 /// Renders a crisp 4x-supersampled Glass Keycap squircle badge (`V` in Aurora Indigo-Cyan, `E` in Obsidian Slate)
 /// with TrueType `Segoe UI Variable Display` typography. Returns premultiplied BGRA pixels (`size * size`).
 pub fn render_tray_badge_bgra(vietnamese: bool, size: i32) -> Vec<u32> {
+    let visual = if vietnamese {
+        TrayBadgeVisual::Vietnamese
+    } else {
+        TrayBadgeVisual::English
+    };
+    render_tray_badge_visual_bgra(visual, size)
+}
+
+fn render_tray_badge_visual_bgra(visual: TrayBadgeVisual, size: i32) -> Vec<u32> {
     let size = size.clamp(16, 128);
     let ss: i32 = 4;
     let hi = (size * ss) as usize;
     let hi_f = hi as f32;
+    let vietnamese = visual == TrayBadgeVisual::Vietnamese;
+    let paused = visual == TrayBadgeVisual::Paused;
 
-    // 1. Rasterize ultra-sharp TrueType 'V' or 'E' glyph mask at 4x resolution via Win32 GDI
-    let glyph_text = if vietnamese { "V" } else { "E" };
+    // 1. Rasterize ultra-sharp TrueType 'V', 'E', or 'P' (Paused/Bypass) glyph mask at 4x resolution via Win32 GDI
+    let glyph_text = match visual {
+        TrayBadgeVisual::Vietnamese => "V",
+        TrayBadgeVisual::English => "E",
+        TrayBadgeVisual::Paused => "P",
+    };
     let glyph_alpha = unsafe { rasterize_tray_glyph_alpha(glyph_text, hi as i32) };
 
     // 2. Render 4x supersampled Frosted Aurora Glass Keycap matching MinKey's official icon
@@ -778,7 +1133,14 @@ pub fn render_tray_badge_bgra(vietnamese: bool, size: i32) -> Vec<u32> {
 
             // Diagonal backdrop gradient
             let diag = (tx * 0.55 + ty * 0.45).clamp(0.0, 1.0);
-            let (mut r, mut g, mut b) = if vietnamese {
+            let (mut r, mut g, mut b) = if paused {
+                // Warm Amber-Bronze for Game/Per-App Bypass (`FEAT-06`)
+                (
+                    180.0 + (217.0 - 180.0) * diag,
+                    83.0 + (119.0 - 83.0) * diag,
+                    9.0 + (6.0 - 9.0) * diag,
+                )
+            } else if vietnamese {
                 // Royal Indigo (#3B2FC9) -> Violet (#6366F1) -> Cyber Cyan (#06B6D4)
                 if diag < 0.5 {
                     let t = diag * 2.0;
@@ -1008,16 +1370,16 @@ unsafe fn rasterize_tray_glyph_alpha(text: &str, hi_size: i32) -> Vec<f32> {
     alpha
 }
 
-/// Converts the 4x-supersampled Glass Keycap badge into a native Win32 32-bit ARGB `HICON`.
-unsafe fn create_badge_hicon(vietnamese: bool) -> Option<HICON> {
-    const SIZE: i32 = 32;
-    let rendered = render_tray_badge_bgra(vietnamese, SIZE);
+/// Converts the 4x-supersampled Glass Keycap badge into a native DPI-matched Win32 32-bit ARGB `HICON` (`BUG-25`).
+unsafe fn create_badge_hicon_styled(visual: TrayBadgeVisual, size: i32) -> Option<HICON> {
+    let size = size.clamp(16, 64);
+    let rendered = render_tray_badge_visual_bgra(visual, size);
 
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: SIZE,
-            biHeight: -SIZE, // top-down DIB
+            biWidth: size,
+            biHeight: -size, // top-down DIB
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
@@ -1041,12 +1403,13 @@ unsafe fn create_badge_hicon(vietnamese: bool) -> Option<HICON> {
     }
 
     let pixels = unsafe {
-        std::slice::from_raw_parts_mut(bits_ptr as *mut u32, (SIZE * SIZE) as usize)
+        std::slice::from_raw_parts_mut(bits_ptr as *mut u32, (size * size) as usize)
     };
     pixels.copy_from_slice(&rendered);
 
-    let mask_bytes = [0u8; (SIZE * SIZE / 8) as usize];
-    let hbm_mask = unsafe { CreateBitmap(SIZE, SIZE, 1, 1, Some(mask_bytes.as_ptr().cast())) };
+    let mask_stride = ((size as usize).div_ceil(16)) * 2;
+    let mask_bytes = vec![0u8; mask_stride * (size as usize)];
+    let hbm_mask = unsafe { CreateBitmap(size, size, 1, 1, Some(mask_bytes.as_ptr().cast())) };
 
     let icon_info = ICONINFO {
         fIcon: true.into(),

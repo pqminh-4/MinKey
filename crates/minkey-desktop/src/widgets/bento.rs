@@ -1,9 +1,9 @@
-use iced::widget::{button, column, container, mouse_area, row, space, text, toggler};
+use iced::widget::{button, column, container, mouse_area, row, space, text, toggler, tooltip};
 use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding, Shadow};
 
 use crate::icons::{IconKind, icon};
 use crate::theme::{
-    PaletteTokens, bento_container_style, colored_toggler_style, glass_gradient, pill_track_style,
+    PaletteTokens, bento_container_style, colored_toggler_style, glass_fill, pill_track_style,
     toggler_style,
 };
 use crate::widgets::liquid_orb::{brand_emblem, liquid_glass_panel, luminous_icon_orb};
@@ -37,12 +37,34 @@ pub fn bento_card<'a, Message: 'static>(
 }
 
 /// True optical Top-Lit Cut-Glass card (Canvas Fresnel perimeter + GPU soft elevation shadow).
+/// In Lite (`tiny-skia`) mode, renders directly as a single flat frosted container (zero Stack, zero Canvas, zero Shadow).
 pub fn optical_glass_card<'a, Message: 'static>(
     p: PaletteTokens,
     radius: f32,
     padding: Padding,
     content: impl Into<Element<'a, Message>>,
 ) -> container::Container<'a, Message> {
+    if p.is_lite {
+        let rim = if p.is_dark {
+            Color::from_rgba(0.88, 0.95, 1.0, 0.26)
+        } else {
+            p.border_glass
+        };
+        return container(content)
+            .padding(padding)
+            .style(move |_| container::Style {
+                background: Some(glass_fill(p, p.bg_glass_top, p.bg_glass_bottom)),
+                text_color: Some(p.text_primary),
+                border: Border {
+                    color: rim,
+                    width: 1.0,
+                    radius: radius.into(),
+                },
+                shadow: Shadow::default(),
+                snap: true,
+            });
+    }
+
     let inner = container(content)
         .padding(padding)
         .width(Length::Fill)
@@ -180,27 +202,57 @@ pub fn glass_nav_rail<'a, T: Copy + PartialEq + 'static, Message: Clone + 'stati
 
     let (sys_id, sys_ic, sys_label) = bottom_item;
     let sys_btn = nav_rail_item(p, sys_id, sys_ic, sys_label, sys_id == active, &on_select);
-    let drag_fill = mouse_area(space::vertical()).on_press(on_drag);
-
-    let rail_inner = container(
-        column![
-            container(brand_header).padding(Padding {
-                top: 6.0,
-                right: 4.0,
-                bottom: 20.0,
-                left: 6.0,
-            }),
-            nav_col,
-            drag_fill,
-            sys_btn,
-        ]
-        .spacing(4)
-        .width(Length::Fill)
-        .height(Length::Fill),
+    // Give the frameless drag spacer full width & height so dragging works anywhere on empty rail (`BUG-17`).
+    let drag_fill = mouse_area(
+        container(space::vertical())
+            .width(Length::Fill)
+            .height(Length::Fill),
     )
-    .padding(Padding::from([14, 12]))
+    .on_press(on_drag);
+
+    let rail_col = column![
+        container(brand_header).padding(Padding {
+            top: 6.0,
+            right: 4.0,
+            bottom: 20.0,
+            left: 6.0,
+        }),
+        nav_col,
+        drag_fill,
+        sys_btn,
+    ]
+    .spacing(4)
     .width(Length::Fill)
     .height(Length::Fill);
+
+    if p.is_lite {
+        let rim = if p.is_dark {
+            Color::from_rgba(0.88, 0.95, 1.0, 0.26)
+        } else {
+            p.border_glass
+        };
+        return container(rail_col)
+            .padding(Padding::from([14, 12]))
+            .width(Length::Fixed(186.0))
+            .height(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(glass_fill(p, p.bg_rail_top, p.bg_rail_bottom)),
+                text_color: Some(p.text_primary),
+                border: Border {
+                    color: rim,
+                    width: 1.0,
+                    radius: 18.0.into(),
+                },
+                shadow: Shadow::default(),
+                snap: true,
+            })
+            .into();
+    }
+
+    let rail_inner = container(rail_col)
+        .padding(Padding::from([14, 12]))
+        .width(Length::Fill)
+        .height(Length::Fill);
 
     container(liquid_glass_panel(p, 18.0, true, rail_inner))
         .width(Length::Fixed(186.0))
@@ -282,12 +334,12 @@ fn nav_rail_item<'a, T: Copy + 'static, Message: Clone + 'static>(
         .style(move |_, status| {
             let (bg, border_c) = if is_active {
                 (
-                    Some(glass_gradient(p.bg_pill_active_top, p.bg_pill_active_bottom)),
+                    Some(glass_fill(p, p.bg_pill_active_top, p.bg_pill_active_bottom)),
                     p.border_glass_bright,
                 )
             } else if matches!(status, button::Status::Hovered) {
                 (
-                    Some(glass_gradient(p.bg_glass_top, p.bg_glass_bottom)),
+                    Some(glass_fill(p, p.bg_glass_top, p.bg_glass_bottom)),
                     p.border_subtle,
                 )
             } else {
@@ -349,14 +401,14 @@ pub fn segmented_bar<'a, T: Copy + PartialEq + 'static, Message: Clone + 'static
         .style(move |_, status| {
             let (bg, border_c, txt) = if is_active {
                 (
-                    Some(glass_gradient(p.bg_pill_active_top, p.bg_pill_active_bottom)),
+                    Some(glass_fill(p, p.bg_pill_active_top, p.bg_pill_active_bottom)),
                     p.border_glass_bright,
                     if p.is_dark { Color::WHITE } else { p.accent },
                 )
             } else {
                 match status {
                     button::Status::Hovered => (
-                        Some(glass_gradient(p.bg_glass_top, p.bg_glass_bottom)),
+                        Some(glass_fill(p, p.bg_glass_top, p.bg_glass_bottom)),
                         Color::TRANSPARENT,
                         p.text_primary,
                     ),
@@ -464,6 +516,32 @@ pub fn status_pill<'a, Message: 'static>(
             ..container::Style::default()
         })
         .into()
+}
+
+pub fn tip<'a, Message: 'static>(
+    content: impl Into<Element<'a, Message>>,
+    label: &'a str,
+    p: PaletteTokens,
+) -> Element<'a, Message> {
+    tooltip(
+        content,
+        container(text(label).size(11.0).color(p.text_primary))
+            .padding(Padding::from([5, 9]))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(p.bg_overlay)),
+                text_color: Some(p.text_primary),
+                border: Border {
+                    color: p.border_strong,
+                    width: 1.0,
+                    radius: 8.0.into(),
+                },
+                shadow: p.popover_shadow(),
+                snap: true,
+            }),
+        tooltip::Position::Bottom,
+    )
+    .gap(6)
+    .into()
 }
 
 pub fn banner<'a, Message: 'static>(

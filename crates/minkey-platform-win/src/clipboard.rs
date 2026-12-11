@@ -6,8 +6,8 @@ use std::time::Duration;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
-    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
-    RemoveClipboardFormatListener, SetClipboardData,
+    GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
@@ -20,6 +20,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
+use crate::state::SharedState;
+
 const CF_BITMAP_ID: u32 = 2;
 const CF_DIB_ID: u32 = 8;
 const CF_UNICODETEXT_ID: u32 = 13;
@@ -31,6 +33,7 @@ const WM_CLIP_SHUTDOWN: u32 = WM_APP + 301;
 
 static CACHED_CLIPBOARD_TEXT: OnceLock<RwLock<String>> = OnceLock::new();
 static CLIP_FORMATS: OnceLock<ExtraClipboardFormats> = OnceLock::new();
+static GLOBAL_CLIP_STATE: RwLock<Option<Arc<SharedState>>> = RwLock::new(None);
 
 struct ExtraClipboardFormats {
     png: u32,
@@ -40,6 +43,7 @@ struct ExtraClipboardFormats {
     exclude_monitor: u32,
     can_include_history: u32,
     can_upload_cloud: u32,
+    viewer_ignore: u32,
 }
 
 fn extra_formats() -> &'static ExtraClipboardFormats {
@@ -56,12 +60,59 @@ fn extra_formats() -> &'static ExtraClipboardFormats {
             exclude_monitor: reg("ExcludeClipboardContentFromMonitorProcessing"),
             can_include_history: reg("CanIncludeInClipboardHistory"),
             can_upload_cloud: reg("CanUploadClipboardContent"),
+            viewer_ignore: reg("Clipboard Viewer Ignore"),
         }
     })
 }
 
 fn cache_slot() -> &'static RwLock<String> {
     CACHED_CLIPBOARD_TEXT.get_or_init(|| RwLock::new(String::new()))
+}
+
+fn clear_cached_clipboard_text() {
+    if let Ok(mut guard) = cache_slot().write() {
+        guard.clear();
+    }
+}
+
+/// Returns the monotonic Windows clipboard sequence number (changes on every clipboard write).
+pub fn clipboard_sequence_number() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+/// Returns `true` when the active clipboard item carries privacy / password-manager exclusion flags
+/// (`ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer Ignore`, or
+/// `CanIncludeInClipboardHistory == 0`) (`BUG-11`).
+pub fn is_clipboard_excluded_from_monitoring() -> bool {
+    let fmts = extra_formats();
+    unsafe {
+        if (fmts.exclude_monitor != 0 && IsClipboardFormatAvailable(fmts.exclude_monitor).is_ok())
+            || (fmts.viewer_ignore != 0 && IsClipboardFormatAvailable(fmts.viewer_ignore).is_ok())
+        {
+            return true;
+        }
+        if fmts.can_include_history != 0
+            && IsClipboardFormatAvailable(fmts.can_include_history).is_ok()
+            && open_clipboard_with_retry()
+        {
+            let mut excluded = false;
+            if let Ok(handle) = GetClipboardData(fmts.can_include_history)
+                && !handle.0.is_null()
+            {
+                let hglobal = HGLOBAL(handle.0);
+                if GlobalSize(hglobal) >= 4 {
+                    let ptr = GlobalLock(hglobal) as *const u32;
+                    if !ptr.is_null() {
+                        excluded = *ptr == 0;
+                        let _ = GlobalUnlock(hglobal);
+                    }
+                }
+            }
+            let _ = CloseClipboard();
+            return excluded;
+        }
+    }
+    false
 }
 
 /// Lock-free / non-blocking read of the most recently observed clipboard text (capped at 8K UTF-16 units).
@@ -74,6 +125,24 @@ pub fn read_cached_clipboard_text() -> String {
 }
 
 fn refresh_cached_clipboard_text() {
+    // Only inspect clipboard when at least one enabled `{{clipboard}}` snippet exists (`BUG-11`):
+    // avoids forcing Excel/Word delayed rendering and never touches secrets when unneeded!
+    let should_monitor = GLOBAL_CLIP_STATE
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.has_clipboard_snippet()))
+        .unwrap_or(false);
+    if !should_monitor {
+        clear_cached_clipboard_text();
+        return;
+    }
+
+    // Honor password manager exclusion formats (1Password, Bitwarden, KeePass, Windows Hello)!
+    if is_clipboard_excluded_from_monitoring() {
+        clear_cached_clipboard_text();
+        return;
+    }
+
     let text = read_clipboard_text_capped(MAX_CACHED_SNIPPET_CLIPBOARD_UNITS).unwrap_or_default();
     if let Ok(mut guard) = cache_slot().write() {
         *guard = text;
@@ -88,7 +157,10 @@ pub struct ClipboardCacheRunner {
 }
 
 impl ClipboardCacheRunner {
-    pub fn start() -> Self {
+    pub fn start(state: Arc<SharedState>) -> Self {
+        if let Ok(mut slot) = GLOBAL_CLIP_STATE.write() {
+            *slot = Some(state);
+        }
         refresh_cached_clipboard_text();
 
         let hwnd_raw = Arc::new(AtomicIsize::new(0));
@@ -136,7 +208,6 @@ impl ClipboardCacheRunner {
                     DispatchMessageW(&msg);
                 }
 
-                let _ = RemoveClipboardFormatListener(hwnd);
                 let _ = UnregisterClassW(PCWSTR(class_name.as_ptr()), hinstance);
             })
             .expect("failed to spawn minkey-clipboard-cache");
@@ -163,6 +234,10 @@ impl ClipboardCacheRunner {
         }
         if let Some(h) = self.join_handle.take() {
             let _ = h.join();
+        }
+        clear_cached_clipboard_text();
+        if let Ok(mut slot) = GLOBAL_CLIP_STATE.write() {
+            *slot = None;
         }
     }
 }
@@ -191,7 +266,10 @@ unsafe extern "system" fn clipboard_cache_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
-            unsafe { PostQuitMessage(0) };
+            unsafe {
+                let _ = RemoveClipboardFormatListener(hwnd);
+                PostQuitMessage(0);
+            }
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -210,8 +288,10 @@ unsafe fn open_clipboard_with_retry() -> bool {
     false
 }
 
-/// Returns `true` if the Windows Clipboard currently holds non-text rich data (images, files, HTML, RTF, Excel).
-pub fn has_non_text_clipboard_content() -> bool {
+/// Returns `true` if the Windows Clipboard holds genuinely irreplaceable non-text data
+/// (images `CF_DIB`/`CF_DIBV5`/`CF_BITMAP`/`PNG`, files `CF_HDROP`, or Excel `XML Spreadsheet`),
+/// excluding `HTML Format` / `Rich Text Format` which browsers & code editors always bundle with plain text (`BUG-12`).
+pub fn has_irreplaceable_clipboard_content() -> bool {
     let fmts = extra_formats();
     unsafe {
         IsClipboardFormatAvailable(CF_DIB_ID).is_ok()
@@ -219,10 +299,18 @@ pub fn has_non_text_clipboard_content() -> bool {
             || IsClipboardFormatAvailable(CF_BITMAP_ID).is_ok()
             || IsClipboardFormatAvailable(CF_HDROP_ID).is_ok()
             || (fmts.png != 0 && IsClipboardFormatAvailable(fmts.png).is_ok())
-            || (fmts.html != 0 && IsClipboardFormatAvailable(fmts.html).is_ok())
-            || (fmts.rtf != 0 && IsClipboardFormatAvailable(fmts.rtf).is_ok())
             || (fmts.xml_spreadsheet != 0
                 && IsClipboardFormatAvailable(fmts.xml_spreadsheet).is_ok())
+    }
+}
+
+/// Returns `true` if the Windows Clipboard currently holds any rich or non-text data (images, files, HTML, RTF, Excel).
+pub fn has_non_text_clipboard_content() -> bool {
+    let fmts = extra_formats();
+    unsafe {
+        has_irreplaceable_clipboard_content()
+            || (fmts.html != 0 && IsClipboardFormatAvailable(fmts.html).is_ok())
+            || (fmts.rtf != 0 && IsClipboardFormatAvailable(fmts.rtf).is_ok())
     }
 }
 

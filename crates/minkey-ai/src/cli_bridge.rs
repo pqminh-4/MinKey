@@ -284,10 +284,14 @@ pub fn launch_cli_login_terminal(cli_provider: &str) -> Result<(), String> {
             minkey_platform_win::system32_binary(r"WindowsPowerShell\v1.0\powershell.exe");
         let encoded = encode_powershell_command(&script);
         let raw_args = format!("-NoExit -EncodedCommand {encoded}");
-        if minkey_platform_win::is_running_as_admin()
-            && minkey_platform_win::spawn_unelevated_process(&ps_exe, &raw_args, false).is_ok()
-        {
-            return Ok(());
+        // Strictly de-elevate when running as Administrator (`BUG-07`, `BUG-09`): NEVER open an Admin PowerShell!
+        if minkey_platform_win::is_running_as_admin() {
+            return minkey_platform_win::spawn_unelevated_process(&ps_exe, &raw_args, false)
+                .map_err(|e| {
+                    format!(
+                        "Không thể hạ quyền xuống Standard User để mở PowerShell đăng nhập ({e}). Vì lý do bảo mật, MinKey từ chối mở terminal đăng nhập bằng quyền Administrator."
+                    )
+                });
         }
         std::process::Command::new(&ps_exe)
             .args(["-NoExit", "-EncodedCommand", &encoded])
@@ -322,32 +326,31 @@ pub async fn run_gemini_cli(
 
     match kind {
         GoogleCliKind::Antigravity => {
-            let (mut cmd, _) = build_hidden_cli_command(&bin);
-            cmd.current_dir(app_private_temp_dir())
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .args([
-                    "--output-format",
-                    "text",
-                    "--disable-slash-commands",
-                    "--effort",
-                    "low",
-                ]);
+            let mut args = vec![
+                "--output-format".to_string(),
+                "text".to_string(),
+                "--disable-slash-commands".to_string(),
+                "--effort".to_string(),
+                "low".to_string(),
+            ];
             if let Some(m) = valid_model {
-                cmd.args(["--model", m]);
+                args.push("--model".to_string());
+                args.push(m.to_string());
             }
-            cmd.args(["-p", ""]);
+            args.push("-p".to_string());
+            args.push(String::new());
 
-            let output = run_with_piped_stdin(
-                cmd,
+            let output = run_cli_invocation(
+                &bin,
+                &args,
+                &app_private_temp_dir(),
                 &combined,
                 Duration::from_secs(75),
                 "Google Antigravity CLI (agy)",
             )
             .await?;
 
-            if !output.status.success() {
+            if output.exit_code != 0 {
                 let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
                 let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
                 let detail = if !stderr.is_empty() {
@@ -358,7 +361,7 @@ pub async fn run_gemini_cli(
                     "Antigravity CLI trả về lỗi — hãy kiểm tra phiên đăng nhập Google của `agy`.".to_string()
                 };
                 return Err(AiError::ApiStatus {
-                    status: output.status.code().unwrap_or(1).clamp(1, 65535) as u16,
+                    status: output.exit_code.clamp(1, 65535) as u16,
                     detail,
                 });
             }
@@ -379,21 +382,25 @@ pub async fn run_gemini_cli(
             })
         }
         GoogleCliKind::LegacyGemini => {
-            let (mut cmd, _) = build_hidden_cli_command(&bin);
-            cmd.current_dir(app_private_temp_dir())
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
+            let mut args: Vec<String> = Vec::new();
             if let Some(m) = valid_model {
-                cmd.args(["-m", m]);
+                args.push("-m".to_string());
+                args.push(m.to_string());
             }
-            cmd.args(["-p", ""]);
+            args.push("-p".to_string());
+            args.push(String::new());
 
-            let output =
-                run_with_piped_stdin(cmd, &combined, Duration::from_secs(75), "Google Gemini CLI")
-                    .await?;
+            let output = run_cli_invocation(
+                &bin,
+                &args,
+                &app_private_temp_dir(),
+                &combined,
+                Duration::from_secs(75),
+                "Google Gemini CLI",
+            )
+            .await?;
 
-            if !output.status.success() {
+            if output.exit_code != 0 {
                 let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
                 if stderr.contains("no longer supported") || stderr.contains("antigravity.google") {
                     return Err(AiError::Network(
@@ -406,7 +413,7 @@ pub async fn run_gemini_cli(
                     stderr
                 };
                 return Err(AiError::ApiStatus {
-                    status: output.status.code().unwrap_or(1).clamp(1, 65535) as u16,
+                    status: output.exit_code.clamp(1, 65535) as u16,
                     detail,
                 });
             }
@@ -468,33 +475,41 @@ pub async fn run_codex_cli(
     ));
     let _out_guard = TempFileGuard(out_file.clone());
 
-    let (mut cmd, uses_cmd_shell) = build_hidden_cli_command(&bin);
-    cmd.current_dir(app_private_temp_dir())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .arg("exec")
-        .arg("--skip-git-repo-check")
-        .args(["--sandbox", "read-only"]);
+    let uses_cmd_shell = will_use_cmd_shell(&bin);
+    let mut args = vec![
+        "exec".to_string(),
+        "--skip-git-repo-check".to_string(),
+        "--sandbox".to_string(),
+        "read-only".to_string(),
+    ];
 
     // Avoid `=` argument splitting when falling back to `cmd.exe` batch shims
     if !uses_cmd_shell {
-        cmd.args(["-c", "model_reasoning_effort=\"low\""]);
+        args.push("-c".to_string());
+        args.push("model_reasoning_effort=\"low\"".to_string());
     }
 
     if let Some(m) = valid_model {
-        cmd.args(["-m", m]);
+        args.push("-m".to_string());
+        args.push(m.to_string());
     }
-    cmd.arg("-o");
-    cmd.arg(&out_file);
-    cmd.arg("-");
+    args.push("-o".to_string());
+    args.push(out_file.display().to_string());
+    args.push("-".to_string());
 
-    let output =
-        run_with_piped_stdin(cmd, &combined, Duration::from_secs(75), "OpenAI Codex CLI").await?;
+    let output = run_cli_invocation(
+        &bin,
+        &args,
+        &app_private_temp_dir(),
+        &combined,
+        Duration::from_secs(75),
+        "OpenAI Codex CLI",
+    )
+    .await?;
 
     let file_text = tokio::fs::read_to_string(&out_file).await.ok();
 
-    if !output.status.success() && file_text.as_deref().unwrap_or("").trim().is_empty() {
+    if output.exit_code != 0 && file_text.as_deref().unwrap_or("").trim().is_empty() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let detail = if stderr.is_empty() {
             "Codex CLI trả về lỗi — hãy kiểm tra bạn đã đăng nhập ChatGPT bằng lệnh `codex login` chưa."
@@ -503,7 +518,7 @@ pub async fn run_codex_cli(
             stderr
         };
         return Err(AiError::ApiStatus {
-            status: output.status.code().unwrap_or(1).clamp(1, 65535) as u16,
+            status: output.exit_code.clamp(1, 65535) as u16,
             detail,
         });
     }
@@ -526,6 +541,153 @@ pub async fn run_codex_cli(
     })
 }
 
+struct CliCapturedOutput {
+    exit_code: i32,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// Formats `cmd.exe /C` raw arguments with proper outer quotes so paths containing spaces
+/// (`C:\Users\Quoc Minh\AppData\Roaming\npm\gemini.cmd`) are NEVER split by `cmd.exe` (`BUG-27`)!
+pub fn format_cmd_c_raw_args(bin: &Path, args: &[String]) -> Result<String, String> {
+    let mut parts = Vec::with_capacity(args.len() + 1);
+    #[cfg(target_os = "windows")]
+    {
+        parts.push(minkey_platform_win::quote_windows_arg(&bin.display().to_string())?);
+        for a in args {
+            parts.push(minkey_platform_win::quote_windows_arg(a)?);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        parts.push(format!("\"{}\"", bin.display()));
+        for a in args {
+            parts.push(format!("\"{a}\""));
+        }
+    }
+    // Per `cmd.exe /?`, when multiple quoted tokens exist, wrap the entire `/C` payload in outer quotes!
+    Ok(format!("/C \"{}\"", parts.join(" ")))
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_cli_execution_plan(bin: &Path, args: &[String]) -> (PathBuf, Vec<String>, bool) {
+    let ext = bin
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "cmd" || ext == "bat" {
+        if let Some((node, script)) = try_resolve_npm_cmd_shim(bin) {
+            let mut full_args = Vec::with_capacity(args.len() + 1);
+            full_args.push(script.display().to_string());
+            full_args.extend(args.iter().cloned());
+            return (node, full_args, false);
+        }
+        let cmd_exe = minkey_platform_win::system32_binary("cmd.exe");
+        return (cmd_exe, args.to_vec(), true);
+    }
+    (bin.to_path_buf(), args.to_vec(), false)
+}
+
+fn will_use_cmd_shell(bin: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let ext = bin
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        (ext == "cmd" || ext == "bat") && try_resolve_npm_cmd_shim(bin).is_none()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = bin;
+        false
+    }
+}
+
+/// Runs a headless AI CLI with piped stdin/stdout/stderr:
+/// - When MinKey runs as Administrator on Windows, executes **strictly de-elevated** as Standard User
+///   via `spawn_unelevated_command_captured` (zero Medium→High LPE on `%APPDATA%\npm` / `.gemini\bin` — `BUG-07`!).
+/// - When running as Standard User, runs asynchronously via Tokio with a Kill-On-Close Job Object and a
+///   short post-exit pipe drain grace window so orphaned child handles NEVER stall 75s (`BUG-27`)!
+async fn run_cli_invocation(
+    bin: &Path,
+    args: &[String],
+    work_dir: &Path,
+    stdin_payload: &str,
+    timeout: Duration,
+    label: &str,
+) -> Result<CliCapturedOutput, AiError> {
+    #[cfg(target_os = "windows")]
+    {
+        let (exe, resolved_args, uses_cmd_shell) = resolve_cli_execution_plan(bin, args);
+
+        if minkey_platform_win::is_running_as_admin() {
+            let raw_args = if uses_cmd_shell {
+                format_cmd_c_raw_args(bin, args).map_err(AiError::Network)?
+            } else {
+                let mut quoted = Vec::with_capacity(resolved_args.len());
+                for a in &resolved_args {
+                    quoted.push(
+                        minkey_platform_win::quote_windows_arg(a).map_err(AiError::Network)?,
+                    );
+                }
+                quoted.join(" ")
+            };
+            let work_owned = work_dir.to_path_buf();
+            let stdin_owned = stdin_payload.as_bytes().to_vec();
+            let label_owned = label.to_string();
+
+            let (exit_code, stdout, stderr) = tokio::task::spawn_blocking(move || {
+                minkey_platform_win::spawn_unelevated_command_captured(
+                    &exe,
+                    &raw_args,
+                    Some(&work_owned),
+                    Some(&stdin_owned),
+                    timeout,
+                )
+            })
+            .await
+            .map_err(|e| AiError::Network(format!("Lỗi luồng thực thi {label_owned}: {e}")))?
+            .map_err(AiError::Network)?;
+
+            return Ok(CliCapturedOutput {
+                exit_code,
+                stdout,
+                stderr,
+            });
+        }
+
+        let mut cmd = Command::new(&exe);
+        cmd.current_dir(work_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .kill_on_drop(true);
+        if uses_cmd_shell {
+            let raw = format_cmd_c_raw_args(bin, args).map_err(AiError::Network)?;
+            cmd.raw_arg(raw);
+        } else {
+            cmd.args(&resolved_args);
+        }
+        return run_with_piped_stdin(cmd, stdin_payload, timeout, label).await;
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut cmd = Command::new(bin);
+        cmd.current_dir(work_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .args(args)
+            .kill_on_drop(true);
+        run_with_piped_stdin(cmd, stdin_payload, timeout, label).await
+    }
+}
+
 async fn read_pipe_capped<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> Vec<u8> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -543,71 +705,99 @@ async fn read_pipe_capped<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> Vec
     buf
 }
 
-/// Concurrently writes stdin and drains stdout/stderr **inside** `timeout`, attached to a Windows Job Object
-/// so >4 KB prompts never deadlock and grandchild processes are always terminated on timeout!
+/// Concurrently writes stdin and drains stdout/stderr **inside** `timeout`, attached to a Windows Job Object.
+/// Waits for `child.wait()` first, then gives pipes a bounded post-exit drain grace window (`1200ms`) so
+/// leaked grandchild pipe handles NEVER hang for 75 seconds (`BUG-27`)!
 async fn run_with_piped_stdin(
     mut cmd: Command,
     stdin_payload: &str,
     timeout: Duration,
     label: &str,
-) -> Result<std::process::Output, AiError> {
+) -> Result<CliCapturedOutput, AiError> {
     cmd.kill_on_drop(true);
     let mut child = cmd
         .spawn()
         .map_err(|e| AiError::Network(format!("Không thể khởi chạy {label}: {e}")))?;
 
     #[cfg(target_os = "windows")]
-    let _job_guard = child.id().and_then(KillTreeJobGuard::attach_pid);
+    let job_guard = child.id().and_then(KillTreeJobGuard::attach_pid);
 
     let stdin_opt = child.stdin.take();
     let stdout_opt = child.stdout.take();
     let stderr_opt = child.stderr.take();
     let payload_bytes = stdin_payload.as_bytes().to_vec();
 
-    let io_future = async {
-        let write_fut = async {
-            if let Some(mut stdin) = stdin_opt {
-                let _ = stdin.write_all(&payload_bytes).await;
-                let _ = stdin.shutdown().await;
-            }
-        };
-        let stdout_fut = async {
-            match stdout_opt {
-                Some(r) => read_pipe_capped(r).await,
-                None => Vec::new(),
-            }
-        };
-        let stderr_fut = async {
-            match stderr_opt {
-                Some(r) => read_pipe_capped(r).await,
-                None => Vec::new(),
-            }
-        };
+    let stdout_task = tokio::spawn(async move {
+        match stdout_opt {
+            Some(r) => read_pipe_capped(r).await,
+            None => Vec::new(),
+        }
+    });
+    let stderr_task = tokio::spawn(async move {
+        match stderr_opt {
+            Some(r) => read_pipe_capped(r).await,
+            None => Vec::new(),
+        }
+    });
+    let write_task = tokio::spawn(async move {
+        if let Some(mut stdin) = stdin_opt {
+            let _ = stdin.write_all(&payload_bytes).await;
+            let _ = stdin.shutdown().await;
+        }
+    });
 
-        let (_, stdout, stderr) = tokio::join!(write_fut, stdout_fut, stderr_fut);
-        let status = child
-            .wait()
-            .await
-            .map_err(|e| AiError::Network(format!("Lỗi chờ tiến trình {label}: {e}")))?;
-        Ok::<std::process::Output, AiError>(std::process::Output {
-            status,
-            stdout,
-            stderr,
-        })
-    };
+    let wait_res = tokio::time::timeout(timeout, child.wait()).await;
+    write_task.abort();
 
-    tokio::time::timeout(timeout, io_future)
-        .await
-        .map_err(|_| {
-            AiError::Network(format!(
+    let status = match wait_res {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            #[cfg(target_os = "windows")]
+            drop(job_guard);
+            stdout_task.abort();
+            stderr_task.abort();
+            return Err(AiError::Network(format!("Lỗi chờ tiến trình {label}: {e}")));
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            #[cfg(target_os = "windows")]
+            drop(job_guard);
+            stdout_task.abort();
+            stderr_task.abort();
+            return Err(AiError::Network(format!(
                 "{label} hết thời gian chờ ({}s).",
                 timeout.as_secs()
-            ))
-        })?
+            )));
+        }
+    };
+
+    // Wait briefly for buffered stdout/stderr to finish draining after main process exit,
+    // then drop the Job Object so any orphaned child holding pipe handles is cleaned up (`BUG-27`)!
+    let drain_grace = Duration::from_millis(1200);
+    let (stdout, stderr) = match tokio::time::timeout(drain_grace, async {
+        tokio::join!(stdout_task, stderr_task)
+    })
+    .await
+    {
+        Ok((out_res, err_res)) => (
+            out_res.unwrap_or_default(),
+            err_res.unwrap_or_default(),
+        ),
+        Err(_) => (Vec::new(), Vec::new()),
+    };
+
+    #[cfg(target_os = "windows")]
+    drop(job_guard);
+
+    Ok(CliCapturedOutput {
+        exit_code: status.code().unwrap_or(1),
+        stdout,
+        stderr,
+    })
 }
 
 /// Resolves standard npm/pnpm/yarn `.cmd` shims (`%dp0%\` or `%~dp0\`) directly to `(node.exe, entrypoint.js)`,
-/// bypassing `cmd.exe` entirely (eliminates shell metacharacter injection & CVE-2024-24576 batch issues).
+/// honoring quoted paths that contain spaces (`BUG-27`) and bypassing `cmd.exe` entirely!
 #[cfg(target_os = "windows")]
 fn try_resolve_npm_cmd_shim(bin: &Path) -> Option<(PathBuf, PathBuf)> {
     let dir = bin.parent()?;
@@ -615,8 +805,13 @@ fn try_resolve_npm_cmd_shim(bin: &Path) -> Option<(PathBuf, PathBuf)> {
     for line in content.lines() {
         for marker in ["%dp0%\\", "%~dp0\\"] {
             if let Some(pos) = line.find(marker) {
+                let quoted = pos > 0 && line.as_bytes()[pos - 1] == b'"';
                 let after = &line[pos + marker.len()..];
-                let end = after.find(['"', ' ', '\r', '\n']).unwrap_or(after.len());
+                let end = if quoted {
+                    after.find(['"', '\r', '\n']).unwrap_or(after.len())
+                } else {
+                    after.find(['"', ' ', '\r', '\n']).unwrap_or(after.len())
+                };
                 let rel = &after[..end];
                 if rel.ends_with(".js") || rel.ends_with(".mjs") || rel.ends_with(".cjs") {
                     let script = dir.join(rel);
@@ -630,40 +825,6 @@ fn try_resolve_npm_cmd_shim(bin: &Path) -> Option<(PathBuf, PathBuf)> {
         }
     }
     None
-}
-
-fn build_hidden_cli_command(bin: &Path) -> (Command, bool) {
-    #[cfg(target_os = "windows")]
-    {
-        let ext = bin
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let (mut cmd, uses_cmd_shell) = if ext == "cmd" || ext == "bat" {
-            if let Some((node, script)) = try_resolve_npm_cmd_shim(bin) {
-                let mut c = Command::new(node);
-                c.arg(script);
-                (c, false)
-            } else {
-                let cmd_exe = minkey_platform_win::system32_binary("cmd.exe");
-                let mut c = Command::new(cmd_exe);
-                c.args(["/C", &bin.display().to_string()]);
-                (c, true)
-            }
-        } else {
-            (Command::new(bin), false)
-        };
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        cmd.kill_on_drop(true);
-        (cmd, uses_cmd_shell)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let mut cmd = Command::new(bin);
-        cmd.kill_on_drop(true);
-        (cmd, false)
-    }
 }
 
 /// Percent-encodes a UTF-8 prompt string for official `https://chatgpt.com/?q=...` URLs.

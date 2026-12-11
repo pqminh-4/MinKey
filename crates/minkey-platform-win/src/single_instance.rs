@@ -102,8 +102,8 @@ impl Drop for SingleInstanceGuard {
 
 pub fn signal_existing_instance_open_dashboard() {
     let class_w: Vec<u16> = TRAY_WND_CLASS.encode_utf16().collect();
-    // Retry briefly in case the primary instance acquired the mutex and is still creating its tray window.
-    for attempt in 0..20 {
+    // Retry up to 3 seconds (75 x 40ms) in case the primary instance acquired the mutex and is still creating its tray window on cold boot.
+    for attempt in 0..75 {
         unsafe {
             if let Ok(hwnd) = FindWindowW(PCWSTR(class_w.as_ptr()), PCWSTR::null())
                 && !hwnd.0.is_null()
@@ -125,7 +125,7 @@ pub fn signal_existing_instance_open_dashboard() {
                 }
             }
         }
-        if attempt < 19 {
+        if attempt < 74 {
             thread::sleep(Duration::from_millis(40));
         }
     }

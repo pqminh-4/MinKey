@@ -183,6 +183,6 @@ pub fn is_word_key(
         InputMethod::Viqr => {
             matches!(ch, '\'' | '`' | '?' | '~' | '.' | '^' | '+' | '*' | '(' | '\\')
         }
-        InputMethod::Custom => ch.is_ascii_alphanumeric() || custom.contains_key(ch),
+        InputMethod::Custom => custom.contains_key(ch),
     }
 }

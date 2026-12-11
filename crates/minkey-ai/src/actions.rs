@@ -16,8 +16,32 @@ pub enum AiQuickAction {
     Custom { instruction: String },
 }
 
+fn escape_closing_user_text_tag_case_insensitive(text: &str) -> String {
+    const NEEDLE: &[u8] = b"</user_text>";
+    let bytes = text.as_bytes();
+    if bytes.len() < NEEDLE.len() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + NEEDLE.len() <= bytes.len()
+            && bytes[i..i + NEEDLE.len()].eq_ignore_ascii_case(NEEDLE)
+        {
+            out.push_str("<\\/");
+            out.push_str(&text[i + 2..i + NEEDLE.len()]);
+            i += NEEDLE.len();
+        } else {
+            let ch = text[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 fn wrap_untrusted_text(text: &str) -> String {
-    let escaped = text.replace("</user_text>", "<\\/user_text>");
+    let escaped = escape_closing_user_text_tag_case_insensitive(text);
     format!("<user_text>\n{escaped}\n</user_text>")
 }
 

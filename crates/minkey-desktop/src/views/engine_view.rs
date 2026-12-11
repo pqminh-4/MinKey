@@ -1,17 +1,22 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
-use iced::widget::{button, column, pick_list, row, scrollable, space, text, text_input};
+use iced::widget::{button, column, container, pick_list, row, scrollable, space, text, text_input};
 use iced::{Alignment, Background, Border, Element, Length, Padding};
 use minkey_core::{InputMethod, ToneStyle};
 use minkey_platform_win::InjectionMode;
 
-use crate::app::{CharsetOpt, CustomKeyField, Message, MinKeyApp};
+use crate::app::{
+    AI_HOTKEY_PRESETS, CharsetOpt, CustomKeyField, Message, MinKeyApp, QUICK_CONVERT_PRESETS,
+    ai_hotkey_to_preset, quick_convert_to_preset,
+};
+use crate::icons::{IconKind, icon};
 use crate::theme::{
-    PaletteTokens, pick_list_menu_style, pick_list_style, scrollable_style, secondary_button_style,
+    PaletteTokens, danger_button_style, pick_list_menu_style, pick_list_style,
+    primary_button_style, recessed_container_style, scrollable_style, secondary_button_style,
     text_input_style,
 };
 use crate::widgets::bento::{
-    PillTone, banner, bento_card, mono_font, semibold_font, switch_row,
+    PillTone, banner, bento_card, mono_font, semibold_font, status_pill, switch_row,
 };
 
 pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
@@ -30,7 +35,7 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
         option_card(
             p,
             "Simple Telex",
-            "Không dùng phím [ ]",
+            "Không tự w→ư, không [ ]",
             eng.input_method == InputMethod::SimpleTelex,
             Message::SetInputMethod(InputMethod::SimpleTelex),
         ),
@@ -60,10 +65,18 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
     .width(Length::Fill);
 
     let mut method_section = column![
-        text("Kiểu gõ Tiếng Việt")
-            .size(13.5)
-            .font(semibold_font())
-            .color(p.text_primary),
+        row![
+            text("Kiểu gõ Tiếng Việt")
+                .size(13.5)
+                .font(semibold_font())
+                .color(p.text_primary),
+            space::horizontal(),
+            button(text("Khôi phục mặc định bộ gõ").size(11.0))
+                .padding(Padding::from([4, 9]))
+                .on_press(Message::ResetEngineDefaults)
+                .style(secondary_button_style(p, 7.0)),
+        ]
+        .align_y(Alignment::Center),
         methods_row,
     ]
     .spacing(10);
@@ -102,7 +115,7 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
                     .font(semibold_font())
                     .color(p.text_secondary),
                 space::horizontal(),
-                button(text("Khôi phục mặc định").size(11.5))
+                button(text("Khôi phục phím mặc định").size(11.5))
                     .padding(Padding::from([4, 10]))
                     .on_press(Message::ResetCustomKeymap)
                     .style(secondary_button_style(p, 7.0)),
@@ -193,10 +206,24 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
             ),
             switch_row(
                 p,
-                "Smart English Restore",
-                "Tự động trả nguyên bản khi gõ từ tiếng Anh như windows, coffee, syntax",
+                "Smart English Restore & Bảo vệ URL / Code",
+                "Tự trả nguyên bản cho từ tiếng Anh, email, tên miền (.vn) và biến lập trình (my_var)",
                 eng.smart_english_restore,
                 Message::SetSmartEnglish,
+            ),
+            switch_row(
+                p,
+                "Nhấn phím Esc khôi phục từ gốc tiếng Anh",
+                "Nhấn Esc ngay khi đang gõ một từ để trả về nguyên bản ASCII chưa bỏ dấu",
+                plat.esc_restore_raw_word,
+                Message::SetEscRestore,
+            ),
+            switch_row(
+                p,
+                "Tự viết hoa chữ cái đầu câu (Auto-Capitalize)",
+                "Tự động viết hoa sau dấu chấm (.), chấm hỏi (?), chấm than (!) hoặc xuống dòng",
+                eng.auto_capitalize,
+                Message::SetAutoCapitalize,
             ),
             switch_row(
                 p,
@@ -231,11 +258,124 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
     )
     .width(Length::Fill);
 
-    // 4. Injection Mode & Hotkeys Card
+    // 4. Custom Dictionaries Card (`FEAT-04`)
+    let mut en_chips = row![].spacing(6).align_y(Alignment::Center);
+    for word in eng.user_english_whitelist.iter().take(12) {
+        en_chips = en_chips.push(removable_word_chip(
+            p,
+            word,
+            Message::RemoveUserEnWord(word.clone()),
+        ));
+    }
+    let mut vn_chips = row![].spacing(6).align_y(Alignment::Center);
+    for word in eng.user_vietnamese_words.iter().take(12) {
+        vn_chips = vn_chips.push(removable_word_chip(
+            p,
+            word,
+            Message::RemoveUserVnWord(word.clone()),
+        ));
+    }
+
+    let dict_card = bento_card(
+        p,
+        column![
+            text("Từ điển ngoại lệ cá nhân")
+                .size(13.5)
+                .font(semibold_font())
+                .color(p.text_primary),
+            row![
+                column![
+                    text(format!(
+                        "Từ Tiếng Anh / Kỹ thuật luôn giữ nguyên ({})",
+                        eng.user_english_whitelist.len()
+                    ))
+                    .size(11.5)
+                    .font(semibold_font())
+                    .color(p.text_secondary),
+                    row![
+                        text_input("vd: kubectl, nginx, github...", &app.user_en_word_input)
+                            .on_input(Message::UserEnWordInputChanged)
+                            .on_submit(Message::AddUserEnWord)
+                            .size(12.0)
+                            .padding(Padding::from([6, 9]))
+                            .width(Length::Fill)
+                            .style(text_input_style(p, 8.0)),
+                        button(icon(IconKind::Plus, 13.0, p.text_on_accent))
+                            .padding(Padding::from([6, 10]))
+                            .on_press(Message::AddUserEnWord)
+                            .style(primary_button_style(p, 8.0)),
+                    ]
+                    .spacing(6),
+                    if eng.user_english_whitelist.is_empty() {
+                        Element::from(
+                            text("Chưa có từ ngoại lệ Tiếng Anh.")
+                                .size(11.0)
+                                .color(p.text_muted),
+                        )
+                    } else {
+                        scrollable(en_chips)
+                            .direction(scrollable::Direction::Horizontal(
+                                scrollable::Scrollbar::new().width(4).scroller_width(4),
+                            ))
+                            .width(Length::Fill)
+                            .style(scrollable_style(p))
+                            .into()
+                    },
+                ]
+                .spacing(6)
+                .width(Length::Fill),
+                column![
+                    text(format!(
+                        "Từ Tiếng Việt ngoại lệ không trả về EN ({})",
+                        eng.user_vietnamese_words.len()
+                    ))
+                    .size(11.5)
+                    .font(semibold_font())
+                    .color(p.text_secondary),
+                    row![
+                        text_input("vd: xoã, chảnh, quẩy...", &app.user_vn_word_input)
+                            .on_input(Message::UserVnWordInputChanged)
+                            .on_submit(Message::AddUserVnWord)
+                            .size(12.0)
+                            .padding(Padding::from([6, 9]))
+                            .width(Length::Fill)
+                            .style(text_input_style(p, 8.0)),
+                        button(icon(IconKind::Plus, 13.0, p.text_on_accent))
+                            .padding(Padding::from([6, 10]))
+                            .on_press(Message::AddUserVnWord)
+                            .style(primary_button_style(p, 8.0)),
+                    ]
+                    .spacing(6),
+                    if eng.user_vietnamese_words.is_empty() {
+                        Element::from(
+                            text("Chưa có từ Tiếng Việt tuỳ chỉnh.")
+                                .size(11.0)
+                                .color(p.text_muted),
+                        )
+                    } else {
+                        scrollable(vn_chips)
+                            .direction(scrollable::Direction::Horizontal(
+                                scrollable::Scrollbar::new().width(4).scroller_width(4),
+                            ))
+                            .width(Length::Fill)
+                            .style(scrollable_style(p))
+                            .into()
+                    },
+                ]
+                .spacing(6)
+                .width(Length::Fill),
+            ]
+            .spacing(12),
+        ]
+        .spacing(10),
+    )
+    .width(Length::Fill);
+
+    // 5. Injection Mode & Custom Global Hotkeys Card (`FEAT-08`)
     let injection_card = bento_card(
         p,
         column![
-            text("Phương thức chèn ký tự & Phím tắt chuyển chế độ")
+            text("Phương thức chèn ký tự & Phím tắt toàn cục")
                 .size(13.5)
                 .font(semibold_font())
                 .color(p.text_primary),
@@ -266,18 +406,82 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
             row![
                 switch_row(
                     p,
-                    "Phím tắt Ctrl + Shift",
-                    "Chuyển nhanh Tiếng Việt / Tiếng Anh",
+                    "Ctrl + Shift",
+                    "Chuyển nhanh VI / EN",
                     plat.ctrl_shift_toggle,
                     Message::SetCtrlShiftToggle,
                 ),
                 switch_row(
                     p,
-                    "Phím tắt Alt + Z",
-                    "Chuyển nhanh Tiếng Việt / Tiếng Anh",
+                    "Alt + Z",
+                    "Chuyển nhanh VI / EN",
                     plat.alt_z_toggle,
                     Message::SetAltZToggle,
                 ),
+            ]
+            .spacing(8),
+            row![
+                switch_row(
+                    p,
+                    "Alt + Shift",
+                    "Tổ hợp phụ quen thuộc Windows",
+                    plat.alt_shift_toggle,
+                    Message::SetAltShiftToggle,
+                ),
+                switch_row(
+                    p,
+                    "Âm thanh bíp nhẹ khi đổi VI/EN",
+                    "Phát tín hiệu cao/thấp không cần nhìn khay hệ thống",
+                    plat.sound_feedback_on_switch,
+                    Message::SetSoundFeedback,
+                ),
+            ]
+            .spacing(8),
+            row![
+                container(
+                    column![
+                        text("Phím tắt AI Command Bar")
+                            .size(11.5)
+                            .font(semibold_font())
+                            .color(p.text_secondary),
+                        pick_list(
+                            &AI_HOTKEY_PRESETS[..],
+                            Some(ai_hotkey_to_preset(&plat.ai_hotkey)),
+                            Message::SetAiHotkeyPreset,
+                        )
+                        .text_size(12.0)
+                        .padding(Padding::from([6, 10]))
+                        .width(Length::Fill)
+                        .style(pick_list_style(p))
+                        .menu_style(pick_list_menu_style(p)),
+                    ]
+                    .spacing(5),
+                )
+                .width(Length::Fill)
+                .padding(Padding::from([9, 12]))
+                .style(recessed_container_style(p, 10.0)),
+                container(
+                    column![
+                        text("Phím tắt Chuyển mã nhanh Clipboard")
+                            .size(11.5)
+                            .font(semibold_font())
+                            .color(p.text_secondary),
+                        pick_list(
+                            &QUICK_CONVERT_PRESETS[..],
+                            Some(quick_convert_to_preset(&plat.quick_convert_hotkey)),
+                            Message::SetQuickConvertHotkeyPreset,
+                        )
+                        .text_size(12.0)
+                        .padding(Padding::from([6, 10]))
+                        .width(Length::Fill)
+                        .style(pick_list_style(p))
+                        .menu_style(pick_list_menu_style(p)),
+                    ]
+                    .spacing(5),
+                )
+                .width(Length::Fill)
+                .padding(Padding::from([9, 12]))
+                .style(recessed_container_style(p, 10.0)),
             ]
             .spacing(8),
         ]
@@ -289,16 +493,41 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
         bento_card(p, method_section).width(Length::Fill),
         tone_card,
         toggles_card,
+        dict_card,
         injection_card,
     ]
     .spacing(12)
-    .padding(Padding { top: 0.0, right: 4.0, bottom: 8.0, left: 0.0 });
+    .padding(Padding {
+        top: 0.0,
+        right: 4.0,
+        bottom: 8.0,
+        left: 0.0,
+    });
 
     scrollable(content)
         .width(Length::Fill)
         .height(Length::Fill)
         .style(scrollable_style(p))
         .into()
+}
+
+fn removable_word_chip<'a>(
+    p: PaletteTokens,
+    word: &'a str,
+    on_remove: Message,
+) -> Element<'a, Message> {
+    container(
+        row![
+            status_pill(p, PillTone::Accent, word),
+            button(icon(IconKind::Close, 10.5, p.err))
+                .padding(Padding::from([2, 4]))
+                .on_press(on_remove)
+                .style(danger_button_style(p, 999.0)),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center),
+    )
+    .into()
 }
 
 fn option_card<'a>(
@@ -320,7 +549,11 @@ fn option_card<'a>(
                 }),
             text(subtitle)
                 .size(11.0)
-                .color(if selected { p.text_secondary } else { p.text_muted }),
+                .color(if selected {
+                    p.text_secondary
+                } else {
+                    p.text_muted
+                }),
         ]
         .spacing(3),
     )
@@ -378,6 +611,7 @@ fn key_cell<'a>(
     .into()
 }
 
+/// Deterministic `BTreeMap` keymap conflict detector allowing valid shared modifiers (`ă`+`ơ/ư` or `â`+`ê`+`ô` — `BUG-20`).
 fn find_keymap_conflicts(km: &minkey_core::CustomKeymap) -> Vec<String> {
     let pairs: [(&str, char); 12] = [
         ("Sắc", km.tone_sac),
@@ -393,15 +627,19 @@ fn find_keymap_conflicts(km: &minkey_core::CustomKeymap) -> Vec<String> {
         ("ơ/ư", km.horn_ou),
         ("đ", km.stroke_d),
     ];
-    let mut map: HashMap<char, Vec<&str>> = HashMap::new();
+    let mut map: BTreeMap<char, Vec<&str>> = BTreeMap::new();
     for (name, ch) in pairs {
         map.entry(ch.to_ascii_lowercase()).or_default().push(name);
     }
     let mut out = Vec::new();
     for (ch, names) in map {
-        // `ă` and `ơ/ư` intentionally share `w` by default in Telex
-        let is_default_w = names.len() == 2 && names.contains(&"ă") && names.contains(&"ơ/ư");
-        if names.len() > 1 && !is_default_w {
+        if names.len() <= 1 {
+            continue;
+        }
+        // `ă` and `ơ/ư` intentionally share `w` (Telex) / `7`/`8`; `â`, `ê`, `ô` intentionally share `6` (VNI) / `^` (VIQR).
+        let is_valid_breve_horn = names.iter().all(|&n| n == "ă" || n == "ơ/ư");
+        let is_valid_circumflex = names.iter().all(|&n| n == "â" || n == "ê" || n == "ô");
+        if !(is_valid_breve_horn || is_valid_circumflex) {
             out.push(format!("'{}' ({})", ch, names.join(" & ")));
         }
     }

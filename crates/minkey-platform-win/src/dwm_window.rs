@@ -1,7 +1,7 @@
 use windows::Win32::Foundation::{COLORREF, HWND};
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
@@ -9,7 +9,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 /// Applies authentic Windows 11 rounded corners, native drop shadow, immersive dark mode flag,
 /// and crisp hairline border color onto a borderless opaque Win32/Iced window.
-/// Safely no-ops unsupported attributes on Windows 10.
+/// Falls back to attribute 19 on Windows 10 1903/1909 and safely no-ops unsupported attributes.
 pub fn style_native_frameless_window(hwnd_raw: isize, is_dark: bool, border_rgb: Option<(u8, u8, u8)>) {
     if hwnd_raw == 0 {
         return;
@@ -17,12 +17,22 @@ pub fn style_native_frameless_window(hwnd_raw: isize, is_dark: bool, border_rgb:
     let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
     unsafe {
         let dark_val: u32 = if is_dark { 1 } else { 0 };
-        let _ = DwmSetWindowAttribute(
+        if DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
             &dark_val as *const u32 as *const core::ffi::c_void,
             std::mem::size_of::<u32>() as u32,
-        );
+        )
+        .is_err()
+        {
+            // Fallback for Windows 10 1903/1909 (undocumented pre-20H1 attribute ID 19)
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWINDOWATTRIBUTE(19),
+                &dark_val as *const u32 as *const core::ffi::c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
 
         let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(

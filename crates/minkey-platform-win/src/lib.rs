@@ -17,14 +17,16 @@ use std::sync::Arc;
 
 pub use app_watcher::{
     AppInputRule, AppWatcherRunner, ForegroundAppInfo, clamp_hud_to_monitor,
-    clamp_hud_to_monitor_sized, get_monitor_dpi_at_point, is_non_game_productivity_app,
-    query_caret_or_cursor_point, query_foreground_app, recheck_foreground_app,
+    clamp_hud_to_monitor_sized, classify_browser_omnibox_name, get_monitor_dpi_at_point,
+    is_non_game_productivity_app, query_caret_or_cursor_point, query_foreground_app,
+    recheck_foreground_app,
 };
 pub use dwm_window::{set_window_position_physical, style_native_frameless_window};
 pub use clipboard::{
-    ClipboardCacheRunner, clear_clipboard, has_non_text_clipboard_content,
-    read_cached_clipboard_text, read_clipboard_text, write_clipboard_text,
-    write_clipboard_text_transient,
+    ClipboardCacheRunner, clear_clipboard, clipboard_sequence_number,
+    has_irreplaceable_clipboard_content, has_non_text_clipboard_content,
+    is_clipboard_excluded_from_monitoring, read_cached_clipboard_text, read_clipboard_text,
+    write_clipboard_text, write_clipboard_text_transient,
 };
 pub use hook::{
     HookRunner, MOD_LALT, MOD_LCTRL, MOD_LSHIFT, MOD_LWIN, MOD_RALT, MOD_RCTRL, MOD_RSHIFT,
@@ -46,15 +48,20 @@ pub use startup::{
     is_exe_in_admin_protected_dir, is_running_as_admin, migrate_run_registry_if_pointing_to,
     open_url_unelevated, parse_run_registry_value, query_auto_start_status, quote_windows_arg,
     reconcile_auto_start_silent, request_relaunch_as_admin, request_relaunch_as_admin_with_args,
-    set_auto_start_configured, set_auto_start_enabled, spawn_unelevated_process, system32_binary,
-    try_handle_autostart_helper_cli, update_run_registry_minimized_only,
+    set_auto_start_configured, set_auto_start_enabled, spawn_unelevated_command_captured,
+    spawn_unelevated_process, system32_binary, task_name_for_sid, try_handle_autostart_helper_cli,
+    update_run_registry_minimized_only,
 };
-pub use state::{PlatformEvent, PlatformSettings, SharedState};
+pub use state::{
+    CustomHotkey, PerAppOverride, PlatformEvent, PlatformSettings, SharedState, TrayProfileSummary,
+    TrayQuickAction,
+};
 pub use system_perf::{
     HardwareProfile, accent_name_to_id, compute_recommendation, detect_hardware_profile,
-    resolve_effective_performance_mode,
+    query_windows_apps_use_light_theme, resolve_effective_performance_mode,
 };
 pub use tray::{SystemTrayRunner, render_tray_badge_bgra};
+pub use vk_mapper::vk_to_label;
 
 /// All-in-one Windows IME background service combining `WH_KEYBOARD_LL`, `AppWatcherRunner`,
 /// non-blocking `ClipboardCacheRunner`, non-activating `FloatingHudRunner`, and optional native `SystemTrayRunner`.
@@ -69,7 +76,7 @@ pub struct PlatformService {
 
 impl PlatformService {
     pub fn start(state: Arc<SharedState>, enable_native_tray: bool) -> Self {
-        let clipboard_cache = ClipboardCacheRunner::start();
+        let clipboard_cache = ClipboardCacheRunner::start(Arc::clone(&state));
         let watcher = AppWatcherRunner::start(Arc::clone(&state));
         let hud = FloatingHudRunner::start(Arc::clone(&state));
         let hook = HookRunner::start(Arc::clone(&state));

@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use iced::widget::svg;
 use iced::{Color, Length};
 
@@ -13,6 +15,7 @@ const SVG_SEARCH: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0
 const SVG_REFRESH: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>"#;
 const SVG_MINIMIZE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="11" width="16" height="2.2" rx="1.1"/></svg>"#;
 const SVG_MAXIMIZE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>"#;
+const SVG_RESTORE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8" width="12" height="12" rx="2"/><path d="M8 8V6a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2"/></svg>"#;
 const SVG_CLOSE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>"#;
 const SVG_TRASH: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>"#;
 const SVG_PLUS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 12h14"/><path d="M12 5v14"/></svg>"#;
@@ -27,64 +30,88 @@ const SVG_CPU: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 
 const SVG_APPS_GRID: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.8"/><rect x="14" y="3" width="7" height="7" rx="1.8"/><rect x="3" y="14" width="7" height="7" rx="1.8"/><rect x="14" y="14" width="7" height="7" rx="1.8"/></svg>"#;
 const SVG_SNIPPETS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16"/><path d="M4 12h12"/><path d="M4 18h8"/></svg>"#;
 const SVG_SETTINGS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>"#;
+const SVG_MONITOR: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/></svg>"#;
+const SVG_COPY: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>"#;
+const SVG_STOP: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><rect x="9" y="9" width="6" height="6" rx="1" fill="currentColor"/></svg>"#;
+const SVG_FILE_TEXT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/><line x1="8" x2="16" y1="13" y2="13"/><line x1="8" x2="16" y1="17" y2="17"/></svg>"#;
+const SVG_FOLDER: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>"#;
 
 #[derive(Debug, Clone, Copy)]
+#[repr(usize)]
 pub enum IconKind {
-    SmartEn,
-    Layers,
-    CaretHud,
-    Gamepad,
-    Sun,
-    Moon,
-    Feather,
-    Sparkles,
-    Search,
-    Refresh,
-    Minimize,
-    Maximize,
-    Close,
-    Trash,
-    Plus,
-    Check,
-    Shield,
-    Power,
-    Update,
-    Sliders,
-    Cpu,
-    AppsGrid,
-    Snippets,
-    Settings,
+    SmartEn = 0,
+    Layers = 1,
+    CaretHud = 2,
+    Gamepad = 3,
+    Sun = 4,
+    Moon = 5,
+    Feather = 6,
+    Sparkles = 7,
+    Search = 8,
+    Refresh = 9,
+    Minimize = 10,
+    Maximize = 11,
+    Close = 12,
+    Trash = 13,
+    Plus = 14,
+    Check = 15,
+    Shield = 16,
+    Power = 17,
+    Update = 18,
+    Sliders = 19,
+    Cpu = 20,
+    AppsGrid = 21,
+    Snippets = 22,
+    Settings = 23,
+    Restore = 24,
+    Monitor = 25,
+    Copy = 26,
+    Stop = 27,
+    FileText = 28,
+    Folder = 29,
+}
+
+fn cached_svg_handle(kind: IconKind) -> svg::Handle {
+    static HANDLES: OnceLock<[svg::Handle; 30]> = OnceLock::new();
+    let handles = HANDLES.get_or_init(|| {
+        [
+            svg::Handle::from_memory(SVG_SMART_EN),
+            svg::Handle::from_memory(SVG_LAYERS),
+            svg::Handle::from_memory(SVG_CARET_HUD),
+            svg::Handle::from_memory(SVG_GAMEPAD),
+            svg::Handle::from_memory(SVG_SUN),
+            svg::Handle::from_memory(SVG_MOON),
+            svg::Handle::from_memory(SVG_FEATHER),
+            svg::Handle::from_memory(SVG_SPARKLES),
+            svg::Handle::from_memory(SVG_SEARCH),
+            svg::Handle::from_memory(SVG_REFRESH),
+            svg::Handle::from_memory(SVG_MINIMIZE),
+            svg::Handle::from_memory(SVG_MAXIMIZE),
+            svg::Handle::from_memory(SVG_CLOSE),
+            svg::Handle::from_memory(SVG_TRASH),
+            svg::Handle::from_memory(SVG_PLUS),
+            svg::Handle::from_memory(SVG_CHECK),
+            svg::Handle::from_memory(SVG_SHIELD),
+            svg::Handle::from_memory(SVG_POWER),
+            svg::Handle::from_memory(SVG_UPDATE),
+            svg::Handle::from_memory(SVG_SLIDERS),
+            svg::Handle::from_memory(SVG_CPU),
+            svg::Handle::from_memory(SVG_APPS_GRID),
+            svg::Handle::from_memory(SVG_SNIPPETS),
+            svg::Handle::from_memory(SVG_SETTINGS),
+            svg::Handle::from_memory(SVG_RESTORE),
+            svg::Handle::from_memory(SVG_MONITOR),
+            svg::Handle::from_memory(SVG_COPY),
+            svg::Handle::from_memory(SVG_STOP),
+            svg::Handle::from_memory(SVG_FILE_TEXT),
+            svg::Handle::from_memory(SVG_FOLDER),
+        ]
+    });
+    handles[kind as usize].clone()
 }
 
 pub fn icon<'a>(kind: IconKind, size: f32, color: Color) -> svg::Svg<'a> {
-    let bytes: &'static [u8] = match kind {
-        IconKind::SmartEn => SVG_SMART_EN,
-        IconKind::Layers => SVG_LAYERS,
-        IconKind::CaretHud => SVG_CARET_HUD,
-        IconKind::Gamepad => SVG_GAMEPAD,
-        IconKind::Sun => SVG_SUN,
-        IconKind::Moon => SVG_MOON,
-        IconKind::Feather => SVG_FEATHER,
-        IconKind::Sparkles => SVG_SPARKLES,
-        IconKind::Search => SVG_SEARCH,
-        IconKind::Refresh => SVG_REFRESH,
-        IconKind::Minimize => SVG_MINIMIZE,
-        IconKind::Maximize => SVG_MAXIMIZE,
-        IconKind::Close => SVG_CLOSE,
-        IconKind::Trash => SVG_TRASH,
-        IconKind::Plus => SVG_PLUS,
-        IconKind::Check => SVG_CHECK,
-        IconKind::Shield => SVG_SHIELD,
-        IconKind::Power => SVG_POWER,
-        IconKind::Update => SVG_UPDATE,
-        IconKind::Sliders => SVG_SLIDERS,
-        IconKind::Cpu => SVG_CPU,
-        IconKind::AppsGrid => SVG_APPS_GRID,
-        IconKind::Snippets => SVG_SNIPPETS,
-        IconKind::Settings => SVG_SETTINGS,
-    };
-
-    svg(svg::Handle::from_memory(bytes))
+    svg(cached_svg_handle(kind))
         .width(Length::Fixed(size))
         .height(Length::Fixed(size))
         .style(move |_, _| svg::Style { color: Some(color) })

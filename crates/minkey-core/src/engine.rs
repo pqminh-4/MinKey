@@ -41,6 +41,8 @@ pub struct ProcessResult {
     pub expanded_snippet: Option<String>,
 }
 
+const MAX_WORD_LEN: usize = 64;
+
 #[derive(Debug, Clone)]
 struct BoundaryBackup {
     raw_keys: Vec<char>,
@@ -51,6 +53,12 @@ struct BoundaryBackup {
     double_undo_min_len: Option<usize>,
     displayed_encoded: String,
     trailing_boundary_chars: usize,
+}
+
+#[derive(Debug, Clone)]
+struct SnippetUndoBackup {
+    raw_keys: Vec<char>,
+    expanded_with_boundary_encoded: String,
 }
 
 /// Stateful Vietnamese IME Engine (OS-agnostic, thread-safe when wrapped, zero heap bloat).
@@ -76,8 +84,21 @@ pub struct Engine {
     last_bracket_char: Option<char>,
     /// Tracks pending VIQR backslash escape (`\` followed by `.` / `?` / `'` / `d`...).
     viqr_escape_next: bool,
+    /// Tracks if the active token was immediately preceded by an intra-token separator (`.`, `/`, `\`, `_`, `@`)
+    /// after a non-empty word — prevents snippet expansion inside domains/emails/paths (`shopee.vn`, `my_ko`).
+    preceded_by_intra_token_sep: bool,
+    /// Tracks if the active token is inside a snake_case identifier or email (`_`, `@`) so Vietnamese marks stay off.
+    code_token_locked: bool,
+    /// Pending sentence-ending punctuation (`.`, `!`, `?`) awaiting space/tab for `auto_capitalize`.
+    pending_sentence_end: bool,
+    /// When `true` and `config.auto_capitalize` is enabled, the next lowercase word-starting letter is capitalized.
+    expect_sentence_cap: bool,
     /// 1-word recall snapshot so deleting a mistyped digit/space/punctuation (`"la2"` + Backspace + `'f'`) restores `"la"`.
     boundary_backup: Option<BoundaryBackup>,
+    /// 1-shot undo snapshot so pressing Backspace right after a snippet expansion reverts to the original trigger.
+    snippet_undo: Option<SnippetUndoBackup>,
+    /// Suppresses snippet re-expansion on the current word after the user explicitly undid it via Backspace.
+    suppress_snippet_once: bool,
 }
 
 impl Default for Engine {
@@ -100,7 +121,13 @@ impl Engine {
             displayed_encoded: String::with_capacity(32),
             last_bracket_char: None,
             viqr_escape_next: false,
+            preceded_by_intra_token_sep: false,
+            code_token_locked: false,
+            pending_sentence_end: false,
+            expect_sentence_cap: false,
             boundary_backup: None,
+            snippet_undo: None,
+            suppress_snippet_once: false,
         }
     }
 
@@ -137,7 +164,66 @@ impl Engine {
     /// Clears all word state including boundary recall (called on mouse clicks, focus switches, navigation keys).
     pub fn reset(&mut self) {
         self.clear_active_word();
+        self.preceded_by_intra_token_sep = false;
+        self.code_token_locked = false;
+        self.pending_sentence_end = false;
+        self.expect_sentence_cap = false;
         self.boundary_backup = None;
+        self.snippet_undo = None;
+    }
+
+    /// Instantly restores the currently typed Vietnamese syllable back to its raw ASCII keystrokes
+    /// and locks literal mode for the remainder of the word (typically bound to `Esc`).
+    /// Returns `KeyAction::PassThrough` if no Vietnamese transformation is active, so `Esc` still
+    /// closes dialogs/menus normally!
+    pub fn restore_raw_word(&mut self) -> ProcessResult {
+        if self.raw_keys.is_empty() || self.literal_locked {
+            return ProcessResult {
+                action: KeyAction::PassThrough,
+                word_surface: self.current_word_utf8(),
+                raw_surface: self.current_raw_string(),
+                breakdown: None,
+                restored_to_english: false,
+                expanded_snippet: None,
+            };
+        }
+        let raw_utf8 = self.current_raw_string();
+        let cur_utf8 = self.current_word_utf8();
+        if cur_utf8 == raw_utf8 {
+            return ProcessResult {
+                action: KeyAction::PassThrough,
+                word_surface: cur_utf8,
+                raw_surface: raw_utf8,
+                breakdown: if self.letters.is_empty() {
+                    None
+                } else {
+                    Some(breakdown_syllable(&self.letters, self.active_tone))
+                },
+                restored_to_english: false,
+                expanded_snippet: None,
+            };
+        }
+
+        let prev_displayed = self.displayed_encoded.clone();
+        self.literal_locked = true;
+        self.active_tone = Tone::Ngang;
+        self.double_undo_min_len = Some(self.raw_keys.len());
+        let raw_encoded = encode_utf8_to_charset(&raw_utf8, self.config.charset);
+        let (bs, ins) = minimal_replace(&prev_displayed, &raw_encoded);
+        self.displayed_encoded = raw_encoded;
+
+        ProcessResult {
+            action: KeyAction::Replace {
+                backspace_count: bs,
+                insert_text: ins,
+                cursor_move_left: 0,
+            },
+            word_surface: raw_utf8.clone(),
+            raw_surface: raw_utf8,
+            breakdown: None,
+            restored_to_english: true,
+            expanded_snippet: None,
+        }
     }
 
     fn clear_active_word(&mut self) {
@@ -150,6 +236,7 @@ impl Engine {
         self.displayed_encoded.clear();
         self.last_bracket_char = None;
         self.viqr_escape_next = false;
+        self.suppress_snippet_once = false;
     }
 
     fn push_raw(&mut self, ch: char, owner: Option<usize>) {
@@ -180,9 +267,59 @@ impl Engine {
         self.raw_keys.iter().collect()
     }
 
-    /// Process a `Backspace` keystroke, including unlocking typos and recalling words across deleted digits/spaces.
+    /// Process a `Backspace` keystroke, including unlocking typos, undoing snippet expansions,
+    /// and recalling words across deleted digits/spaces.
     pub fn process_backspace(&mut self) -> ProcessResult {
+        // VIQR: Backspace immediately after pending `\` deletes ONLY the `\` without touching the preceding letter!
+        if self.viqr_escape_next {
+            self.viqr_escape_next = false;
+            if self.displayed_encoded.ends_with('\\') {
+                self.displayed_encoded.pop();
+            }
+            let word_surface = self.current_word_utf8();
+            let breakdown = if self.literal_locked || self.letters.is_empty() {
+                None
+            } else {
+                Some(breakdown_syllable(&self.letters, self.active_tone))
+            };
+            return ProcessResult {
+                action: KeyAction::PassThrough,
+                word_surface,
+                raw_surface: self.current_raw_string(),
+                breakdown,
+                restored_to_english: false,
+                expanded_snippet: None,
+            };
+        }
+
         if self.raw_keys.is_empty() {
+            // Undo a just-expanded snippet back to its original trigger word (`"ko "` -> `"không "` + Backspace -> `"ko"`)
+            if let Some(undo) = self.snippet_undo.take() {
+                let raw_utf8: String = undo.raw_keys.iter().collect();
+                let raw_encoded = encode_utf8_to_charset(&raw_utf8, self.config.charset);
+                let (bs, ins) = minimal_replace(&undo.expanded_with_boundary_encoded, &raw_encoded);
+                self.raw_keys = undo.raw_keys;
+                self.raw_owners = vec![None; self.raw_keys.len()];
+                self.letters.clear();
+                self.active_tone = Tone::Ngang;
+                self.literal_locked = true;
+                self.double_undo_min_len = Some(self.raw_keys.len());
+                self.suppress_snippet_once = true;
+                self.displayed_encoded = raw_encoded;
+                return ProcessResult {
+                    action: KeyAction::Replace {
+                        backspace_count: bs,
+                        insert_text: ins,
+                        cursor_move_left: 0,
+                    },
+                    word_surface: raw_utf8.clone(),
+                    raw_surface: raw_utf8,
+                    breakdown: None,
+                    restored_to_english: false,
+                    expanded_snippet: None,
+                };
+            }
+
             // Check if the user is deleting trailing boundary char(s) (e.g. `'2'` in `"la2"` or `' '` in `"la "`)
             if let Some(mut backup) = self.boundary_backup.take() {
                 backup.trailing_boundary_chars = backup.trailing_boundary_chars.saturating_sub(1);
@@ -316,7 +453,12 @@ impl Engine {
         // Pop the last visual letter from `letters` and drop only the raw keystrokes owned by it
         // so original ASCII keystrokes for remaining letters stay intact for Smart English Restore!
         let removed_idx = self.letters.len().saturating_sub(1);
-        if self.letters.pop().is_some() {
+        let removed_letter = self.letters.pop();
+        if removed_letter.is_some() {
+            // Un-harmonize `ươ` -> `uơ` when backspacing back to an open 2-vowel syllable after `h`/`th`/`kh`
+            // (so `"thuowngr\b\b "` produces `"thuở "` instead of failing complete-syllable check on `"thưở"`!).
+            self.unharmonize_uo_horn_if_open();
+
             let clear_tone = !self.letters.iter().any(|l| l.is_vowel());
             if clear_tone {
                 self.active_tone = Tone::Ngang;
@@ -333,9 +475,34 @@ impl Engine {
                 let mut kept_owners = Vec::with_capacity(self.raw_owners.len());
                 let prev_idx_missing_owner = removed_idx > 0
                     && !self.raw_owners.contains(&Some(removed_idx - 1));
+                // If we just popped `ơ` (`removed_idx`) from `ươ` while `letters[removed_idx - 1]`
+                // is still `ư` (horn), transfer the horn trigger (`'w'`/`'7'`/`'+'`) to `removed_idx - 1`
+                // so `raw_keys` keeps `'w'` for `"dduow\b"` -> `"đư"` (`raw = "dduw"`).
+                let preserve_uo_horn_key = removed_idx > 0
+                    && matches!(
+                        removed_letter,
+                        Some(VnLetter::Vowel {
+                            base: BaseVowel::O,
+                            modifier: VowelMod::Horn,
+                            ..
+                        })
+                    )
+                    && matches!(
+                        self.letters.get(removed_idx - 1),
+                        Some(VnLetter::Vowel {
+                            base: BaseVowel::U,
+                            modifier: VowelMod::Horn,
+                            ..
+                        })
+                    );
                 let mut replaced_shorthand = false;
                 for (&k, &owner) in self.raw_keys.iter().zip(self.raw_owners.iter()) {
                     if owner == Some(removed_idx) {
+                        if preserve_uo_horn_key && !k.eq_ignore_ascii_case(&'o') {
+                            kept_keys.push(k);
+                            kept_owners.push(Some(removed_idx - 1));
+                            continue;
+                        }
                         // When popping the 2nd letter of a `quick_end_consonants` pair (`g` -> `ng`),
                         // keep the remaining 1st consonant (`n`) in `raw_keys` so Smart English Restore
                         // and snippet matching stay synchronized with the visible text (`ban`).
@@ -404,12 +571,29 @@ impl Engine {
         ch: char,
         snippet_ctx: &SnippetContext,
     ) -> ProcessResult {
+        // Any printable key cancels 1-shot snippet Backspace undo
+        self.snippet_undo = None;
+
         // English mode (`EN`): bypass Vietnamese transforms, optionally track raw word for snippets
         if !self.config.vietnamese_enabled {
             return self.process_english_mode_char(ch, snippet_ctx);
         }
 
-        // VIQR `\` escape prefix (`ddi\.` -> `đi.`, `kho^ng\?` -> `không?`, `C:\Users` -> `C:\Users`)
+        // Prevent quadratic Backspace replay cost on extremely long literal/URL tokens
+        if self.raw_keys.len() >= MAX_WORD_LEN {
+            self.clear_active_word();
+            self.boundary_backup = None;
+            return ProcessResult {
+                action: KeyAction::PassThrough,
+                word_surface: String::new(),
+                raw_surface: String::new(),
+                breakdown: None,
+                restored_to_english: false,
+                expanded_snippet: None,
+            };
+        }
+
+        // VIQR `\` escape prefix (`ddi\.` -> `đi.`, `kho^ng\?` -> `không?`, `C:\doc` -> `C:\doc`)
         if self.config.input_method == InputMethod::Viqr {
             if self.viqr_escape_next {
                 self.viqr_escape_next = false;
@@ -417,35 +601,65 @@ impl Engine {
                     ch,
                     '\'' | '`' | '?' | '~' | '.' | '^' | '+' | '*' | '(' | '\\'
                 ) {
+                    if self.raw_keys.is_empty() {
+                        // Standalone `\.` / `\?` / `\\` on empty buffer: strip the leading `\` cleanly!
+                        let had_backslash = self.displayed_encoded == "\\";
+                        self.clear_active_word();
+                        self.update_sentence_cap_on_boundary(ch);
+                        return ProcessResult {
+                            action: if had_backslash {
+                                KeyAction::Replace {
+                                    backspace_count: 1,
+                                    insert_text: ch.to_string(),
+                                    cursor_move_left: 0,
+                                }
+                            } else {
+                                KeyAction::PassThrough
+                            },
+                            word_surface: String::new(),
+                            raw_surface: String::new(),
+                            breakdown: None,
+                            restored_to_english: false,
+                            expanded_snippet: None,
+                        };
+                    }
                     return self.handle_word_boundary(ch, snippet_ctx);
                 }
                 if matches!(ch, 'd' | 'D') {
-                    self.boundary_backup = None;
-                    let prev_displayed = self.displayed_encoded.clone();
-                    self.push_raw(ch, None);
-                    if !self.literal_locked {
-                        let _ = self.try_append_shorthand_or_letter(ch);
-                    }
-                    let new_utf8 = self.current_word_utf8();
-                    let new_encoded = encode_utf8_to_charset(&new_utf8, self.config.charset);
-                    let action = diff_for_char_press(&prev_displayed, &new_encoded, ch);
-                    self.displayed_encoded = new_encoded;
-                    let breakdown = if self.literal_locked || self.letters.is_empty() {
-                        None
+                    // On an empty buffer (`C:\doc`, `D:\data`), keep `\` as a literal path separator
+                    // and start a fresh word with `d`/`D` instead of deleting the backslash!
+                    if self.raw_keys.is_empty() {
+                        self.clear_active_word();
+                        self.preceded_by_intra_token_sep = true;
+                        // Fall through to normal processing of `d`/`D`
                     } else {
-                        Some(breakdown_syllable(&self.letters, self.active_tone))
-                    };
-                    return ProcessResult {
-                        action,
-                        word_surface: new_utf8,
-                        raw_surface: self.current_raw_string(),
-                        breakdown,
-                        restored_to_english: false,
-                        expanded_snippet: None,
-                    };
+                        self.boundary_backup = None;
+                        let prev_displayed = self.displayed_encoded.clone();
+                        self.push_raw(ch, None);
+                        // Mid-word `d\d` -> lock literal so Backspace later never replays `dd` into `đ`!
+                        if !self.literal_locked {
+                            let _ = self.try_append_shorthand_or_letter(ch);
+                            self.literal_locked = true;
+                            self.double_undo_min_len = Some(self.raw_keys.len());
+                        }
+                        let new_utf8 = self.current_word_utf8();
+                        let new_encoded = encode_utf8_to_charset(&new_utf8, self.config.charset);
+                        let action = diff_for_char_press(&prev_displayed, &new_encoded, ch);
+                        self.displayed_encoded = new_encoded;
+                        return ProcessResult {
+                            action,
+                            word_surface: new_utf8,
+                            raw_surface: self.current_raw_string(),
+                            breakdown: None,
+                            restored_to_english: false,
+                            expanded_snippet: None,
+                        };
+                    }
+                } else {
+                    // Non-VIQR character after `\`: keep `\` as boundary and start fresh word
+                    self.clear_active_word();
+                    self.preceded_by_intra_token_sep = true;
                 }
-                // Non-VIQR character after `\`: keep `\` as boundary and start fresh word
-                self.clear_active_word();
             } else if ch == '\\' {
                 self.viqr_escape_next = true;
                 self.displayed_encoded.push('\\');
@@ -472,17 +686,71 @@ impl Engine {
             &self.config.custom_keymap,
         );
 
+        // Allow snippet triggers containing digits, `_`, `#`, `/`, `;`, `@` (`t2`, `q1`, `#sig`, `my_sig`, `/date`)
+        // to stay in the literal snippet buffer ONLY when they match a real enabled trigger prefix!
+        if !is_word && self.config.snippets_enabled {
+            let mut candidate = self.current_raw_string();
+            candidate.push(ch);
+            let allow_special_prefix = !self.preceded_by_intra_token_sep
+                && !ch.is_whitespace()
+                && self.snippets.has_enabled_trigger_prefix(&candidate);
+            if allow_special_prefix {
+                self.boundary_backup = None;
+                self.pending_sentence_end = false;
+                self.expect_sentence_cap = false;
+                let prev_displayed = self.displayed_encoded.clone();
+                self.literal_locked = true;
+                self.double_undo_min_len = Some(self.raw_keys.len() + 1);
+                self.push_raw(ch, None);
+                let new_utf8 = self.current_raw_string();
+                let new_encoded = encode_utf8_to_charset(&new_utf8, self.config.charset);
+                let action = diff_for_char_press(&prev_displayed, &new_encoded, ch);
+                self.displayed_encoded = new_encoded;
+                return ProcessResult {
+                    action,
+                    word_surface: new_utf8.clone(),
+                    raw_surface: new_utf8,
+                    breakdown: None,
+                    restored_to_english: false,
+                    expanded_snippet: None,
+                };
+            }
+        }
+
         if !is_word {
             return self.handle_word_boundary(ch, snippet_ctx);
         }
 
         // Starting or continuing a word clears any previous word's boundary recall snapshot
         self.boundary_backup = None;
+        self.pending_sentence_end = false;
 
-        // If literal_locked is already active for this word, VIQR sentence punctuation (`.` / `?`)
+        // Auto-capitalize first lowercase letter after sentence punctuation + Space or Enter
+        let pressed_ch = ch;
+        let ch = if self.config.auto_capitalize
+            && self.expect_sentence_cap
+            && self.raw_keys.is_empty()
+            && !self.preceded_by_intra_token_sep
+            && ch.is_ascii_lowercase()
+        {
+            self.expect_sentence_cap = false;
+            ch.to_ascii_uppercase()
+        } else {
+            if self.raw_keys.is_empty() {
+                self.expect_sentence_cap = false;
+            }
+            ch
+        };
+
+        // If inside a snake_case identifier or email (`my_var_name`, `user@host`), stay literal ASCII!
+        if self.raw_keys.is_empty() && self.code_token_locked {
+            self.literal_locked = true;
+        }
+
+        // If literal_locked is already active for this word, VIQR / Custom sentence punctuation (`.` / `?`)
         // should still end the word so `hello.to^i ` produces `hello.tôi `!
         if self.literal_locked
-            && self.config.input_method == InputMethod::Viqr
+            && matches!(self.config.input_method, InputMethod::Viqr | InputMethod::Custom)
             && matches!(ch, '.' | '?')
         {
             return self.handle_word_boundary(ch, snippet_ctx);
@@ -495,7 +763,7 @@ impl Engine {
         if self.literal_locked {
             let new_utf8 = self.current_raw_string();
             let new_encoded = encode_utf8_to_charset(&new_utf8, self.config.charset);
-            let action = diff_for_char_press(&prev_displayed, &new_encoded, ch);
+            let action = diff_for_char_press(&prev_displayed, &new_encoded, pressed_ch);
             self.displayed_encoded = new_encoded;
             return ProcessResult {
                 action,
@@ -507,16 +775,16 @@ impl Engine {
             };
         }
 
-        // Foreign initial consonant fast-lock (`f`, `j`, `z` at start of word when spellcheck/restore is active)
+        // Foreign initial consonant fast-lock (`f`, `j`, `z` at start of word ONLY when spellcheck is active)
         if self.letters.is_empty()
             && !self.config.allow_foreign_consonants
-            && (self.config.spellcheck_enabled || self.config.smart_english_restore)
+            && self.config.spellcheck_enabled
             && matches!(ch.to_ascii_lowercase(), 'f' | 'j' | 'z')
         {
             self.literal_locked = true;
             let new_utf8 = self.current_raw_string();
             let new_encoded = encode_utf8_to_charset(&new_utf8, self.config.charset);
-            let action = diff_for_char_press(&prev_displayed, &new_encoded, ch);
+            let action = diff_for_char_press(&prev_displayed, &new_encoded, pressed_ch);
             self.displayed_encoded = new_encoded;
             return ProcessResult {
                 action,
@@ -574,7 +842,7 @@ impl Engine {
 
         let new_utf8 = self.current_word_utf8();
         let new_encoded = encode_utf8_to_charset(&new_utf8, self.config.charset);
-        let action = diff_for_char_press(&prev_displayed, &new_encoded, ch);
+        let action = diff_for_char_press(&prev_displayed, &new_encoded, pressed_ch);
         self.displayed_encoded = new_encoded;
 
         let breakdown = if self.literal_locked || self.letters.is_empty() {
@@ -655,7 +923,26 @@ impl Engine {
             };
         }
 
-        if ch.is_ascii_alphanumeric() || ch == '_' {
+        if self.raw_keys.len() >= MAX_WORD_LEN {
+            self.clear_active_word();
+            self.boundary_backup = None;
+            return ProcessResult {
+                action: KeyAction::PassThrough,
+                word_surface: String::new(),
+                raw_surface: String::new(),
+                breakdown: None,
+                restored_to_english: false,
+                expanded_snippet: None,
+            };
+        }
+
+        let mut candidate = self.current_raw_string();
+        candidate.push(ch);
+        let is_snippet_prefix = !self.preceded_by_intra_token_sep
+            && !ch.is_whitespace()
+            && self.snippets.has_enabled_trigger_prefix(&candidate);
+
+        if ch.is_ascii_alphanumeric() || is_snippet_prefix {
             self.boundary_backup = None;
             self.push_raw(ch, None);
             let s = self.current_raw_string();
@@ -674,6 +961,24 @@ impl Engine {
         }
     }
 
+    fn update_sentence_cap_on_boundary(&mut self, boundary_ch: char) {
+        if matches!(boundary_ch, '\n' | '\r') {
+            self.pending_sentence_end = false;
+            self.expect_sentence_cap = true;
+        } else if matches!(boundary_ch, '.' | '!' | '?') {
+            self.pending_sentence_end = true;
+            self.expect_sentence_cap = false;
+        } else if matches!(boundary_ch, ' ' | '\t') {
+            if self.pending_sentence_end {
+                self.expect_sentence_cap = true;
+                self.pending_sentence_end = false;
+            }
+        } else {
+            self.pending_sentence_end = false;
+            self.expect_sentence_cap = false;
+        }
+    }
+
     fn handle_word_boundary(
         &mut self,
         boundary_ch: char,
@@ -682,6 +987,11 @@ impl Engine {
         let is_inline_recoverable_sep = !matches!(boundary_ch, '\n' | '\r' | '\t');
 
         if self.raw_keys.is_empty() {
+            if boundary_ch.is_whitespace() {
+                self.preceded_by_intra_token_sep = false;
+                self.code_token_locked = false;
+            }
+            self.update_sentence_cap_on_boundary(boundary_ch);
             if is_inline_recoverable_sep {
                 if let Some(ref mut backup) = self.boundary_backup {
                     backup.trailing_boundary_chars += 1;
@@ -702,14 +1012,33 @@ impl Engine {
         let prev_displayed = self.displayed_encoded.clone();
         let mut final_word_utf8 = self.current_word_utf8();
         let raw_string = self.current_raw_string();
+        let raw_lower = raw_string.to_ascii_lowercase();
         let mut restored_to_english = false;
+        let was_intra_token = self.preceded_by_intra_token_sep;
 
-        // 1. End-of-word complete Vietnamese syllable check
-        if !self.literal_locked
+        // 0. User-defined English exclusion whitelist (`rust`, `test`, `docs`, `SaaS`, ...)
+        let in_user_en_whitelist = !self.config.user_english_whitelist.is_empty()
+            && self
+                .config
+                .user_english_whitelist
+                .iter()
+                .any(|w| w.trim().eq_ignore_ascii_case(&raw_lower));
+        let in_user_vn_whitelist = !self.config.user_vietnamese_words.is_empty()
+            && self.config.user_vietnamese_words.iter().any(|w| {
+                let wt = w.trim();
+                wt.eq_ignore_ascii_case(&raw_lower)
+                    || wt.to_lowercase() == final_word_utf8.to_lowercase()
+            });
+
+        if in_user_en_whitelist && final_word_utf8 != raw_string {
+            final_word_utf8 = raw_string.clone();
+            restored_to_english = true;
+        } else if !self.literal_locked
+            && !in_user_vn_whitelist
             && self.config.spellcheck_enabled
             && self.config.smart_english_restore
         {
-            let raw_lower = raw_string.to_ascii_lowercase();
+            // 1. End-of-word complete Vietnamese syllable check
             let status = validate_complete_word(
                 &self.letters,
                 self.active_tone,
@@ -724,12 +1053,20 @@ impl Engine {
             }
         }
 
-        // 2. Dynamic Snippet / Macro check on boundary (`Space`, `Enter`, `Tab`, punctuation)
+        // 2. Dynamic Snippet / Macro check on boundary (`Space`, `Enter`, `Tab`, punctuation, closing brackets/quotes)
+        // Skip snippet expansion after intra-token separators (`.`, `/`, `\`, `_`, `@`) so domains/emails/identifiers
+        // such as `shopee.vn`, `google.com.vn`, `info@company.vn`, `my_ko`, `a/vn` are NEVER corrupted!
         let mut expanded_snippet = None;
         let mut snippet_after_cursor_utf8: Option<String> = None;
 
         if self.config.snippets_enabled
-            && matches!(boundary_ch, ' ' | '\n' | '\r' | '\t' | ',' | '.' | ';' | ':' | '!' | '?')
+            && !was_intra_token
+            && !self.suppress_snippet_once
+            && matches!(
+                boundary_ch,
+                ' ' | '\n' | '\r' | '\t' | ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']' | '}'
+                    | '"' | '\''
+            )
             && let Some((before, after_opt)) = self
                 .snippets
                 .expand_parts(&final_word_utf8, snippet_ctx)
@@ -754,7 +1091,25 @@ impl Engine {
             }
         }
 
-        // Save 1-word recall snapshot if no snippet expanded and separator is inline (`'2'`, `' '`, `','`...)
+        let mut target_utf8 = final_word_utf8.clone();
+        target_utf8.push(boundary_ch);
+        let target_encoded = encode_utf8_to_charset(&target_utf8, self.config.charset);
+
+        // Compute `cursor_move_left` in visual grapheme-cluster units (excluding `\r` only in `\r\n` pairs
+        // and skipping NFD combining marks `U+0300..U+036F` so `Left Arrow` lands cleanly on `{{cursor}}`!).
+        let cursor_move_left = if let Some(mut after_utf8) = snippet_after_cursor_utf8 {
+            after_utf8.push(boundary_ch);
+            let normalized = after_utf8.replace("\r\n", "\n");
+            let after_encoded = encode_utf8_to_charset(&normalized, self.config.charset);
+            after_encoded
+                .chars()
+                .filter(|&c| !('\u{0300}'..='\u{036F}').contains(&c))
+                .count()
+        } else {
+            0
+        };
+
+        // Save 1-word recall snapshot OR 1-shot snippet Backspace undo snapshot
         if is_inline_recoverable_sep && expanded_snippet.is_none() {
             let saved_encoded = encode_utf8_to_charset(&final_word_utf8, self.config.charset);
             let saved_locked = self.literal_locked || restored_to_english;
@@ -772,23 +1127,20 @@ impl Engine {
                 displayed_encoded: saved_encoded,
                 trailing_boundary_chars: 1,
             });
+            self.snippet_undo = None;
+        } else if is_inline_recoverable_sep
+            && expanded_snippet.is_some()
+            && cursor_move_left == 0
+        {
+            self.boundary_backup = None;
+            self.snippet_undo = Some(SnippetUndoBackup {
+                raw_keys: self.raw_keys.clone(),
+                expanded_with_boundary_encoded: target_encoded.clone(),
+            });
         } else {
             self.boundary_backup = None;
+            self.snippet_undo = None;
         }
-
-        let mut target_utf8 = final_word_utf8;
-        target_utf8.push(boundary_ch);
-        let target_encoded = encode_utf8_to_charset(&target_utf8, self.config.charset);
-
-        // Compute `cursor_move_left` in the target `Charset` encoding (excluding `\r` stripped by injector)
-        // so `{{cursor}}` lands accurately even in VNI-Windows, CP1258, and Unicode NFD!
-        let cursor_move_left = if let Some(mut after_utf8) = snippet_after_cursor_utf8 {
-            after_utf8.push(boundary_ch);
-            let after_encoded = encode_utf8_to_charset(&after_utf8, self.config.charset);
-            after_encoded.chars().filter(|&c| c != '\r').count()
-        } else {
-            0
-        };
 
         let action = if cursor_move_left > 0 {
             let (bs, ins) = minimal_replace(&prev_displayed, &target_encoded);
@@ -800,6 +1152,23 @@ impl Engine {
         } else {
             diff_for_char_press(&prev_displayed, &target_encoded, boundary_ch)
         };
+
+        // Update intra-token separator & sentence-capitalization tracking for the next word
+        if matches!(boundary_ch, '.' | '/' | '\\' | '_' | '@') {
+            self.preceded_by_intra_token_sep = true;
+            if matches!(boundary_ch, '_' | '@') {
+                self.code_token_locked = true;
+            }
+        } else if boundary_ch.is_whitespace()
+            || matches!(
+                boundary_ch,
+                '(' | '[' | '{' | '"' | '\'' | ',' | ';' | ':' | '!' | '?'
+            )
+        {
+            self.preceded_by_intra_token_sep = false;
+            self.code_token_locked = false;
+        }
+        self.update_sentence_cap_on_boundary(boundary_ch);
 
         self.clear_active_word();
 
@@ -867,33 +1236,41 @@ impl Engine {
                 if !self.config.free_tone_marking && spans.vowel_end < self.letters.len() {
                     return false;
                 }
-                // In VIQR, sentence-ending `.` or `?` after an already-toned syllable (different tone)
-                // is punctuation, not a tone overwrite (`tie^'ng.` -> `tiếng.`, `xin cha\`o.` -> `xin chào.`).
-                if self.config.input_method == InputMethod::Viqr
+                // In VIQR / Custom, sentence-ending `.` or `?` after an already-toned syllable is punctuation
+                // UNLESS pressed consecutively right after the same tone key (`ba..` / `ba??` undo).
+                // Prevents stripping Nặng/Hỏi on `"Vie^.t. "` -> `"Việt. "` and `"ho?i? "` -> `"hỏi? "`!
+                if matches!(self.config.input_method, InputMethod::Viqr | InputMethod::Custom)
                     && matches!(raw_ch, '.' | '?')
                     && self.active_tone != Tone::Ngang
-                    && self.active_tone != tone
                 {
-                    return false;
+                    let is_consecutive_same = self.raw_keys.len() >= 2
+                        && self.raw_keys[self.raw_keys.len() - 2] == raw_ch;
+                    if self.active_tone != tone || !is_consecutive_same {
+                        return false;
+                    }
                 }
                 // Double-press same tone (`ss`, `ff`, `rr`, `xx`, `jj`, `11`...) -> undo tone & lock literal!
                 if self.active_tone == tone {
+                    let has_prior_non_tone_transforms = self.letters.iter().any(|l| match *l {
+                        VnLetter::Vowel {
+                            from_standalone_w, ..
+                        } => l.has_diacritic_modifier() || from_standalone_w,
+                        VnLetter::Consonant { d_stroke, .. } => d_stroke,
+                    }) || self.raw_keys.len() > self.letters.len() + 2;
+
                     self.active_tone = Tone::Ngang;
                     for l in &mut self.letters {
                         l.set_tone(Tone::Ngang);
                     }
                     let raw_lower: String =
                         self.raw_keys.iter().map(|c| c.to_ascii_lowercase()).collect();
-                    let has_standalone_w = matches!(
-                        self.letters.first(),
-                        Some(VnLetter::Vowel {
-                            from_standalone_w: true,
-                            ..
-                        })
-                    );
-                    if self.config.smart_english_restore
-                        && (has_standalone_w || is_common_double_tone_key_english_word(&raw_lower))
+                    if self.config.spellcheck_enabled
+                        && self.config.smart_english_restore
+                        && (has_prior_non_tone_transforms
+                            || is_common_double_tone_key_english_word(&raw_lower))
                     {
+                        // Preserve original ASCII `raw_keys` untouched! Fixes `referred`, `harass`,
+                        // `giraffe`, `tariff`, `morass`, `effect`, `effort`, `mirror`, `borrow`, `surround`, etc.!
                         self.literal_locked = true;
                         // Keep `min_len = len - 1` so `pass\b` stays literal `"pas"` (not `"pá"`),
                         // while `pass\b\b` unlocks Vietnamese at `"pa"`!
@@ -905,7 +1282,7 @@ impl Engine {
                     return true;
                 }
                 if self.config.spellcheck_enabled
-                    && !self.config.smart_english_restore
+                    && (!self.config.smart_english_restore || !raw_ch.is_ascii_alphabetic())
                     && !validate_in_progress(
                         &self.letters,
                         tone,
@@ -950,15 +1327,13 @@ impl Engine {
                 } = self.letters[0]
                 {
                     if d_stroke {
-                        // Already `đ`: pressing `d` adjacently (`ddd`), pressing `d` twice consecutively
-                        // after delayed stroke (`dinhdd` -> `dinhd`), or pressing a dedicated non-letter
-                        // stroke key like VNI `9` (`d99` / `da99`) undoes `đ` -> `d` + literal key
-                        let is_consecutive_delayed_d = self.raw_keys.len() >= 2
-                            && self.raw_keys[self.raw_keys.len() - 2].eq_ignore_ascii_case(&'d');
-                        if is_adjacent_dd
-                            || is_consecutive_delayed_d
-                            || !raw_ch.eq_ignore_ascii_case(&'d')
-                        {
+                        // Already `đ`: undo `đ` -> `d` + literal key ONLY when adjacent (`ddd` / `d99`)
+                        // or pressed twice consecutively (`dinhdd` -> `dinhd`, `da99` -> `da9`).
+                        // Non-adjacent trailing `9` in VNI (`d9e629 ` -> `đề9 `) stays a boundary digit!
+                        let is_consecutive_same_stroke = self.raw_keys.len() >= 2
+                            && self.raw_keys[self.raw_keys.len() - 2]
+                                .eq_ignore_ascii_case(&raw_ch);
+                        if is_adjacent_dd || is_consecutive_same_stroke {
                             self.letters[0] = VnLetter::Consonant {
                                 base: 'd',
                                 d_stroke: false,
@@ -970,8 +1345,11 @@ impl Engine {
                         return false;
                     }
 
-                    // Non-adjacent `d` (`d...d`): protect common English `d...d` words when smart restore is active
-                    if !is_adjacent_dd && self.config.smart_english_restore {
+                    // Non-adjacent `d` (`d...d`): protect common English `d...d` words when spellcheck + smart restore active
+                    if !is_adjacent_dd
+                        && self.config.spellcheck_enabled
+                        && self.config.smart_english_restore
+                    {
                         let raw_lower: String =
                             self.raw_keys.iter().map(|c| c.to_ascii_lowercase()).collect();
                         if is_common_english_d_word(&raw_lower) {
@@ -1058,16 +1436,20 @@ impl Engine {
                             && raw_ch.eq_ignore_ascii_case(&'o')
                             && idx + 1 == self.letters.len()
                         {
-                            // Collapse the consumed circumflex `'o'` from `raw_keys` so Backspace (`xooo\b`)
-                            // leaves `raw_keys = "xo"` synchronized with `letters = [x, o]`!
-                            if let Some(pos) = self
-                                .raw_owners
+                            let new_o_idx = self.letters.len();
+                            // Reassign the 2nd `'o'`'s owner to `new_o_idx` (instead of dropping it from `raw_keys`)
+                            // so BOTH `xooo\b` -> `xo` (`xok`) AND `coooo` -> `coooo` work accurately!
+                            let last_pos = self.raw_owners.len().saturating_sub(1);
+                            if let Some(prev_o_pos) = self.raw_owners[..last_pos]
                                 .iter()
                                 .rposition(|&owner| owner == Some(idx))
-                                && self.raw_owners.iter().filter(|&&o| o == Some(idx)).count() > 1
+                                && self.raw_owners[..last_pos]
+                                    .iter()
+                                    .filter(|&&o| o == Some(idx))
+                                    .count()
+                                    > 1
                             {
-                                self.raw_keys.remove(pos);
-                                self.raw_owners.remove(pos);
+                                self.raw_owners[prev_o_pos] = Some(new_o_idx);
                             }
                             self.letters.push(VnLetter::Vowel {
                                 base: BaseVowel::O,
@@ -1076,7 +1458,23 @@ impl Engine {
                                 uppercase: raw_ch.is_ascii_uppercase(),
                                 from_standalone_w: false,
                             });
-                            self.set_last_raw_owner(Some(self.letters.len() - 1));
+                            self.set_last_raw_owner(Some(new_o_idx));
+                            return true;
+                        }
+                        // If another prior transform (e.g. tone `'s'` in `reseed` / `beseech`) was already applied,
+                        // restore original ASCII `raw_keys` instead of baking `é` and losing `'s'`!
+                        if self.config.spellcheck_enabled
+                            && self.config.smart_english_restore
+                            && raw_ch.is_ascii_alphabetic()
+                            && (self.active_tone != Tone::Ngang
+                                || self.raw_keys.len() > self.letters.len() + 2)
+                        {
+                            self.active_tone = Tone::Ngang;
+                            for l in &mut self.letters {
+                                l.set_tone(Tone::Ngang);
+                            }
+                            self.literal_locked = true;
+                            self.double_undo_min_len = Some(self.raw_keys.len().saturating_sub(1));
                             return true;
                         }
                         self.lock_after_double_undo(raw_ch);
@@ -1138,7 +1536,7 @@ impl Engine {
                             *m = VowelMod::Breve;
                         }
                         if self.config.spellcheck_enabled
-                            && !self.config.smart_english_restore
+                            && (!self.config.smart_english_restore || !raw_ch.is_ascii_alphabetic())
                             && !validate_in_progress(
                                 &self.letters,
                                 self.active_tone,
@@ -1182,6 +1580,8 @@ impl Engine {
                 VnLetter::Vowel {
                     base: BaseVowel::U,
                     modifier: m0,
+                    uppercase: u0,
+                    from_standalone_w: w0,
                     ..
                 },
                 VnLetter::Vowel {
@@ -1202,17 +1602,24 @@ impl Engine {
                 if (m0 == VowelMod::Horn && m1 == VowelMod::Horn)
                     || (prefer_u_unmodified && m0 == VowelMod::None && m1 == VowelMod::Horn)
                 {
-                    // Undo horn back to `uo` + literal key
-                    if let VnLetter::Vowel { modifier, .. } = &mut self.letters[i0] {
+                    if let VnLetter::Vowel { modifier, .. } = &mut self.letters[i1] {
                         *modifier = VowelMod::None;
                     }
-                    if let VnLetter::Vowel { modifier, .. } = &mut self.letters[i1] {
+                    if w0 {
+                        // Standalone `w` (`woww` -> `wow`, `giwoww` -> `giwow`): restore `ư` back to `w`/`W`!
+                        self.lock_standalone_w_undo(i0, u0, raw_ch);
+                        return true;
+                    }
+                    // Undo horn back to `uo` + literal key
+                    if let VnLetter::Vowel { modifier, .. } = &mut self.letters[i0] {
                         *modifier = VowelMod::None;
                     }
                     self.lock_after_double_undo(raw_ch);
                     return true;
                 }
 
+                let prev0 = self.letters[i0];
+                let prev1 = self.letters[i1];
                 if prefer_u_unmodified && m0 == VowelMod::None {
                     if let VnLetter::Vowel { modifier, .. } = &mut self.letters[i1] {
                         *modifier = VowelMod::Horn;
@@ -1225,6 +1632,19 @@ impl Engine {
                         *modifier = VowelMod::Horn;
                     }
                 }
+                if self.config.spellcheck_enabled
+                    && (!self.config.smart_english_restore || !raw_ch.is_ascii_alphabetic())
+                    && !validate_in_progress(
+                        &self.letters,
+                        self.active_tone,
+                        self.config.allow_foreign_consonants,
+                    )
+                    .is_valid()
+                {
+                    self.letters[i0] = prev0;
+                    self.letters[i1] = prev1;
+                    return false;
+                }
                 self.set_last_raw_owner(Some(i1));
                 return true;
             }
@@ -1234,6 +1654,8 @@ impl Engine {
                 VnLetter::Vowel {
                     base: BaseVowel::U,
                     modifier: m0,
+                    uppercase: u0,
+                    from_standalone_w: w0,
                     ..
                 },
                 VnLetter::Vowel {
@@ -1244,14 +1666,31 @@ impl Engine {
             ) = (self.letters[i0], self.letters[i1])
             {
                 if m0 == VowelMod::Horn {
+                    if w0 {
+                        self.lock_standalone_w_undo(i0, u0, raw_ch);
+                        return true;
+                    }
                     if let VnLetter::Vowel { modifier, .. } = &mut self.letters[i0] {
                         *modifier = VowelMod::None;
                     }
                     self.lock_after_double_undo(raw_ch);
                     return true;
                 }
+                let prev0 = self.letters[i0];
                 if let VnLetter::Vowel { modifier, .. } = &mut self.letters[i0] {
                     *modifier = VowelMod::Horn;
+                }
+                if self.config.spellcheck_enabled
+                    && (!self.config.smart_english_restore || !raw_ch.is_ascii_alphabetic())
+                    && !validate_in_progress(
+                        &self.letters,
+                        self.active_tone,
+                        self.config.allow_foreign_consonants,
+                    )
+                    .is_valid()
+                {
+                    self.letters[i0] = prev0;
+                    return false;
                 }
                 self.set_last_raw_owner(Some(i0));
                 return true;
@@ -1275,7 +1714,7 @@ impl Engine {
                     *m = VowelMod::Horn;
                 }
                 if self.config.spellcheck_enabled
-                    && !self.config.smart_english_restore
+                    && (!self.config.smart_english_restore || !raw_ch.is_ascii_alphabetic())
                     && !validate_in_progress(
                         &self.letters,
                         self.active_tone,
@@ -1391,8 +1830,21 @@ impl Engine {
                     self.lock_after_double_undo(raw_ch);
                     return true;
                 }
+                let prev1 = self.letters[i1];
                 if let VnLetter::Vowel { modifier: m, .. } = &mut self.letters[i1] {
                     *m = VowelMod::Breve;
+                }
+                if self.config.spellcheck_enabled
+                    && !self.config.smart_english_restore
+                    && !validate_in_progress(
+                        &self.letters,
+                        self.active_tone,
+                        self.config.allow_foreign_consonants,
+                    )
+                    .is_valid()
+                {
+                    self.letters[i1] = prev1;
+                    return false;
                 }
                 self.set_last_raw_owner(Some(i1));
                 return true;
@@ -1403,6 +1855,8 @@ impl Engine {
                 VnLetter::Vowel {
                     base: BaseVowel::U,
                     modifier: m0,
+                    uppercase: u0,
+                    from_standalone_w: w0,
                     ..
                 },
                 VnLetter::Vowel {
@@ -1413,14 +1867,32 @@ impl Engine {
             ) = (self.letters[i0], self.letters[i1])
             {
                 if m0 == VowelMod::Horn {
+                    if w0 {
+                        // Standalone `w` (`wuw` -> `wuw`, `cwuw` -> `cwuw`): restore `ư` to `w`/`W`!
+                        self.lock_standalone_w_undo(i0, u0, raw_ch);
+                        return true;
+                    }
                     if let VnLetter::Vowel { modifier, .. } = &mut self.letters[i0] {
                         *modifier = VowelMod::None;
                     }
                     self.lock_after_double_undo(raw_ch);
                     return true;
                 }
+                let prev0 = self.letters[i0];
                 if let VnLetter::Vowel { modifier, .. } = &mut self.letters[i0] {
                     *modifier = VowelMod::Horn;
+                }
+                if self.config.spellcheck_enabled
+                    && !self.config.smart_english_restore
+                    && !validate_in_progress(
+                        &self.letters,
+                        self.active_tone,
+                        self.config.allow_foreign_consonants,
+                    )
+                    .is_valid()
+                {
+                    self.letters[i0] = prev0;
+                    return false;
                 }
                 self.set_last_raw_owner(Some(i0));
                 return true;
@@ -1454,8 +1926,21 @@ impl Engine {
                     self.lock_after_double_undo(raw_ch);
                     return true;
                 }
+                let prev0 = self.letters[i0];
                 if let VnLetter::Vowel { modifier: m, .. } = &mut self.letters[i0] {
                     *m = VowelMod::Horn;
+                }
+                if self.config.spellcheck_enabled
+                    && !self.config.smart_english_restore
+                    && !validate_in_progress(
+                        &self.letters,
+                        self.active_tone,
+                        self.config.allow_foreign_consonants,
+                    )
+                    .is_valid()
+                {
+                    self.letters[i0] = prev0;
+                    return false;
                 }
                 self.set_last_raw_owner(Some(i0));
                 return true;
@@ -1494,7 +1979,7 @@ impl Engine {
                             from_standalone_w,
                         };
                         if self.config.spellcheck_enabled
-                            && !self.config.smart_english_restore
+                            && (!self.config.smart_english_restore || !raw_ch.is_ascii_alphabetic())
                             && !validate_in_progress(
                                 &self.letters,
                                 self.active_tone,
@@ -1512,18 +1997,44 @@ impl Engine {
                         if modifier == VowelMod::Horn {
                             if from_standalone_w {
                                 if idx + 1 == self.letters.len() {
-                                    // `w` + `w` (`ww`, `Ww`, `tww`, `giww`) -> single literal `w`/`W` preserving first char's case!
+                                    // `w` + `w` (`ww`, `Ww`, `wW`, `tww`, `giww`) -> single literal `w`/`W` preserving first char's case!
                                     self.letters.pop();
                                     let literal_w = if uppercase {
                                         raw_ch.to_ascii_uppercase()
                                     } else {
-                                        raw_ch
+                                        raw_ch.to_ascii_lowercase()
                                     };
                                     self.lock_after_double_undo(literal_w);
                                     return true;
                                 }
                                 // Non-adjacent standalone `w` undo (`wiw`, `twnw`): restore `ư` to `'w'`/`'W'` + trailing `raw_ch`
                                 self.lock_standalone_w_undo(idx, uppercase, raw_ch);
+                                return true;
+                            }
+                            // If this `ơ`/`ư` came from a Telex bracket (`[`/`]`/`{`/`}`), pressing `w` should
+                            // restore the literal bracket + `w` (`[w` -> `[w`, not `ow`)!
+                            if let Some(bracket_raw) = self
+                                .raw_keys
+                                .iter()
+                                .zip(self.raw_owners.iter())
+                                .find_map(|(&k, &o)| {
+                                    (o == Some(idx) && matches!(k, '[' | ']' | '{' | '}'))
+                                        .then_some(k)
+                                })
+                            {
+                                let mut surface = String::with_capacity(self.letters.len() + 2);
+                                for (i, letter) in self.letters.iter().enumerate() {
+                                    if i == idx {
+                                        surface.push(bracket_raw);
+                                    } else {
+                                        surface.push(letter.to_unicode());
+                                    }
+                                }
+                                surface.push(raw_ch);
+                                self.raw_keys = surface.chars().collect();
+                                self.raw_owners = vec![None; self.raw_keys.len()];
+                                self.literal_locked = true;
+                                self.double_undo_min_len = Some(self.raw_keys.len());
                                 return true;
                             }
                             self.letters[idx] = VnLetter::Vowel {
@@ -1545,7 +2056,7 @@ impl Engine {
                             from_standalone_w,
                         };
                         if self.config.spellcheck_enabled
-                            && !self.config.smart_english_restore
+                            && (!self.config.smart_english_restore || !raw_ch.is_ascii_alphabetic())
                             && !validate_in_progress(
                                 &self.letters,
                                 self.active_tone,
@@ -1696,6 +2207,43 @@ impl Engine {
             }
         }
     }
+    /// Inverse of `harmonize_uo_horn_if_needed`: when Backspace strips the coda off `thưởng`/`hương`/`khuởng`
+    /// leaving an open 2-vowel `ươ` after `h`/`th`/`kh`, revert `ư` back to `u` (`uơ` -> `thuở`, `huơ`)
+    /// so Space keeps the valid open syllable!
+    fn unharmonize_uo_horn_if_open(&mut self) {
+        let spans = analyze_spans(&self.letters);
+        let v_len = spans.vowel_end.saturating_sub(spans.vowel_start);
+        if v_len != 2 || spans.vowel_end != self.letters.len() {
+            return;
+        }
+        let init: String = self.letters[..spans.initial_end]
+            .iter()
+            .map(|l| l.toneless_lower_char())
+            .collect();
+        if !matches!(init.as_str(), "h" | "th" | "kh") {
+            return;
+        }
+        let i0 = spans.vowel_start;
+        let i1 = spans.vowel_start + 1;
+        if let (
+            VnLetter::Vowel {
+                base: BaseVowel::U,
+                modifier: VowelMod::Horn,
+                from_standalone_w: false,
+                ..
+            },
+            VnLetter::Vowel {
+                base: BaseVowel::O,
+                modifier: VowelMod::Horn,
+                ..
+            },
+        ) = (self.letters[i0], self.letters[i1])
+            && let VnLetter::Vowel { modifier, .. } = &mut self.letters[i0]
+        {
+            *modifier = VowelMod::None;
+        }
+    }
+
     /// Restores a standalone-`w` `ư` at `w_idx` back to literal `'w'`/`'W'`, appends `raw_ch`,
     /// and locks literal mode (`waw` -> `"waw"`, `giwaw` -> `"giwaw"`, `wiw` -> `"wiw"`).
     fn lock_standalone_w_undo(&mut self, w_idx: usize, w_upper: bool, raw_ch: char) {
@@ -1718,6 +2266,7 @@ impl Engine {
 fn is_common_double_tone_key_english_word(raw_lower: &str) -> bool {
     matches!(
         raw_lower,
+        // `-ss` stems (note: `"tass"` / `"gass"` intentionally omitted so Telex double-key escape `tass -> tas` works)
         "pass"
             | "mass"
             | "bass"
@@ -1732,9 +2281,14 @@ fn is_common_double_tone_key_english_word(raw_lower: &str) -> bool {
             | "kiss"
             | "hiss"
             | "ass"
+            | "ess"
             | "iss"
             | "sess"
+            | "vess"
             | "dess"
+            | "hass"
+            | "cass"
+            | "chass"
             | "guess"
             | "poss"
             | "doss"
@@ -1751,16 +2305,17 @@ fn is_common_double_tone_key_english_word(raw_lower: &str) -> bool {
             | "tuss"
             | "wuss"
             | "chess"
-            | "class"
-            | "glass"
-            | "grass"
-            | "brass"
-            | "dress"
-            | "press"
-            | "cross"
-            | "bless"
-            | "stress"
+            | "pess"
+            | "tess"
+            | "ness"
+            | "ress"
+            | "yess"
+            // `-ff` stems
             | "off"
+            | "eff"
+            | "aff"
+            | "suff"
+            | "traff"
             | "coff"
             | "buff"
             | "cuff"
@@ -1770,17 +2325,10 @@ fn is_common_double_tone_key_english_word(raw_lower: &str) -> bool {
             | "muff"
             | "ruff"
             | "huff"
-            | "staff"
-            | "stuff"
-            | "cliff"
-            | "stiff"
-            | "sniff"
-            | "bluff"
-            | "fluff"
-            | "scuff"
-            | "gruff"
+            // `-rr` stems
             | "err"
             | "arr"
+            | "irr"
             | "curr"
             | "purr"
             | "sorr"
@@ -1805,38 +2353,23 @@ fn is_common_double_tone_key_english_word(raw_lower: &str) -> bool {
             | "burr"
             | "furr"
             | "hurr"
-            | "buzz"
-            | "fuzz"
-            | "jazz"
-            | "fizz"
-            | "dizz"
-            | "pizz"
+            | "mirr"
+            | "borr"
+            | "surr"
+            | "quarr"
+            | "cherr"
+            | "parr"
+            | "larr"
+            | "morr"
+            | "lorr"
+            | "turr"
     )
 }
 
 fn is_common_english_d_word(raw_lower: &str) -> bool {
     matches!(
         raw_lower,
-        "dad"
-            | "did"
-            | "dud"
-            | "dod"
-            | "dand"
-            | "dond"
-            | "dead"
-            | "deed"
-            | "died"
-            | "dyed"
-            | "david"
-            | "donald"
-            | "divided"
-            | "decided"
-            | "download"
-            | "discord"
-            | "depend"
-            | "demand"
-            | "defend"
-            | "diamond"
+        "dad" | "did" | "dud" | "dod" | "dand" | "dond" | "dead" | "deed" | "died" | "dyed"
     )
 }
 
