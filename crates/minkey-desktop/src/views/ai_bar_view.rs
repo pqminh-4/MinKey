@@ -1,5 +1,8 @@
-use iced::widget::{button, column, container, mouse_area, row, scrollable, space, text, text_input};
-use iced::{Alignment, Background, Border, Element, Length, Padding, window};
+use iced::widget::{
+    button, column, container, image as iced_image, mouse_area, row, scrollable, space, stack,
+    text, text_input,
+};
+use iced::{Alignment, Background, Border, Color, Element, Length, Padding, window};
 use minkey_ai::AiQuickAction;
 
 use crate::app::{Message, MinKeyApp, provider_display_name};
@@ -294,7 +297,13 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
             ..container::Style::default()
         });
 
-    container(column![
+    let backdrop = iced_image(app.backdrop_handle.clone())
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .content_fit(iced::ContentFit::Cover)
+        .filter_method(iced_image::FilterMethod::Linear);
+
+    let panel = container(column![
         header,
         divider,
         container(body_col)
@@ -305,16 +314,23 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
     .width(Length::Fill)
     .height(Length::Fill)
     .style(move |_| container::Style {
-        background: Some(Background::Color(p.bg_window)),
+        background: Some(Background::Color(Color {
+            a: if p.is_dark { 0.42 } else { 0.56 },
+            ..p.bg_window
+        })),
         text_color: Some(p.text_primary),
         border: Border {
-            color: p.accent_border,
+            color: p.border_glass_bright,
             width: 1.0,
             radius: 0.0.into(),
         },
         ..container::Style::default()
-    })
-    .into()
+    });
+
+    stack![backdrop, panel]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
 
 fn quick_action_btn<'a>(

@@ -13,7 +13,7 @@ use crate::widgets::bento::{
     PillTone, banner, bento_card, bold_font, mono_font, segmented_bar, semibold_font, status_pill,
     switch_row,
 };
-use crate::widgets::keycap_switch::brand_emblem;
+use crate::widgets::liquid_orb::brand_emblem;
 
 pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
     let sub_bar = segmented_bar(
@@ -157,16 +157,16 @@ fn view_perf_theme<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Mess
                 theme_mode_card(
                     p,
                     IconKind::Moon,
-                    "Tối · Warm Matte Charcoal",
-                    "Nền than lì tương phản cao, êm mắt khi làm việc ban đêm",
+                    "Tối · Liquid Glass Cobalt",
+                    "Kính mờ sapphire sâu đa tầng, êm mắt và nổi bật vào ban đêm",
                     app.is_dark(),
                     "dark",
                 ),
                 theme_mode_card(
                     p,
                     IconKind::Sun,
-                    "Sáng · Ceramic Porcelain",
-                    "Nền gốm sáng sạch sẽ, sắc nét dưới ánh sáng ban ngày",
+                    "Sáng · Liquid Glass Glacial",
+                    "Kính mờ sương băng trong trẻo, sắc nét dưới ánh sáng ban ngày",
                     !app.is_dark(),
                     "light",
                 ),
@@ -553,7 +553,7 @@ fn view_windows_updates<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a,
         row![
             brand_emblem(p, 38.0),
             column![
-                text(format!("MinKey v{} — 100% Native Rust UI", env!("CARGO_PKG_VERSION")))
+                text(format!("MinKey v{} — Liquid Glass Studio (100% Native Rust)", env!("CARGO_PKG_VERSION")))
                     .size(13.5)
                     .font(bold_font())
                     .color(p.text_primary),

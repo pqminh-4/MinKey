@@ -107,15 +107,15 @@ jobs:
           $notesTemplate = @'
           ## MinKey v__VERSION__ (by Quốc Minh)
 
-          - **Viết lại 100% Giao diện Native Rust (`iced 0.14`) — Loại bỏ hoàn toàn WebView2**:
-            - Thiết kế **Bento Control Center** nhỏ gọn (`840×580`), thanh điều hướng dạng viên thuốc phía trên (*Top Pill Navigation Dock*), phím cơ 3D **VI/EN** khắc nổi cảm giác bấm vật lý và lưới bật nhanh 2×2 kiểu Control Center.
-            - Hỗ trợ **Chế độ Tối (*Warm Matte Charcoal*)**, **Chế độ Sáng (*Ceramic Porcelain*)** và **5 màu nhấn Accent** (*Sapphire, Indigo, Emerald, Amber, Rose*) đồng bộ tức thì với Floating Caret HUD.
-            - **Tiết kiệm 80–90% RAM & khởi động tức thì**: Chế độ Siêu nhẹ CPU chỉ dùng **~10.8 MB Private RAM (0 MB VRAM)**, loại bỏ hoàn toàn các tiến trình Chromium/WebView2.
-          - **Chế độ Hiệu năng 3 mức (`Tự động` / `Đẹp đầy đủ` / `Siêu nhẹ cho Máy yếu`)**:
-            - Tự động đo phần cứng (RAM, luồng CPU, Windows 10/11, RDP) để chọn renderer tối ưu giữa **`wgpu` GPU (DX12/DX11)** và **`tiny-skia` CPU (0 MB VRAM)**.
-          - **AI Inline Assistant & Cập nhật tự động Ed25519**:
-            - `Ctrl + Shift + Space` mở cửa sổ nổi Native AI Command Bar; hỗ trợ Gemini/ChatGPT Web qua trình duyệt mặc định (0 MB WebView), Antigravity/Codex CLI OAuth chạy ngầm, Gemini/OpenAI API (Windows Vault) và Local Ollama.
-            - Bộ tự động cập nhật OTA thuần Rust xác thực chữ ký mật mã **Ed25519** + chống hạ cấp phiên bản cho cả bản Cài đặt NSIS lẫn bản Portable.
+          - **Nâng cấp Giao diện 100% Native Rust lên chuẩn *Liquid Glass Studio* (Apple Liquid Glass / VisionOS — Không WebView2)**:
+            - **Hệ thống Kính mờ Quang học đa tầng**: Nền khí quyển xanh lam – xanh ngọc sương mờ (*Atmospheric Light-Field Backdrop*, dither 2×2 chống banding), viền kính khúc xạ sáng cạnh trên (*Top-Lit Fresnel Rim*) và quầng sáng **GPU Gaussian SDF Blur** mượt mà quanh quả cầu kính `VI/EN` trong suốt cùng 4 thẻ tính năng có màu riêng (*Smart English* Cyan · *Theo ứng dụng* Violet · *Caret HUD* Emerald · *Chế độ Game* Slate).
+            - **Thanh điều hướng kính mờ nổi bên trái (*Floating Left Frosted Glass Rail*)**: Bố cục `900×556` thoáng đãng, Hero 1 dòng ngang gọn gàng (`Telex | VNI | VIQR | Tuỳ chỉnh`) và ô **Thử gõ trực tiếp** không khung hộp ngay trên mặt kính cùng dãy thẻ âm tiết tinh gọn (`t · iê · ng · Sắc`).
+            - Hỗ trợ đầy đủ **Tối (*Liquid Glass Cobalt*)**, **Sáng (*Liquid Glass Glacial*)** và **5 màu nhấn Accent** (*Sapphire, Indigo, Emerald, Amber, Rose*) đồng bộ cả cửa sổ nổi AI Command Bar và Floating Caret HUD.
+          - **Hiệu năng 3 mức (`Tự động` / `Đẹp đầy đủ GPU` / `Siêu nhẹ CPU`)**:
+            - Chế độ **Đẹp đầy đủ (`wgpu` DX12/DX11)** dựng đầy đủ quầng sáng Gaussian SDF & bóng đổ kính mượt mà.
+            - Chế độ **Siêu nhẹ (`tiny-skia` CPU · 0 MB VRAM)** chỉ tiêu tốn **~12.9 MB Private RAM**, giữ nguyên vẻ đẹp Liquid Glass mượt mà trên mọi máy cấu hình yếu & Windows 10/RDP.
+          - **Tự động cập nhật OTA thuần Rust xác thực chữ ký Ed25519**:
+            - Cả bản Cài đặt NSIS (`perMachine`) lẫn bản Portable 1 file đều tự cập nhật an toàn có xác thực chữ ký mật mã **Ed25519** + chống hạ cấp phiên bản.
           '@
           $notes = $notesTemplate.Replace('__VERSION__', $ver)
 

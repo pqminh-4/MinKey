@@ -1,2 +1,2 @@
 pub mod bento;
-pub mod keycap_switch;
+pub mod liquid_orb;

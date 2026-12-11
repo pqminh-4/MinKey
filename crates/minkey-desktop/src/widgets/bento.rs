@@ -1,8 +1,12 @@
-use iced::widget::{button, column, container, row, space, text, toggler};
+use iced::widget::{button, column, container, mouse_area, row, space, text, toggler};
 use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding, Shadow};
 
 use crate::icons::{IconKind, icon};
-use crate::theme::{PaletteTokens, bento_container_style, pill_track_style, toggler_style};
+use crate::theme::{
+    PaletteTokens, bento_container_style, colored_toggler_style, glass_gradient, pill_track_style,
+    toggler_style,
+};
+use crate::widgets::liquid_orb::{brand_emblem, liquid_glass_panel, luminous_icon_orb};
 
 pub fn semibold_font() -> Font {
     Font {
@@ -22,7 +26,7 @@ pub fn mono_font() -> Font {
     Font::with_name("Consolas")
 }
 
-/// Core Bento card wrapper matching Concept 1.
+/// Core Liquid Glass card wrapper used across settings & detail views.
 pub fn bento_card<'a, Message: 'static>(
     p: PaletteTokens,
     content: impl Into<Element<'a, Message>>,
@@ -32,135 +36,287 @@ pub fn bento_card<'a, Message: 'static>(
         .style(bento_container_style(p))
 }
 
-/// Apple Control Center style 2x2 quick toggle tile (icon badge + pill switch + crisp title).
-pub fn quick_toggle_tile<'a, Message: Clone + 'static>(
+/// True optical Top-Lit Cut-Glass card (Canvas Fresnel perimeter + GPU soft elevation shadow).
+pub fn optical_glass_card<'a, Message: 'static>(
     p: PaletteTokens,
-    icon_kind: IconKind,
-    title: &'a str,
-    subtitle: &'a str,
-    checked: bool,
-    on_toggle: impl Fn(bool) -> Message + 'a,
-) -> Element<'a, Message> {
-    let icon_bg = if checked { p.accent } else { p.bg_elevated };
-    let icon_fg = if checked { Color::WHITE } else { p.text_secondary };
+    radius: f32,
+    padding: Padding,
+    content: impl Into<Element<'a, Message>>,
+) -> container::Container<'a, Message> {
+    let inner = container(content)
+        .padding(padding)
+        .width(Length::Fill)
+        .height(Length::Fill);
 
-    let icon_badge = container(icon(icon_kind, 16.0, icon_fg))
-        .width(Length::Fixed(32.0))
-        .height(Length::Fixed(32.0))
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center)
+    container(liquid_glass_panel(p, radius, false, inner))
         .style(move |_| container::Style {
-            background: Some(Background::Color(icon_bg)),
+            shadow: p.card_shadow(),
             border: Border {
-                radius: 9.0.into(),
+                radius: radius.into(),
                 ..Border::default()
             },
             ..container::Style::default()
-        });
-
-    let toggle_msg = on_toggle(!checked);
-    let sw = toggler(checked)
-        .size(18.0)
-        .on_toggle(on_toggle)
-        .style(toggler_style(p));
-
-    let body = column![
-        row![icon_badge, space::horizontal(), sw].align_y(Alignment::Center),
-        space::vertical(),
-        text(title)
-            .size(13.0)
-            .font(semibold_font())
-            .color(p.text_primary),
-        text(subtitle).size(11.0).color(p.text_muted),
-    ]
-    .spacing(3);
-
-    button(body)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .padding(Padding::from([12, 14]))
-        .on_press(toggle_msg)
-        .style(move |_, status| {
-            let (bg, border_c) = match status {
-                button::Status::Hovered => (
-                    p.bg_bento_hover,
-                    if checked { p.accent_border } else { p.border_strong },
-                ),
-                button::Status::Pressed => (p.bg_recessed, p.border_strong),
-                _ => (
-                    p.bg_bento,
-                    if checked { p.accent_border } else { p.border_subtle },
-                ),
-            };
-            button::Style {
-                background: Some(Background::Color(bg)),
-                text_color: p.text_primary,
-                border: Border {
-                    color: border_c,
-                    width: 1.0,
-                    radius: 14.0.into(),
-                },
-                shadow: p.card_shadow(),
-                snap: true,
-            }
         })
-        .into()
 }
 
-/// Top pill navigation dock centered in the frameless titlebar (replaces heavy sidebar).
-pub fn top_pill_dock<'a, T: Copy + PartialEq + 'static, Message: Clone + 'static>(
+/// Concept A 1:1 Horizontal Liquid Glass Feature Card:
+/// - Uniform silver-white top-lit Fresnel glass rim
+/// - Silky GPU Gaussian SDF glow radiating from circular icon orb & glowing pill switch (ZERO rings!)
+/// - Serene single-line typography matching Concept A demo!
+pub fn glass_feature_tile<'a, Message: Clone + 'static>(
     p: PaletteTokens,
-    items: &[(T, &'a str)],
-    active: T,
-    on_select: impl Fn(T) -> Message,
+    icon_kind: IconKind,
+    tint_color: Color,
+    title: &'a str,
+    checked: bool,
+    on_toggle: impl Fn(bool) -> Message + 'a,
 ) -> Element<'a, Message> {
-    let mut r = row![].spacing(2).align_y(Alignment::Center);
-    for &(id, label) in items {
-        let is_active = id == active;
-        let btn = button(
-            text(label)
-                .size(12.5)
-                .font(if is_active {
-                    semibold_font()
-                } else {
-                    Font::with_name("Segoe UI")
-                }),
-        )
-        .padding(Padding::from([6, 12]))
-        .on_press(on_select(id))
+    let orb = luminous_icon_orb(icon_kind, tint_color, checked, p);
+    let toggle_msg = on_toggle(!checked);
+    let sw_widget = toggler(checked)
+        .size(22.0)
+        .on_toggle(on_toggle)
+        .style(colored_toggler_style(p, tint_color));
+
+    let sw_glow = if checked && !p.is_lite {
+        Shadow {
+            color: Color {
+                a: if p.is_dark { 0.56 } else { 0.28 },
+                ..tint_color
+            },
+            offset: iced::Vector::ZERO,
+            blur_radius: 16.0,
+        }
+    } else {
+        Shadow::default()
+    };
+
+    let sw = container(sw_widget).style(move |_| container::Style {
+        border: Border {
+            radius: 999.0.into(),
+            ..Border::default()
+        },
+        shadow: sw_glow,
+        ..container::Style::default()
+    });
+
+    let body = row![
+        orb,
+        text(title)
+            .size(14.5)
+            .font(semibold_font())
+            .color(p.text_primary)
+            .width(Length::Fill),
+        sw,
+    ]
+    .spacing(14)
+    .align_y(Alignment::Center);
+
+    let clickable = button(body)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(Padding::from([14, 18]))
+        .on_press(toggle_msg)
         .style(move |_, status| {
-            let (bg, txt) = if is_active {
-                (Some(Background::Color(p.accent)), p.text_on_accent)
-            } else {
-                match status {
-                    button::Status::Hovered => (
-                        Some(Background::Color(p.bg_elevated)),
-                        p.text_primary,
-                    ),
-                    _ => (None, p.text_secondary),
-                }
+            let bg = match status {
+                button::Status::Hovered => Some(Background::Color(Color::from_rgba(
+                    1.0,
+                    1.0,
+                    1.0,
+                    if p.is_dark { 0.06 } else { 0.18 },
+                ))),
+                button::Status::Pressed => Some(Background::Color(Color::from_rgba(
+                    0.0,
+                    0.0,
+                    0.0,
+                    if p.is_dark { 0.08 } else { 0.04 },
+                ))),
+                _ => None,
             };
             button::Style {
                 background: bg,
-                text_color: txt,
+                text_color: p.text_primary,
                 border: Border {
-                    radius: 8.0.into(),
+                    radius: 18.0.into(),
                     ..Border::default()
                 },
                 shadow: Shadow::default(),
                 snap: true,
             }
         });
-        r = r.push(btn);
-    }
 
-    container(r)
-        .padding(3)
-        .style(pill_track_style(p, 11.0))
+    optical_glass_card(p, 18.0, Padding::ZERO, clickable)
+        .width(Length::Fill)
+        .height(Length::Fixed(76.0))
         .into()
 }
 
-/// Tactile segmented bar (Input Methods, Sub-tabs, Performance tiers).
+/// Concept A 1:1 Floating Left Frosted Glass Sidebar Rail (clean, serene, zero bottom clutter).
+pub fn glass_nav_rail<'a, T: Copy + PartialEq + 'static, Message: Clone + 'static>(
+    p: PaletteTokens,
+    primary_items: &[(T, IconKind, &'a str)],
+    bottom_item: (T, IconKind, &'a str),
+    active: T,
+    on_select: impl Fn(T) -> Message,
+    on_drag: Message,
+) -> Element<'a, Message> {
+    let brand_header = mouse_area(
+        row![
+            brand_emblem(p, 30.0),
+            text("MinKey")
+                .size(17.5)
+                .font(bold_font())
+                .color(p.text_primary),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+    )
+    .on_press(on_drag.clone());
+
+    let mut nav_col = column![].spacing(6).width(Length::Fill);
+    for &(id, ic, label) in primary_items {
+        nav_col = nav_col.push(nav_rail_item(p, id, ic, label, id == active, &on_select));
+    }
+
+    let (sys_id, sys_ic, sys_label) = bottom_item;
+    let sys_btn = nav_rail_item(p, sys_id, sys_ic, sys_label, sys_id == active, &on_select);
+    let drag_fill = mouse_area(space::vertical()).on_press(on_drag);
+
+    let rail_inner = container(
+        column![
+            container(brand_header).padding(Padding {
+                top: 6.0,
+                right: 4.0,
+                bottom: 20.0,
+                left: 6.0,
+            }),
+            nav_col,
+            drag_fill,
+            sys_btn,
+        ]
+        .spacing(4)
+        .width(Length::Fill)
+        .height(Length::Fill),
+    )
+    .padding(Padding::from([14, 12]))
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    container(liquid_glass_panel(p, 18.0, true, rail_inner))
+        .width(Length::Fixed(186.0))
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            shadow: p.rail_shadow(),
+            border: Border {
+                radius: 18.0.into(),
+                ..Border::default()
+            },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+fn nav_rail_item<'a, T: Copy + 'static, Message: Clone + 'static>(
+    p: PaletteTokens,
+    id: T,
+    ic: IconKind,
+    label: &'a str,
+    is_active: bool,
+    on_select: &impl Fn(T) -> Message,
+) -> Element<'a, Message> {
+    let fg = if is_active {
+        p.text_primary
+    } else {
+        p.text_secondary
+    };
+    let ic_color = if is_active {
+        if p.is_dark { Color::WHITE } else { p.accent }
+    } else {
+        p.text_muted
+    };
+
+    let mut content = row![
+        icon(ic, 16.0, ic_color),
+        text(label)
+            .size(13.5)
+            .font(if is_active {
+                semibold_font()
+            } else {
+                Font::with_name("Segoe UI")
+            })
+            .color(fg),
+        space::horizontal(),
+    ]
+    .spacing(11)
+    .align_y(Alignment::Center);
+
+    if is_active {
+        let dot_color = p.accent_glow;
+        let dot = container(space::horizontal())
+            .width(Length::Fixed(7.5))
+            .height(Length::Fixed(7.5))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(dot_color)),
+                border: Border {
+                    radius: 999.0.into(),
+                    ..Border::default()
+                },
+                shadow: if p.is_lite {
+                    Shadow::default()
+                } else {
+                    Shadow {
+                        color: Color { a: 0.85, ..dot_color },
+                        offset: iced::Vector::ZERO,
+                        blur_radius: 8.0,
+                    }
+                },
+                ..container::Style::default()
+            });
+        content = content.push(dot);
+    }
+
+    button(content)
+        .width(Length::Fill)
+        .padding(Padding::from([10, 13]))
+        .on_press(on_select(id))
+        .style(move |_, status| {
+            let (bg, border_c) = if is_active {
+                (
+                    Some(glass_gradient(p.bg_pill_active_top, p.bg_pill_active_bottom)),
+                    p.border_glass_bright,
+                )
+            } else if matches!(status, button::Status::Hovered) {
+                (
+                    Some(glass_gradient(p.bg_glass_top, p.bg_glass_bottom)),
+                    p.border_subtle,
+                )
+            } else {
+                (None, Color::TRANSPARENT)
+            };
+            button::Style {
+                background: bg,
+                text_color: fg,
+                border: Border {
+                    color: border_c,
+                    width: 1.0,
+                    radius: 12.0.into(),
+                },
+                shadow: if is_active && !p.is_lite {
+                    Shadow {
+                        color: Color::from_rgba(0.0, 0.0, 0.0, if p.is_dark { 0.16 } else { 0.05 }),
+                        offset: iced::Vector::new(0.0, 3.0),
+                        blur_radius: 10.0,
+                    }
+                } else {
+                    Shadow::default()
+                },
+                snap: true,
+            }
+        })
+        .into()
+}
+
+/// Frosted Liquid Glass pill segmented bar (Telex | VNI | VIQR | Custom inside Hero card).
 pub fn segmented_bar<'a, T: Copy + PartialEq + 'static, Message: Clone + 'static>(
     p: PaletteTokens,
     items: &[(T, &'a str)],
@@ -168,7 +324,7 @@ pub fn segmented_bar<'a, T: Copy + PartialEq + 'static, Message: Clone + 'static
     on_select: impl Fn(T) -> Message,
     fill_width: bool,
 ) -> Element<'a, Message> {
-    let mut r = row![].spacing(3).align_y(Alignment::Center);
+    let mut r = row![].spacing(2).align_y(Alignment::Center);
     for &(id, label) in items {
         let is_active = id == active;
         let mut btn = button(
@@ -188,26 +344,32 @@ pub fn segmented_bar<'a, T: Copy + PartialEq + 'static, Message: Clone + 'static
             })
             .align_x(Alignment::Center),
         )
-        .padding(Padding::from([6, 11]))
+        .padding(Padding::from([6, 12]))
         .on_press(on_select(id))
         .style(move |_, status| {
-            let (bg, txt) = if is_active {
-                (Some(Background::Color(p.accent)), p.text_on_accent)
+            let (bg, border_c, txt) = if is_active {
+                (
+                    Some(glass_gradient(p.bg_pill_active_top, p.bg_pill_active_bottom)),
+                    p.border_glass_bright,
+                    if p.is_dark { Color::WHITE } else { p.accent },
+                )
             } else {
                 match status {
                     button::Status::Hovered => (
-                        Some(Background::Color(p.bg_elevated)),
+                        Some(glass_gradient(p.bg_glass_top, p.bg_glass_bottom)),
+                        Color::TRANSPARENT,
                         p.text_primary,
                     ),
-                    _ => (None, p.text_secondary),
+                    _ => (None, Color::TRANSPARENT, p.text_secondary),
                 }
             };
             button::Style {
                 background: bg,
                 text_color: txt,
                 border: Border {
-                    radius: 7.5.into(),
-                    ..Border::default()
+                    color: border_c,
+                    width: if is_active { 1.0 } else { 0.0 },
+                    radius: 999.0.into(),
                 },
                 shadow: Shadow::default(),
                 snap: true,
@@ -219,14 +381,14 @@ pub fn segmented_bar<'a, T: Copy + PartialEq + 'static, Message: Clone + 'static
         r = r.push(btn);
     }
 
-    let mut wrap = container(r).padding(3).style(pill_track_style(p, 10.0));
+    let mut wrap = container(r).padding(3).style(pill_track_style(p, 999.0));
     if fill_width {
         wrap = wrap.width(Length::Fill);
     }
     wrap.into()
 }
 
-/// Grouped setting toggle row inside a Bento card.
+/// Grouped setting toggle row inside a Liquid Glass card.
 pub fn switch_row<'a, Message: Clone + 'static>(
     p: PaletteTokens,
     label: &'a str,
@@ -262,7 +424,7 @@ pub fn switch_row<'a, Message: Clone + 'static>(
         border: Border {
             color: p.border_subtle,
             width: 1.0,
-            radius: 10.0.into(),
+            radius: 12.0.into(),
         },
         ..container::Style::default()
     })
@@ -288,10 +450,10 @@ pub fn status_pill<'a, Message: 'static>(
         PillTone::Ok => (p.ok_bg, p.ok_border, p.ok),
         PillTone::Warn => (p.warn_bg, p.warn_border, p.warn),
         PillTone::Err => (p.err_bg, p.err_border, p.err),
-        PillTone::Neutral => (p.bg_elevated, p.border_subtle, p.text_secondary),
+        PillTone::Neutral => (p.bg_recessed, p.border_subtle, p.text_secondary),
     };
     container(text(label.into()).size(11.0).font(semibold_font()).color(fg))
-        .padding(Padding::from([3, 8]))
+        .padding(Padding::from([3, 9]))
         .style(move |_| container::Style {
             background: Some(Background::Color(bg)),
             border: Border {
@@ -314,18 +476,18 @@ pub fn banner<'a, Message: 'static>(
         PillTone::Ok => (p.ok_bg, p.ok_border, p.ok),
         PillTone::Warn => (p.warn_bg, p.warn_border, p.warn),
         PillTone::Err => (p.err_bg, p.err_border, p.err),
-        PillTone::Neutral => (p.bg_elevated, p.border_default, p.text_secondary),
+        PillTone::Neutral => (p.bg_recessed, p.border_glass, p.text_secondary),
     };
     container(content)
         .width(Length::Fill)
-        .padding(Padding::from([9, 12]))
+        .padding(Padding::from([9, 13]))
         .style(move |_| container::Style {
             background: Some(Background::Color(bg)),
             text_color: Some(fg),
             border: Border {
                 color: border_c,
                 width: 1.0,
-                radius: 10.0.into(),
+                radius: 12.0.into(),
             },
             ..container::Style::default()
         })

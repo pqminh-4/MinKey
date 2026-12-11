@@ -446,7 +446,7 @@ fn provider_card<'a>(
         let border_c = if selected {
             p.accent_border
         } else if matches!(status, button::Status::Hovered) {
-            p.border_strong
+            p.border_glass_bright
         } else {
             p.border_subtle
         };
@@ -456,7 +456,7 @@ fn provider_card<'a>(
             border: Border {
                 color: border_c,
                 width: 1.0,
-                radius: 10.0.into(),
+                radius: 12.0.into(),
             },
             ..button::Style::default()
         }

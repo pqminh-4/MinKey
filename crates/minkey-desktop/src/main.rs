@@ -43,6 +43,7 @@ fn main() {
     let cli_minimized = args.iter().any(|a| a == "--minimized");
     let no_elevate = args.iter().any(|a| a == "--no-elevate");
     let force_lite_cli = args.iter().any(|a| a == "--lite");
+    let force_quality_cli = args.iter().any(|a| a == "--quality");
     let portable_cleanup_old = extract_arg_value(&args, "--portable-cleanup-old");
     let portable_old_pid =
         extract_arg_value(&args, "--portable-old-pid").and_then(|s| s.parse::<u32>().ok());
@@ -62,6 +63,8 @@ fn main() {
     let mut store = PersistentStore::load_or_default();
     if force_lite_cli {
         store.performance_mode = "lite".to_string();
+    } else if force_quality_cli {
+        store.performance_mode = "quality".to_string();
     }
 
     // 2. Auto-elevate on cold manual launch when installed in Program Files and `auto_elevate_admin` is enabled

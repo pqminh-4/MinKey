@@ -169,9 +169,9 @@ pub fn command_palette_modal<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Elemen
         background: Some(Background::Color(p.bg_overlay)),
         text_color: Some(p.text_primary),
         border: Border {
-            color: p.border_strong,
+            color: p.border_glass_bright,
             width: 1.0,
-            radius: 14.0.into(),
+            radius: 18.0.into(),
         },
         shadow: p.popover_shadow(),
         snap: true,

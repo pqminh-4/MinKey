@@ -1,13 +1,14 @@
 use std::collections::HashMap;
 
-use iced::widget::{button, column, row, scrollable, space, text, text_input};
+use iced::widget::{button, column, pick_list, row, scrollable, space, text, text_input};
 use iced::{Alignment, Background, Border, Element, Length, Padding};
 use minkey_core::{InputMethod, ToneStyle};
 use minkey_platform_win::InjectionMode;
 
-use crate::app::{CustomKeyField, Message, MinKeyApp};
+use crate::app::{CharsetOpt, CustomKeyField, Message, MinKeyApp};
 use crate::theme::{
-    PaletteTokens, scrollable_style, secondary_button_style, text_input_style,
+    PaletteTokens, pick_list_menu_style, pick_list_style, scrollable_style, secondary_button_style,
+    text_input_style,
 };
 use crate::widgets::bento::{
     PillTone, banner, bento_card, mono_font, semibold_font, switch_row,
@@ -124,14 +125,28 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
         method_section = method_section.push(custom_box);
     }
 
-    // 2. Tone Style Card
+    // 2. Tone Style & Output Charset Card
     let tone_card = bento_card(
         p,
         column![
-            text("Quy tắc đặt dấu thanh")
-                .size(13.5)
-                .font(semibold_font())
-                .color(p.text_primary),
+            row![
+                text("Quy tắc đặt dấu & Bảng mã đầu ra")
+                    .size(13.5)
+                    .font(semibold_font())
+                    .color(p.text_primary),
+                space::horizontal(),
+                pick_list(
+                    &CharsetOpt::ALL[..],
+                    Some(CharsetOpt(eng.charset)),
+                    Message::SetCharset,
+                )
+                .text_size(12.0)
+                .padding(Padding::from([5, 11]))
+                .width(Length::Fixed(185.0))
+                .style(pick_list_style(p))
+                .menu_style(pick_list_menu_style(p)),
+            ]
+            .align_y(Alignment::Center),
             row![
                 option_card(
                     p,
@@ -323,7 +338,7 @@ fn option_card<'a>(
         let border_c = if selected {
             p.accent_border
         } else if matches!(status, button::Status::Hovered) {
-            p.border_strong
+            p.border_glass_bright
         } else {
             p.border_subtle
         };
@@ -333,7 +348,7 @@ fn option_card<'a>(
             border: Border {
                 color: border_c,
                 width: 1.0,
-                radius: 10.0.into(),
+                radius: 12.0.into(),
             },
             ..button::Style::default()
         }

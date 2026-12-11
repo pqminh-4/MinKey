@@ -1,7 +1,7 @@
 <div align="center">
   <img src="docs/assets/minkey-logo.png" alt="MinKey Logo" width="128" height="128" />
   <h1>MinKey — Bộ gõ Tiếng Việt Thế hệ Mới (100% Native Rust)</h1>
-  <p><strong>Hiệu năng lõi Rust thuần túy · Giao diện Bento Control Center Không WebView · Trợ lý AI Ngữ cảnh Tại chỗ</strong></p>
+  <p><strong>Hiệu năng lõi Rust thuần túy · Giao diện Liquid Glass Studio Không WebView · Trợ lý AI Ngữ cảnh Tại chỗ</strong></p>
   <p>Thiết kế &amp; Phát triển bởi <strong>Quốc Minh</strong></p>
 
   <p>
@@ -19,14 +19,18 @@
 
 ---
 
+<p align="center">
+  <img src="docs/assets/dashboard-preview.png" alt="MinKey Liquid Glass Studio — 100% Native Rust UI" width="880" />
+</p>
+
 ## Tính năng Nổi bật
 
-### 1. Giao diện 100% Native Rust — Bento Control Center (Không dùng WebView)
-- **Loại bỏ hoàn toàn WebView2 / Chromium / Node.js**: Toàn bộ giao diện được dựng thuần bằng **Rust (`iced`)**, khởi động tức thì, kéo thả cửa sổ siêu mượt và tiết kiệm **80–90% RAM** so với các ứng dụng nền trình duyệt.
-- **Thiết kế Bento Control Center gọn gàng (`840×580`)**:
-  - **Top Pill Navigation Dock** căn giữa trên thanh tiêu đề không viền bo tròn chuẩn Windows 11 DWM.
-  - **Phím cơ 3D `VI / EN` khắc nổi** với hiệu ứng nhấn vật lý, kết hợp lưới 2×2 bật nhanh kiểu Control Center (*Smart English*, *Theo ứng dụng*, *Caret HUD*, *Chế độ Game*).
-  - Hỗ trợ **Chế độ Tối (*Warm Matte Charcoal*)**, **Chế độ Sáng (*Ceramic Porcelain*)** và **5 màu nhấn Accent** (*Sapphire, Indigo, Emerald, Amber, Rose*) đồng bộ tức thì với Floating Caret HUD.
+### 1. Giao diện 100% Native Rust — Liquid Glass Studio (Không dùng WebView)
+- **Loại bỏ hoàn toàn WebView2 / Chromium / Node.js**: Toàn bộ giao diện được dựng thuần bằng **Rust (`iced 0.14`)**, khởi động tức thì, kéo thả cửa sổ siêu mượt và tiết kiệm **80–90% RAM** so với các ứng dụng nền trình duyệt.
+- **Thiết kế Liquid Glass Studio lấy cảm hứng Apple Liquid Glass / VisionOS (`900×556`)**:
+  - **Floating Left Frosted Glass Rail** nổi gọn gàng bên trái, viền kính khúc xạ sáng cạnh trên (*Top-Lit Fresnel Rim*) và nền khí quyển sương lam–ngọc mượt mà.
+  - **Quả cầu kính Fresnel `VI / EN` trong suốt** kèm quầng sáng **GPU Gaussian SDF Blur**, 4 thẻ tính năng phát sáng đồng màu (*Smart English*, *Theo ứng dụng*, *Caret HUD*, *Chế độ Game*) và ô gõ thử không khung hộp trực tiếp trên mặt kính.
+  - Hỗ trợ **Chế độ Tối (*Liquid Glass Cobalt*)**, **Chế độ Sáng (*Liquid Glass Glacial*)** và **5 màu nhấn Accent** (*Sapphire, Indigo, Emerald, Amber, Rose*) đồng bộ tức thì với AI Command Bar & Floating Caret HUD.
 - **Chế độ Hiệu năng 3 mức (`Tự động` / `Đẹp đầy đủ` / `Siêu nhẹ cho Máy yếu`)**:
   - Tự động đo phần cứng (RAM, số luồng CPU, Windows 10/11, RDP) để chọn **Dual Renderer**: **`wgpu` GPU (DX12/DX11)** cho máy mạnh và **`tiny-skia` CPU (0 MB VRAM)** kèm chế độ vẽ 1-frame HUD cho máy cấu hình yếu.
 
