@@ -309,6 +309,12 @@ pub struct SharedState {
     /// Only broadcast per-keystroke `EngineStateUpdated` while the Dashboard UI is actually visible.
     telemetry_active: AtomicBool,
     current_fg_hwnd: AtomicIsize,
+    /// Foreground HWND for which the active Engine word buffer is currently valid (synchronized on hook & watcher).
+    active_input_hwnd: AtomicIsize,
+    /// Focused child HWND (`GUITHREADINFO.hwndFocus`) for which the active Engine word buffer is currently valid.
+    active_focus_hwnd: AtomicIsize,
+    /// `true` during the brief window after `active_input_hwnd` switched on the hook thread while `inspect_hwnd` is still catching up.
+    fg_exe_pending: AtomicBool,
     current_fg_is_browser: AtomicBool,
     last_latency_us: AtomicU64,
     hook_reinstall_count: AtomicU64,
@@ -385,6 +391,9 @@ impl SharedState {
             has_clipboard_snippet: AtomicBool::new(has_clip),
             telemetry_active: AtomicBool::new(false),
             current_fg_hwnd: AtomicIsize::new(0),
+            active_input_hwnd: AtomicIsize::new(0),
+            active_focus_hwnd: AtomicIsize::new(0),
+            fg_exe_pending: AtomicBool::new(false),
             current_fg_is_browser: AtomicBool::new(false),
             last_latency_us: AtomicU64::new(0),
             hook_reinstall_count: AtomicU64::new(0),
@@ -770,7 +779,55 @@ impl SharedState {
         self.lock_core().engine.reset();
     }
 
+    /// Synchronizes the Engine word buffer with the live `(fg_hwnd, focus_hwnd)` directly on the
+    /// `WH_KEYBOARD_LL` thread (or at the very top of `EVENT_SYSTEM_FOREGROUND` before `inspect_hwnd`).
+    ///
+    /// Eliminates the thread-scheduling race where the first keystroke in a newly focused app arrives
+    /// before `minkey-app-watcher` finishes `GetWindowTextW`/`SHQueryUserNotificationState`, which
+    /// previously caused `minimal_replace` to inject trailing characters from the previous app's last word!
+    /// Returns `true` if a window or child-control switch triggered a buffer reset.
+    pub fn sync_input_window_context(&self, fg_hwnd: isize, focus_hwnd: Option<isize>) -> bool {
+        let prev_fg = self.active_input_hwnd.swap(fg_hwnd, Ordering::AcqRel);
+        let fg_changed = prev_fg != fg_hwnd;
+        let focus_changed = match focus_hwnd {
+            Some(f) => {
+                let prev_f = self.active_focus_hwnd.swap(f, Ordering::AcqRel);
+                !fg_changed && prev_f != 0 && f != 0 && prev_f != f
+            }
+            None => {
+                if fg_changed {
+                    self.active_focus_hwnd.store(0, Ordering::Release);
+                }
+                false
+            }
+        };
+
+        if fg_changed {
+            self.browser_autocomplete_focused
+                .store(false, Ordering::Relaxed);
+            self.fg_exe_pending.store(
+                fg_hwnd != self.current_fg_hwnd.load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+        }
+
+        if fg_changed || focus_changed {
+            self.reset_word_buffer();
+            return true;
+        }
+        false
+    }
+
     pub fn handle_foreground_app_change(&self, app: ForegroundAppInfo) {
+        // Only reset the word buffer here if the synchronous hook / fast-path did NOT already switch
+        // to `app.hwnd` (so a delayed `inspect_hwnd` never wipes characters the user just typed in the new app!).
+        let prev_active_fg = self.active_input_hwnd.swap(app.hwnd, Ordering::AcqRel);
+        let needs_hwnd_reset = prev_active_fg != app.hwnd;
+        if needs_hwnd_reset {
+            self.active_focus_hwnd.store(0, Ordering::Release);
+        }
+        self.fg_exe_pending.store(false, Ordering::Relaxed);
+
         // Ignore MinKey's own windows so opening the Dashboard / AI Bar never overwrites
         // `current_app`, pollutes `recent_apps`, or triggers a spurious per-app VI/EN switch,
         // while clearing `bypassed_now` and marking `self_window_focused` so Sandbox NEVER
@@ -784,10 +841,14 @@ impl SharedState {
                 .store(false, Ordering::Relaxed);
             {
                 let mut guard = self.lock_core();
-                guard.engine.reset();
+                if needs_hwnd_reset {
+                    guard.engine.reset();
+                }
                 let mut restored = guard.base_engine_config.clone();
                 restored.vietnamese_enabled = guard.engine.config().vietnamese_enabled;
-                guard.engine.set_config(restored);
+                if *guard.engine.config() != restored {
+                    guard.engine.set_config(restored);
+                }
                 let has_clip = compute_has_clipboard_snippet(&guard.engine);
                 self.has_clipboard_snippet.store(has_clip, Ordering::Relaxed);
             }
@@ -806,7 +867,9 @@ impl SharedState {
 
         {
             let mut guard = self.lock_core();
-            guard.engine.reset();
+            if needs_hwnd_reset {
+                guard.engine.reset();
+            }
 
             if !app.exe_name.is_empty() {
                 if let Some(pos) = guard
@@ -866,7 +929,10 @@ impl SharedState {
                 }
             }
 
-            guard.engine.set_config(effective_cfg);
+            // Only invoke `set_config` (which resets the engine buffer) when config actually changed!
+            if *guard.engine.config() != effective_cfg {
+                guard.engine.set_config(effective_cfg);
+            }
             let has_clip = compute_has_clipboard_snippet(&guard.engine);
             self.has_clipboard_snippet.store(has_clip, Ordering::Relaxed);
             guard.current_app = app.clone();
@@ -893,12 +959,13 @@ impl SharedState {
     ) -> (KeyAction, InjectionMode, String) {
         let telemetry = self.telemetry_active.load(Ordering::Relaxed);
         let self_focused = self.self_window_focused.load(Ordering::Relaxed);
+        let exe_pending = self.fg_exe_pending.load(Ordering::Relaxed);
         let (action, mode, exe, telemetry_ev) = {
             let mut guard = self.lock_core();
             let res = guard.engine.process_backspace();
             let elapsed_us = start_ts.elapsed().as_micros() as u64;
             self.record_latency_us(elapsed_us);
-            let (mode, exe) = if self_focused {
+            let (mode, exe) = if self_focused || exe_pending {
                 (InjectionMode::FastAtomic, String::new())
             } else {
                 (
@@ -929,12 +996,13 @@ impl SharedState {
     ) -> (KeyAction, InjectionMode, String) {
         let telemetry = self.telemetry_active.load(Ordering::Relaxed);
         let self_focused = self.self_window_focused.load(Ordering::Relaxed);
+        let exe_pending = self.fg_exe_pending.load(Ordering::Relaxed);
         let (action, mode, exe, telemetry_ev) = {
             let mut guard = self.lock_core();
             let res = guard.engine.restore_raw_word();
             let elapsed_us = start_ts.elapsed().as_micros() as u64;
             self.record_latency_us(elapsed_us);
-            let (mode, exe) = if self_focused {
+            let (mode, exe) = if self_focused || exe_pending {
                 (InjectionMode::FastAtomic, String::new())
             } else {
                 (
@@ -967,6 +1035,7 @@ impl SharedState {
     ) -> (KeyAction, InjectionMode, String) {
         let telemetry = self.telemetry_active.load(Ordering::Relaxed);
         let self_focused = self.self_window_focused.load(Ordering::Relaxed);
+        let exe_pending = self.fg_exe_pending.load(Ordering::Relaxed);
         let (action, mode, exe, telemetry_ev, stats_ev) = {
             let mut guard = self.lock_core();
             let prev_surface = guard.engine.current_word_utf8();
@@ -1030,7 +1099,7 @@ impl SharedState {
                 None
             };
 
-            let (mode, exe) = if self_focused {
+            let (mode, exe) = if self_focused || exe_pending {
                 (InjectionMode::FastAtomic, String::new())
             } else {
                 (
@@ -1200,5 +1269,78 @@ mod tests {
             rx.try_recv(),
             Ok(PlatformEvent::EngineStateUpdated { .. })
         ));
+    }
+
+    #[test]
+    fn test_v061_cross_app_switch_never_leaks_trailing_chars_and_preserves_new_word() {
+        let mut plat = PlatformSettings::default();
+        plat.per_app_rules
+            .insert("code.exe".to_string(), AppInputRule::ForceEnglish);
+        let state = SharedState::new(EngineConfig::default(), plat);
+        let ctx = SnippetContext {
+            timestamp: chrono::Local::now(),
+            clipboard_text: String::new(),
+        };
+
+        // 1. User types "viết" (raw "vieets") inside App A (excel.exe, hwnd 1001, focus 1002) without trailing space.
+        state.handle_foreground_app_change(ForegroundAppInfo {
+            hwnd: 1001,
+            pid: 5001,
+            exe_name: "excel.exe".to_string(),
+            ..Default::default()
+        });
+        state.set_browser_autocomplete_focused(true);
+        assert!(!state.sync_input_window_context(1001, Some(1002)));
+        for ch in "vieets".chars() {
+            let _ = state.process_char_locked(ch, &ctx, Instant::now());
+        }
+
+        // 2. User switches fast to App B (hwnd 2001, focus 2002) and types 'C' BEFORE `handle_foreground_app_change` arrives!
+        // Synchronous hook barrier must reset buffer immediately & clear stale `excel.exe` autocomplete context.
+        assert!(state.sync_input_window_context(2001, Some(2002)));
+        assert!(!state.is_browser_autocomplete_focused());
+        let (act_c, mode_c, exe_c) = state.process_char_locked('C', &ctx, Instant::now());
+        assert_eq!(
+            act_c,
+            KeyAction::PassThrough,
+            "First char in new app must NEVER trigger minimal_replace injecting trailing chars ('eetsC') from App A"
+        );
+        assert_eq!(mode_c, InjectionMode::FastAtomic);
+        assert_eq!(exe_c, "");
+
+        // 3. Late `handle_foreground_app_change(2001, notepad.exe)` arrives AFTER 'C' was already typed.
+        // Because config is unchanged (VI/Telex/Unicode), 'C' MUST survive so "Chào" completes intact!
+        state.handle_foreground_app_change(ForegroundAppInfo {
+            hwnd: 2001,
+            pid: 5002,
+            exe_name: "notepad.exe".to_string(),
+            ..Default::default()
+        });
+        for ch in "haof".chars() {
+            let _ = state.process_char_locked(ch, &ctx, Instant::now());
+        }
+        assert_eq!(state.lock_core().engine.current_word_utf8(), "Chào");
+
+        // 4. Switching child control `hwndFocus` (2002 -> 2003) inside the SAME window resets both active word & boundary_backup!
+        let _ = state.process_char_locked('.', &ctx, Instant::now()); // leaves boundary_backup for "Chào"
+        assert!(state.sync_input_window_context(2001, Some(2003)));
+        let (act_bs, _, _) = state.process_backspace_locked(Instant::now());
+        assert_eq!(act_bs, KeyAction::PassThrough);
+        let (act_s, _, _) = state.process_char_locked('s', &ctx, Instant::now());
+        assert_eq!(
+            act_s,
+            KeyAction::PassThrough,
+            "Child focus change must clear boundary_backup so Backspace+s never mutates previous control's word"
+        );
+
+        // 5. Switching to App C (`code.exe`, ForceEnglish) applies new config cleanly once watcher arrives.
+        assert!(state.sync_input_window_context(3001, Some(3002)));
+        state.handle_foreground_app_change(ForegroundAppInfo {
+            hwnd: 3001,
+            pid: 5003,
+            exe_name: "code.exe".to_string(),
+            ..Default::default()
+        });
+        assert!(!state.engine_config().vietnamese_enabled);
     }
 }

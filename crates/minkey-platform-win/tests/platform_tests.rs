@@ -683,3 +683,42 @@ fn test_v060_security_vk_mapper_msaa_hotkeys_and_per_app_isolation() {
     );
     assert_eq!(task_name_for_sid("invalid;sid"), "MinKeyAutoStart");
 }
+
+#[test]
+fn test_v061_window_and_focus_sync_barrier() {
+    use minkey_platform_win::app_watcher::ForegroundAppInfo;
+    use minkey_platform_win::state::{PlatformSettings, SharedState};
+
+    let state = SharedState::new(Default::default(), PlatformSettings::default());
+
+    // Simulate active browser window (HWND 777) with autocomplete focused.
+    state.handle_foreground_app_change(ForegroundAppInfo {
+        hwnd: 777,
+        pid: 99_001,
+        exe_name: "chrome.exe".to_string(),
+        ..Default::default()
+    });
+    state.set_browser_autocomplete_focused(true);
+    assert!(state.is_browser_autocomplete_focused());
+
+    // Same top-level window with unknown/null focus must NOT trigger a reset.
+    assert!(!state.sync_input_window_context(777, None));
+    assert!(!state.sync_input_window_context(777, Some(0)));
+    assert!(state.is_browser_autocomplete_focused());
+
+    // First observed non-zero child focus (0 -> 778) binds focus without a spurious reset.
+    assert!(!state.sync_input_window_context(777, Some(778)));
+    // Staying on the same child control (778 -> 778) must NOT reset.
+    assert!(!state.sync_input_window_context(777, Some(778)));
+
+    // Switching focus to a DIFFERENT child HWND inside the same window (778 -> 779) MUST reset!
+    assert!(state.sync_input_window_context(777, Some(779)));
+    // Staying on 779 does not reset again.
+    assert!(!state.sync_input_window_context(777, Some(779)));
+
+    // Switching to a brand-new top-level window (777 -> 888) MUST reset AND clear browser autocomplete flag.
+    assert!(state.sync_input_window_context(888, Some(901)));
+    assert!(!state.is_browser_autocomplete_focused());
+    // Subsequent keystrokes inside 888/901 do not reset.
+    assert!(!state.sync_input_window_context(888, Some(901)));
+}

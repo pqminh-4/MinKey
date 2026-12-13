@@ -49,6 +49,7 @@ const ROLE_SYSTEM_COMBOBOX: i32 = 0x2E;
 
 static GLOBAL_WATCHER_STATE: RwLock<Option<Arc<SharedState>>> = RwLock::new(None);
 static LAST_FG_HWND: AtomicIsize = AtomicIsize::new(0);
+static LAST_FOCUS_EVENT_HWND: AtomicIsize = AtomicIsize::new(0);
 static LAST_FG_IS_FULLSCREEN: AtomicBool = AtomicBool::new(false);
 
 /// Coalescing latest-only slot for cross-process browser MSAA `EVENT_OBJECT_FOCUS` probes.
@@ -779,6 +780,8 @@ impl AppWatcherRunner {
                 let mut init_msg = MSG::default();
                 let _ = PeekMessageW(&mut init_msg, None, 0, 0, PM_NOREMOVE);
 
+                // Do NOT pass `WINEVENT_SKIPOWNPROCESS` here so switching into/out of MinKey's own
+                // Dashboard or AI Bar reliably clears the word buffer and updates `self_window_focused`!
                 let fg_hook: HWINEVENTHOOK = SetWinEventHook(
                     EVENT_SYSTEM_FOREGROUND,
                     EVENT_SYSTEM_FOREGROUND,
@@ -786,7 +789,7 @@ impl AppWatcherRunner {
                     Some(win_event_proc),
                     0,
                     0,
-                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                    WINEVENT_OUTOFCONTEXT,
                 );
 
                 // Track focus changes inside browsers so `InjectionMode::Auto` applies `AutocompleteSafe`
@@ -905,9 +908,18 @@ unsafe extern "system" fn win_event_proc(
     if event == EVENT_SYSTEM_FOREGROUND {
         let fg_raw = hwnd.0 as isize;
         LAST_FG_HWND.store(fg_raw, Ordering::Relaxed);
+        LAST_FOCUS_EVENT_HWND.store(0, Ordering::Relaxed);
+        // Reset word buffer IMMEDIATELY BEFORE slow cross-process `inspect_hwnd()` (`GetWindowTextW` /
+        // `SHQueryUserNotificationState`) so switching apps never leaks trailing characters!
+        state.sync_input_window_context(fg_raw, None);
         // Reconcile any stale modifier bits dropped across UAC / elevated / RDP window transitions
         crate::hook::reconcile_modifier_state_from_os();
         let info = unsafe { inspect_hwnd(hwnd) };
+        // Drop stale out-of-order foreground events if user already moved to a newer window while `inspect_hwnd` ran
+        let live_fg = unsafe { GetForegroundWindow() };
+        if !live_fg.0.is_null() && live_fg != hwnd {
+            return;
+        }
         let is_browser = is_browser_app(&info.exe_name);
         LAST_FG_IS_FULLSCREEN.store(info.is_fullscreen, Ordering::Relaxed);
         state.handle_foreground_app_change(info);
@@ -919,23 +931,32 @@ unsafe extern "system" fn win_event_proc(
             queue.push((fg_raw, fg_raw, OBJID_CLIENT.0, 0));
         }
     } else if event == EVENT_OBJECT_FOCUS {
-        // Zero-lock fast path: skip non-browser windows immediately without touching Mutex or COM!
-        if !state.is_current_app_browser() {
-            return;
-        }
         let fg = unsafe { GetForegroundWindow() };
-        if fg.0.is_null() || fg.0 as isize != state.current_fg_hwnd() {
+        if fg.0.is_null() {
             return;
         }
-        // Reject background browser windows whose root ancestor isn't the active foreground window (`BUG-14`)!
+        let fg_raw = fg.0 as isize;
         let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
         if root != fg && hwnd != fg {
+            return;
+        }
+
+        // Reset word buffer whenever Win32 focus moves to a DIFFERENT child `HWND` inside the active window
+        // (ignores same-HWND DOM/ARIA popups such as IntelliSense or Omnibox suggestion lists).
+        let target_raw = hwnd.0 as isize;
+        let prev_focus = LAST_FOCUS_EVENT_HWND.swap(target_raw, Ordering::Relaxed);
+        if prev_focus != 0 && prev_focus != target_raw {
+            state.sync_input_window_context(fg_raw, Some(target_raw));
+        }
+
+        // Zero-lock fast path for browser MSAA Omnibox probe: skip non-browser windows immediately!
+        if !state.is_current_app_browser() || fg_raw != state.current_fg_hwnd() {
             return;
         }
         if let Ok(guard) = GLOBAL_FOCUS_QUEUE.read()
             && let Some(queue) = guard.as_ref()
         {
-            queue.push((fg.0 as isize, hwnd.0 as isize, id_object, id_child));
+            queue.push((fg_raw, target_raw, id_object, id_child));
         }
     } else if event == EVENT_SYSTEM_MOVESIZEEND
         && hwnd.0 as isize == LAST_FG_HWND.load(Ordering::Relaxed)

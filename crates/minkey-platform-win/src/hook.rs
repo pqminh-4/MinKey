@@ -17,7 +17,8 @@ use windows::Win32::System::RemoteDesktop::{
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, OpenProcess, OpenProcessToken,
-    PROCESS_QUERY_LIMITED_INFORMATION, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    PROCESS_QUERY_LIMITED_INFORMATION, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
@@ -31,10 +32,11 @@ use windows::Win32::UI::Input::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT,
-    LLKHF_EXTENDED, LLKHF_INJECTED, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PM_NOREMOVE,
-    PeekMessageW, PostMessageW, PostQuitMessage, PostThreadMessageW, RI_KEY_BREAK,
-    RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN,
+    GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowThreadProcessId,
+    HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, MSG,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PM_NOREMOVE, PeekMessageW, PostMessageW,
+    PostQuitMessage, PostThreadMessageW, RI_KEY_BREAK, RI_MOUSE_BUTTON_4_DOWN,
+    RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN,
     RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_WHEEL, RegisterClassW,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL,
     WINDOW_STYLE, WM_APP, WM_DESTROY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_POWERBROADCAST, WM_QUIT,
@@ -427,6 +429,29 @@ fn is_foreground_same_or_lower_integrity() -> bool {
     }
 }
 
+/// Non-blocking ~1 µs kernel read of the active foreground window and its focused child control (`hwndFocus`).
+/// Never calls `SendMessage` and never stalls even if the target application is unresponsive.
+#[inline]
+unsafe fn query_foreground_and_focus_hwnds() -> (isize, Option<isize>) {
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() {
+        return (0, None);
+    }
+    let tid = unsafe { GetWindowThreadProcessId(fg, None) };
+    if tid == 0 {
+        return (fg.0 as isize, None);
+    }
+    let mut gui = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetGUIThreadInfo(tid, &mut gui) }.is_ok() {
+        (fg.0 as isize, Some(gui.hwndFocus.0 as isize))
+    } else {
+        (fg.0 as isize, None)
+    }
+}
+
 /// Manages the dedicated high-priority Win32 `WH_KEYBOARD_LL` thread and the companion
 /// self-healing Raw Input / Session / Power watchdog thread (zero `WH_MOUSE_LL` overhead!).
 pub struct HookRunner {
@@ -542,6 +567,8 @@ impl HookRunner {
         let watchdog_handle = thread::Builder::new()
             .name("minkey-hook-watchdog".to_string())
             .spawn(move || unsafe {
+                // Elevate slightly above Normal so `WM_INPUT` click resets aren't starved behind busy UI apps
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
                 let hinstance = GetModuleHandleW(None).unwrap_or_default();
                 let class_name: Vec<u16> = "MinKeyHookWatchdogWndClass\0".encode_utf16().collect();
 
@@ -803,9 +830,10 @@ unsafe fn handle_raw_input(lparam: LPARAM) {
         if (btn_flags & primary_click) != 0 {
             CTRL_SHIFT_ARMED.store(false, Ordering::Relaxed);
             ALT_SHIFT_ARMED.store(false, Ordering::Relaxed);
+            // Always reset the word buffer on mouse clicks (even during transient bypass transitions)
+            // so stale words from a previous control or app can never leak across clicks.
             if let Ok(guard) = GLOBAL_HOOK_STATE.read()
                 && let Some(state) = guard.as_ref()
-                && !state.is_bypassed_for_current_app()
             {
                 state.reset_word_buffer();
             }
@@ -991,6 +1019,12 @@ unsafe extern "system" fn keyboard_hook_proc(
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
 
+    // Pressing Win key alone (Start Menu / Windows Search / Taskbar) breaks typing context -> reset buffer!
+    if vk == u32::from(VK_LWIN.0) || vk == u32::from(VK_RWIN.0) {
+        state.reset_word_buffer();
+        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    }
+
     // 4. Global Hotkeys (`Alt + Z` toggle VI/EN, custom AI Bar hotkey, custom Quick Convert Clipboard hotkey)
     // `Alt + Z` (`0x5A`) — mask Alt menu activation (`SC_KEYMENU`) and ignore key auto-repeat!
     if vk == 0x5A
@@ -1045,10 +1079,18 @@ unsafe extern "system" fn keyboard_hook_proc(
 
     // 6. Map Virtual Key -> Engine Action (holding lock ONLY for microsecond in-memory Engine step!)
     let mapped = map_virtual_key(vk, mods);
+    if matches!(mapped, MappedKey::Modifier | MappedKey::Ignore) {
+        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    }
+
+    // Zero-race synchronous barrier: verify live `(GetForegroundWindow, hwndFocus)` on the hook thread
+    // BEFORE feeding any keystroke into `Engine`, guaranteeing trailing characters from a previous app
+    // or input control can NEVER leak into a newly focused window even if `EVENT_SYSTEM_FOREGROUND` lags!
+    let (fg_now, focus_now) = unsafe { query_foreground_and_focus_hwnds() };
+    state.sync_input_window_context(fg_now, focus_now);
+
     let (action, injection_mode, fg_exe_lower) = match mapped {
-        MappedKey::Modifier | MappedKey::Ignore => {
-            return unsafe { CallNextHookEx(None, code, wparam, lparam) };
-        }
+        MappedKey::Modifier | MappedKey::Ignore => unreachable!(),
         MappedKey::NavigationOrReset => {
             state.reset_word_buffer();
             return unsafe { CallNextHookEx(None, code, wparam, lparam) };
@@ -1088,11 +1130,17 @@ unsafe extern "system" fn keyboard_hook_proc(
         } => {
             let auto_focus = state.is_browser_autocomplete_focused();
             // Offload very large expansions (> 200 chars) off-hook so `WH_KEYBOARD_LL` NEVER exceeds
-            // Windows' 300ms `LowLevelHooksTimeout` (`BUG-13`)!
+            // Windows' 300ms `LowLevelHooksTimeout` (`BUG-13`), aborting if foreground switched!
             if insert_text.chars().count() > 200 {
+                let expected_fg = fg_now;
                 let _ = thread::Builder::new()
                     .name("minkey-long-inject".to_string())
                     .spawn(move || {
+                        if expected_fg != 0
+                            && unsafe { GetForegroundWindow().0 as isize } != expected_fg
+                        {
+                            return;
+                        }
                         let _ = inject_replacement_with_context(
                             backspace_count,
                             &insert_text,
