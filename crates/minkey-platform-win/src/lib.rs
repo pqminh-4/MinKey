@@ -18,8 +18,8 @@ use std::sync::Arc;
 pub use app_watcher::{
     AppInputRule, AppWatcherRunner, ForegroundAppInfo, clamp_hud_to_monitor,
     clamp_hud_to_monitor_sized, classify_browser_omnibox_name, get_monitor_dpi_at_point,
-    is_non_game_productivity_app, query_caret_or_cursor_point, query_foreground_app,
-    recheck_foreground_app,
+    is_focus_role_input_context_shift, is_non_game_productivity_app, query_caret_or_cursor_point,
+    query_foreground_app, recheck_foreground_app,
 };
 pub use dwm_window::{set_window_position_physical, style_native_frameless_window};
 pub use clipboard::{
@@ -30,7 +30,8 @@ pub use clipboard::{
 };
 pub use hook::{
     HookRunner, MOD_LALT, MOD_LCTRL, MOD_LSHIFT, MOD_LWIN, MOD_RALT, MOD_RCTRL, MOD_RSHIFT,
-    MOD_RWIN, STALE_MODIFIER_GRACE_MS, reconcile_modifier_mask, reconcile_modifier_state_from_os,
+    MOD_RWIN, STALE_MODIFIER_GRACE_MS, current_mouse_click_seq, reconcile_modifier_mask,
+    reconcile_modifier_state_from_os,
 };
 pub use hud_overlay::{FloatingHudRunner, HudVisualStyle, render_hud_styled, render_spatial_glass_hud};
 pub use icon_extractor::get_app_icon_data_url;
@@ -53,8 +54,8 @@ pub use startup::{
     update_run_registry_minimized_only,
 };
 pub use state::{
-    CustomHotkey, PerAppOverride, PlatformEvent, PlatformSettings, SharedState, TrayProfileSummary,
-    TrayQuickAction,
+    CustomHotkey, InputWindowContext, PerAppOverride, PlatformEvent, PlatformSettings,
+    STALE_WORD_TIMEOUT, SharedState, TrayProfileSummary, TrayQuickAction,
 };
 pub use system_perf::{
     HardwareProfile, accent_name_to_id, compute_recommendation, detect_hardware_profile,
@@ -98,6 +99,11 @@ impl PlatformService {
 
     pub fn reinstall_hook(&self) {
         self.hook.request_reinstall();
+    }
+
+    /// Re-claims the Raw Input Keyboard watchdog registration after `winit::EventLoop` initializes.
+    pub fn reclaim_keyboard_watchdog(&self) {
+        self.hook.reclaim_keyboard_watchdog();
     }
 
     pub fn shutdown(&mut self) {

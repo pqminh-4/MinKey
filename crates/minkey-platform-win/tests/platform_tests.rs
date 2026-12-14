@@ -722,3 +722,48 @@ fn test_v061_window_and_focus_sync_barrier() {
     // Subsequent keystrokes inside 888/901 do not reset.
     assert!(!state.sync_input_window_context(888, Some(901)));
 }
+
+#[test]
+fn test_v062_click_seq_caret_barrier_and_focus_role_filter() {
+    use minkey_platform_win::app_watcher::is_focus_role_input_context_shift;
+    use minkey_platform_win::state::{InputWindowContext, PlatformSettings, SharedState};
+
+    let state = SharedState::new(Default::default(), PlatformSettings::default());
+
+    let ctx_a = InputWindowContext {
+        fg_hwnd: 900,
+        focus_hwnd: Some(901),
+        caret_hwnd: Some(902),
+        click_seq: Some(1),
+    };
+    assert!(state.sync_input_context(ctx_a));
+    // Identical context must not reset again.
+    assert!(!state.sync_input_context(ctx_a));
+
+    // Click sequence increment inside the EXACT SAME window/focus/caret MUST trigger a reset!
+    let ctx_after_click = InputWindowContext {
+        click_seq: Some(2),
+        ..ctx_a
+    };
+    assert!(state.sync_input_context(ctx_after_click));
+    assert!(!state.sync_input_context(ctx_after_click));
+
+    // Caret HWND switch inside the same window/focus MUST trigger a reset!
+    let ctx_after_caret = InputWindowContext {
+        caret_hwnd: Some(903),
+        ..ctx_after_click
+    };
+    assert!(state.sync_input_context(ctx_after_caret));
+    assert!(!state.sync_input_context(ctx_after_caret));
+
+    // MSAA focus role classifier: input/document/tab/pane roles reset, popup suggestion roles do NOT!
+    assert!(is_focus_role_input_context_shift(0x0F)); // ROLE_SYSTEM_DOCUMENT
+    assert!(is_focus_role_input_context_shift(0x2A)); // ROLE_SYSTEM_TEXT
+    assert!(is_focus_role_input_context_shift(0x2E)); // ROLE_SYSTEM_COMBOBOX
+    assert!(is_focus_role_input_context_shift(0x10)); // ROLE_SYSTEM_PANE
+    assert!(is_focus_role_input_context_shift(0x25)); // ROLE_SYSTEM_PAGETAB
+    assert!(!is_focus_role_input_context_shift(0x22)); // ROLE_SYSTEM_LISTITEM (IntelliSense/Omnibox popup)
+    assert!(!is_focus_role_input_context_shift(0x0C)); // ROLE_SYSTEM_MENUITEM
+    assert!(!is_focus_role_input_context_shift(0x0D)); // ROLE_SYSTEM_TOOLTIP
+    assert!(!is_focus_role_input_context_shift(0x24)); // ROLE_SYSTEM_OUTLINEITEM
+}

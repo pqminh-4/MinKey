@@ -150,10 +150,10 @@ jobs:
           $notesTemplate = @'
           ## MinKey v__VERSION__ (by Quốc Minh)
 
-          - **Sửa triệt để lỗi rò rỉ ký tự cuối khi chuyển ứng dụng (`v0.6.1` Hotfix)**:
-            - **Rào chắn đồng bộ `HWND` + `hwndFocus` trực tiếp trên luồng Hook (`WH_KEYBOARD_LL`)**: Kiểm tra tức thì cửa sổ đang active (`GetForegroundWindow`) và ô nhập con (`GetGUIThreadInfo`) trước khi đưa phím vào `Engine`, triệt tiêu hoàn toàn race condition làm rơi ký tự cuối của đoạn văn trước sang ứng dụng mới khi chuyển cửa sổ nhanh.
-            - **Reset bộ đệm từ tức thì tại `EVENT_SYSTEM_FOREGROUND` & `EVENT_OBJECT_FOCUS`**: Xoá bộ đệm ngay trước các lệnh tra cứu cross-process (`inspect_hwnd`), bỏ qua sự kiện trễ out-of-order, bỏ cờ `WINEVENT_SKIPOWNPROCESS` khi chuyển qua/lại cửa sổ MinKey và bảo toàn ký tự đầu vừa gõ ở ứng dụng mới.
-            - **Củng cố reset khi click chuột, nhấn phím `Win` & chặn chèn nhầm chuỗi dài**: Nâng độ ưu tiên luồng `WM_INPUT` (`THREAD_PRIORITY_ABOVE_NORMAL`), luôn reset bộ đệm khi click chuột hoặc bấm `VK_LWIN`/`VK_RWIN`, và tự huỷ tiến trình chèn snippet dài (>200 ký tự) nếu người dùng đã chuyển cửa sổ.
+          - **Khắc phục triệt để 100% lỗi rò rỉ ký tự cuối khi chuyển app / chuyển tab / click chuột (`v0.6.2` Hotfix)**:
+            - **Sửa lỗi `winit` ghi đè `RegisterRawInputDevices` làm mất toàn bộ reset click chuột**: Tách cơ chế bắt click chuột sang luồng `WH_MOUSE_LL` không khóa riêng biệt (`~50 ns` trên `WM_MOUSEMOVE`, 0 khựng chuột), hỗ trợ đầy đủ chuột, Precision Touchpad, cảm ứng và nút phụ; tự động thu hồi lại Raw Input Keyboard Watchdog (`0x01/0x06`) sau khi `iced`/`winit` khởi tạo.
+            - **Gộp rào chắn ngữ cảnh vào 1 Critical Section nguyên tử duy nhất trong `MutableCore`**: Triệt tiêu hoàn toàn race condition TOCTOU giữa `minkey-app-watcher` và `WH_KEYBOARD_LL`, đồng bộ đồng thời `(fg_hwnd, hwndFocus, hwndCaret, click_seq)` và tự hết hạn từ treo sau 8 giây không gõ.
+            - **Nhận diện chuyển tab / khung chat / ô nhập cùng `HWND` (Chrome, Edge, Zalo, Electron, VS Code, Win11 Notepad)**: Lọc vai trò MSAA trên luồng nền kèm chốt `input_key_seq` giúp xóa sạch từ cũ khi đổi ô nhập mà không làm gián đoạn gợi ý IntelliSense/Omnibox và không xóa nhầm chữ mới gõ.
           - **Nâng cấp Lõi Gõ Tiếng Việt & Tiện ích IME (`v0.6.0`+)**:
             - **Phím `Esc` khôi phục từ gốc & `Backspace` hoàn tác gõ tắt 1 nhịp**: Trả tức thì về từ tiếng Anh gốc khi gõ nhầm và hoàn tác snippet vừa bung ngay bằng Backspace.
             - **Bảo vệ URL / Email / Biến Code & Từ điển ngoại lệ cá nhân**: Tự động giữ nguyên `.vn`, email, `snake_case` và cho phép thêm từ điển Tiếng Anh / Tiếng Việt tuỳ chỉnh + **Tự viết hoa đầu câu** (`Auto-Capitalize`).

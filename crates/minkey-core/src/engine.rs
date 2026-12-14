@@ -267,6 +267,15 @@ impl Engine {
         self.raw_keys.iter().collect()
     }
 
+    /// Returns `true` if the engine currently holds an active word, boundary recall snapshot,
+    /// snippet undo snapshot, or pending VIQR escape that should be cleared on focus transitions.
+    pub fn has_pending_buffer(&self) -> bool {
+        !self.raw_keys.is_empty()
+            || self.boundary_backup.is_some()
+            || self.snippet_undo.is_some()
+            || self.viqr_escape_next
+    }
+
     /// Process a `Backspace` keystroke, including unlocking typos, undoing snippet expansions,
     /// and recalling words across deleted digits/spaces.
     pub fn process_backspace(&mut self) -> ProcessResult {

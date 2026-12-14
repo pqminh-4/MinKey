@@ -752,6 +752,14 @@ impl MinKeyApp {
             .and_then(|mut g| g.take())
             .expect("DaemonBootBridge must be installed before launching iced::daemon");
 
+        // `winit::EventLoop::new()` overwrites process-wide `RegisterRawInputDevices` during `iced::daemon`
+        // startup; immediately reclaim Keyboard (`0x01/0x06`, `RIDEV_INPUTSINK`) for our hook eviction watchdog!
+        if let Ok(guard) = bridge.service.lock()
+            && let Some(svc) = guard.as_ref()
+        {
+            svc.reclaim_keyboard_watchdog();
+        }
+
         let mut store = bridge.store;
         // Refresh Vault API key presence for active profile
         let active_provider = store.active_profile().ai.provider.clone();

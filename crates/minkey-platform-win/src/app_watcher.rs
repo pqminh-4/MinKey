@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -40,23 +40,54 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Interface, PWSTR, VARIANT};
 
 use crate::injector::is_browser_app;
-use crate::state::SharedState;
+use crate::state::{InputWindowContext, SharedState};
 
+const ROLE_SYSTEM_WINDOW: i32 = 0x09;
+const ROLE_SYSTEM_CLIENT: i32 = 0x0A;
 const ROLE_SYSTEM_DOCUMENT: i32 = 0x0F;
+const ROLE_SYSTEM_PANE: i32 = 0x10;
 const ROLE_SYSTEM_TOOLBAR: i32 = 0x16;
+const ROLE_SYSTEM_PAGETAB: i32 = 0x25;
 const ROLE_SYSTEM_TEXT: i32 = 0x2A;
 const ROLE_SYSTEM_COMBOBOX: i32 = 0x2E;
+
+/// Returns `true` when an MSAA `EVENT_OBJECT_FOCUS` role represents a real input/document/tab
+/// context shift inside a single-HWND host (Chromium, Electron, WinUI 3), while returning `false`
+/// for transient autocomplete/IntelliSense/menu popups (`LISTITEM`, `MENUITEM`, `TOOLTIP`) so
+/// typing mid-word never resets when suggestion lists appear.
+pub fn is_focus_role_input_context_shift(role: i32) -> bool {
+    matches!(
+        role,
+        ROLE_SYSTEM_DOCUMENT
+            | ROLE_SYSTEM_TEXT
+            | ROLE_SYSTEM_COMBOBOX
+            | ROLE_SYSTEM_PANE
+            | ROLE_SYSTEM_CLIENT
+            | ROLE_SYSTEM_PAGETAB
+            | ROLE_SYSTEM_WINDOW
+    )
+}
 
 static GLOBAL_WATCHER_STATE: RwLock<Option<Arc<SharedState>>> = RwLock::new(None);
 static LAST_FG_HWND: AtomicIsize = AtomicIsize::new(0);
 static LAST_FOCUS_EVENT_HWND: AtomicIsize = AtomicIsize::new(0);
+static LAST_FOCUS_EVENT_OBJ_CHILD: AtomicU64 = AtomicU64::new(0);
 static LAST_FG_IS_FULLSCREEN: AtomicBool = AtomicBool::new(false);
 
-/// Coalescing latest-only slot for cross-process browser MSAA `EVENT_OBJECT_FOCUS` probes.
-/// Carries `(expected_fg_hwnd, target_hwnd, id_object, id_child)` so stale background browser
-/// events can NEVER overwrite the active foreground browser's state (`BUG-14`).
+/// Coalescing latest-only slot for cross-process MSAA `EVENT_OBJECT_FOCUS` probes.
+/// Carries `(expected_fg_hwnd, target_hwnd, id_object, id_child, is_same_hwnd_shift, snapshot_key_seq)`
+/// so stale background events never overwrite foreground state and async resets never wipe freshly typed keys!
+struct FocusProbeRequest {
+    expected_fg: isize,
+    target_hwnd: isize,
+    id_object: i32,
+    id_child: i32,
+    same_hwnd_shift: bool,
+    snapshot_key_seq: u64,
+}
+
 struct FocusProbeQueue {
-    latest: Mutex<Option<(isize, isize, i32, i32)>>,
+    latest: Mutex<Option<FocusProbeRequest>>,
     stopped: AtomicBool,
     cv: Condvar,
 }
@@ -70,7 +101,7 @@ impl FocusProbeQueue {
         }
     }
 
-    fn push(&self, req: (isize, isize, i32, i32)) {
+    fn push(&self, req: FocusProbeRequest) {
         if let Ok(mut slot) = self.latest.lock() {
             *slot = Some(req);
             self.cv.notify_one();
@@ -602,11 +633,16 @@ pub fn classify_browser_omnibox_name(name: &str) -> bool {
 
 /// Determines via MSAA whether the newly focused browser UI element is genuinely a browser chrome
 /// address/search bar (NEVER a web ARIA combobox or web form input inside `ROLE_SYSTEM_DOCUMENT` — `BUG-14`).
-unsafe fn is_focused_element_browser_autocomplete(
+/// Probes the newly focused MSAA element in a single cross-process COM round-trip, returning
+/// `(is_browser_autocomplete, is_input_context_shift)`.
+/// - `is_browser_autocomplete`: `true` ONLY for browser chrome Omnibox/address bar edits (never web content!).
+/// - `is_input_context_shift`: `true` when focus moved to an input/document/pane/tab control (never popup lists).
+unsafe fn probe_focused_element_msaa(
     hwnd: HWND,
     id_object: i32,
     id_child: i32,
-) -> bool {
+    check_browser_autocomplete: bool,
+) -> (bool, bool) {
     let (acc, var_child) = if id_object == OBJID_CLIENT.0 && id_child == 0 {
         // Active foreground probe (e.g. after Alt+Tab into an already-focused browser Omnibox!)
         let mut acc_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
@@ -621,11 +657,11 @@ unsafe fn is_focused_element_browser_autocomplete(
         .is_err()
             || acc_ptr.is_null()
         {
-            return false;
+            return (false, false);
         }
         let root_acc: IAccessible = unsafe { Interface::from_raw(acc_ptr) };
         let Ok(focus_var) = (unsafe { root_acc.accFocus() }) else {
-            return false;
+            return (false, false);
         };
         if let Ok(focused_disp) = windows::Win32::System::Com::IDispatch::try_from(&focus_var)
             && let Ok(focused_acc) = focused_disp.cast::<IAccessible>()
@@ -648,10 +684,10 @@ unsafe fn is_focused_element_browser_autocomplete(
         }
         .is_err()
         {
-            return false;
+            return (false, false);
         }
         let Some(acc) = acc_opt else {
-            return false;
+            return (false, false);
         };
         (acc, var_child)
     };
@@ -661,13 +697,14 @@ unsafe fn is_focused_element_browser_autocomplete(
         .and_then(|v| i32::try_from(&v).ok())
         .unwrap_or(0);
 
-    if role != ROLE_SYSTEM_TEXT && role != ROLE_SYSTEM_COMBOBOX {
-        return false;
+    let is_context_shift = is_focus_role_input_context_shift(role);
+    if !check_browser_autocomplete || (role != ROLE_SYSTEM_TEXT && role != ROLE_SYSTEM_COMBOBOX) {
+        return (false, is_context_shift);
     }
 
     // Walk up up to 6 `accParent` hops:
     // - If ANY ancestor is `ROLE_SYSTEM_DOCUMENT`, this control lives inside web page content
-    //   (Google Search, Notion, Slack, MUI ARIA combobox, web form) -> ALWAYS return `false`!
+    //   (Google Search, Notion, Slack, MUI ARIA combobox, web form) -> ALWAYS return `false` for autocomplete!
     // - Record if an ancestor within 4 hops is a browser chrome `ROLE_SYSTEM_TOOLBAR`.
     let mut in_browser_toolbar = false;
     let mut cursor_acc = acc.clone();
@@ -684,7 +721,7 @@ unsafe fn is_focused_element_browser_autocomplete(
             .and_then(|v| i32::try_from(&v).ok())
             .unwrap_or(0);
         if parent_role == ROLE_SYSTEM_DOCUMENT {
-            return false;
+            return (false, is_context_shift);
         }
         if depth < 4 && parent_role == ROLE_SYSTEM_TOOLBAR {
             in_browser_toolbar = true;
@@ -693,16 +730,16 @@ unsafe fn is_focused_element_browser_autocomplete(
     }
 
     if in_browser_toolbar {
-        return true;
+        return (true, is_context_shift);
     }
 
     if let Ok(name_bstr) = unsafe { acc.get_accName(&var_child) }
         && classify_browser_omnibox_name(&name_bstr.to_string())
     {
-        return true;
+        return (true, is_context_shift);
     }
 
-    false
+    (false, is_context_shift)
 }
 
 /// Background listener for `EVENT_SYSTEM_FOREGROUND`, `EVENT_OBJECT_LOCATIONCHANGE`, and `EVENT_OBJECT_FOCUS`.
@@ -750,19 +787,31 @@ impl AppWatcherRunner {
                         }
                         guard.take()
                     };
-                    if let Some((expected_fg, hwnd_raw, id_object, id_child)) = req
-                        && state_for_focus.is_current_app_browser()
-                        && state_for_focus.current_fg_hwnd() == expected_fg
+                    if let Some(req) = req
+                        && state_for_focus.current_fg_hwnd() == req.expected_fg
                     {
-                        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
-                        let is_auto = unsafe {
-                            is_focused_element_browser_autocomplete(hwnd, id_object, id_child)
-                        };
-                        // Re-verify foreground window did not switch while COM call was in flight (`BUG-14`)!
-                        if state_for_focus.is_current_app_browser()
-                            && state_for_focus.current_fg_hwnd() == expected_fg
+                        let is_browser = state_for_focus.is_current_app_browser();
+                        if is_browser || (req.same_hwnd_shift && state_for_focus.has_pending_buffer())
                         {
-                            state_for_focus.set_browser_autocomplete_focused(is_auto);
+                            let hwnd = HWND(req.target_hwnd as *mut core::ffi::c_void);
+                            let (is_auto, is_context_shift) = unsafe {
+                                probe_focused_element_msaa(
+                                    hwnd,
+                                    req.id_object,
+                                    req.id_child,
+                                    is_browser,
+                                )
+                            };
+                            // Re-verify foreground window did not switch while COM call was in flight (`BUG-14`)!
+                            if state_for_focus.current_fg_hwnd() == req.expected_fg {
+                                if is_browser && state_for_focus.is_current_app_browser() {
+                                    state_for_focus.set_browser_autocomplete_focused(is_auto);
+                                }
+                                if req.same_hwnd_shift && is_context_shift {
+                                    let _ = state_for_focus
+                                        .reset_word_buffer_if_key_seq_unchanged(req.snapshot_key_seq);
+                                }
+                            }
                         }
                     }
                 }
@@ -792,8 +841,8 @@ impl AppWatcherRunner {
                     WINEVENT_OUTOFCONTEXT,
                 );
 
-                // Track focus changes inside browsers so `InjectionMode::Auto` applies `AutocompleteSafe`
-                // ONLY to address/search bars and NEVER to Google Docs / Notion / `<input maxlength>`!
+                // Track focus changes across all windows (including own Dashboard/AI Bar and single-HWND
+                // Chromium/Electron/WinUI 3 tabs) for both Omnibox AutocompleteSafe & stale-buffer isolation.
                 let focus_hook: HWINEVENTHOOK = SetWinEventHook(
                     EVENT_OBJECT_FOCUS,
                     EVENT_OBJECT_FOCUS,
@@ -801,7 +850,7 @@ impl AppWatcherRunner {
                     Some(win_event_proc),
                     0,
                     0,
-                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                    WINEVENT_OUTOFCONTEXT,
                 );
 
                 // Track window resize / fullscreen completion without global `EVENT_OBJECT_LOCATIONCHANGE` CPU spam (`BUG-25`)!
@@ -909,9 +958,15 @@ unsafe extern "system" fn win_event_proc(
         let fg_raw = hwnd.0 as isize;
         LAST_FG_HWND.store(fg_raw, Ordering::Relaxed);
         LAST_FOCUS_EVENT_HWND.store(0, Ordering::Relaxed);
+        LAST_FOCUS_EVENT_OBJ_CHILD.store(0, Ordering::Relaxed);
         // Reset word buffer IMMEDIATELY BEFORE slow cross-process `inspect_hwnd()` (`GetWindowTextW` /
-        // `SHQueryUserNotificationState`) so switching apps never leaks trailing characters!
-        state.sync_input_window_context(fg_raw, None);
+        // `SHQueryUserNotificationState`) under the single `Engine` mutex so switching apps never leaks!
+        state.sync_input_context(InputWindowContext {
+            fg_hwnd: fg_raw,
+            focus_hwnd: None,
+            caret_hwnd: None,
+            click_seq: Some(crate::hook::current_mouse_click_seq()),
+        });
         // Reconcile any stale modifier bits dropped across UAC / elevated / RDP window transitions
         crate::hook::reconcile_modifier_state_from_os();
         let info = unsafe { inspect_hwnd(hwnd) };
@@ -928,7 +983,14 @@ unsafe extern "system" fn win_event_proc(
             && let Ok(guard) = GLOBAL_FOCUS_QUEUE.read()
             && let Some(queue) = guard.as_ref()
         {
-            queue.push((fg_raw, fg_raw, OBJID_CLIENT.0, 0));
+            queue.push(FocusProbeRequest {
+                expected_fg: fg_raw,
+                target_hwnd: fg_raw,
+                id_object: OBJID_CLIENT.0,
+                id_child: 0,
+                same_hwnd_shift: false,
+                snapshot_key_seq: state.current_input_key_seq(),
+            });
         }
     } else if event == EVENT_OBJECT_FOCUS {
         let fg = unsafe { GetForegroundWindow() };
@@ -941,22 +1003,42 @@ unsafe extern "system" fn win_event_proc(
             return;
         }
 
-        // Reset word buffer whenever Win32 focus moves to a DIFFERENT child `HWND` inside the active window
-        // (ignores same-HWND DOM/ARIA popups such as IntelliSense or Omnibox suggestion lists).
         let target_raw = hwnd.0 as isize;
+        let obj_child_sig = ((id_object as u32 as u64) << 32) | (id_child as u32 as u64);
         let prev_focus = LAST_FOCUS_EVENT_HWND.swap(target_raw, Ordering::Relaxed);
+        let prev_sig = LAST_FOCUS_EVENT_OBJ_CHILD.swap(obj_child_sig, Ordering::Relaxed);
+
+        // 1. Different child Win32 `HWND` inside the active window: synchronous atomic reset!
         if prev_focus != 0 && prev_focus != target_raw {
-            state.sync_input_window_context(fg_raw, Some(target_raw));
+            state.sync_input_context(InputWindowContext {
+                fg_hwnd: fg_raw,
+                focus_hwnd: Some(target_raw),
+                caret_hwnd: None,
+                click_seq: Some(crate::hook::current_mouse_click_seq()),
+            });
         }
 
-        // Zero-lock fast path for browser MSAA Omnibox probe: skip non-browser windows immediately!
-        if !state.is_current_app_browser() || fg_raw != state.current_fg_hwnd() {
+        // 2. Same-HWND focus transition (Chromium/Electron/WinUI 3 tabs, chats, webviews) or browser Omnibox probe:
+        // offloaded to `minkey-msaa-focus` with a `snapshot_key_seq` guard so popup lists don't disrupt typing
+        // and delayed probes NEVER wipe a newly typed character!
+        let same_hwnd_shift = prev_focus == target_raw && prev_sig != obj_child_sig;
+        let is_browser = state.is_current_app_browser();
+        let needs_probe = fg_raw == state.current_fg_hwnd()
+            && (is_browser || (same_hwnd_shift && state.has_pending_buffer()));
+        if !needs_probe {
             return;
         }
         if let Ok(guard) = GLOBAL_FOCUS_QUEUE.read()
             && let Some(queue) = guard.as_ref()
         {
-            queue.push((fg_raw, target_raw, id_object, id_child));
+            queue.push(FocusProbeRequest {
+                expected_fg: fg_raw,
+                target_hwnd: target_raw,
+                id_object,
+                id_child,
+                same_hwnd_shift,
+                snapshot_key_seq: state.current_input_key_seq(),
+            });
         }
     } else if event == EVENT_SYSTEM_MOVESIZEEND
         && hwnd.0 as isize == LAST_FG_HWND.load(Ordering::Relaxed)

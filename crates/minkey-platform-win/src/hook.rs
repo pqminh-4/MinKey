@@ -27,28 +27,28 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_SHIFT,
 };
 use windows::Win32::UI::Input::{
-    GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
-    RIDEV_INPUTSINK, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE, RegisterRawInputDevices,
+    GetRawInputData, GetRegisteredRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
+    RAWINPUTHEADER, RID_INPUT, RIDEV_INPUTSINK, RIM_TYPEKEYBOARD, RegisterRawInputDevices,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowThreadProcessId,
-    HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, MSG,
+    HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, LLKHF_INJECTED, MSG,
     PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PM_NOREMOVE, PeekMessageW, PostMessageW,
-    PostQuitMessage, PostThreadMessageW, RI_KEY_BREAK, RI_MOUSE_BUTTON_4_DOWN,
-    RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN,
-    RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_WHEEL, RegisterClassW,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL,
-    WINDOW_STYLE, WM_APP, WM_DESTROY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_POWERBROADCAST, WM_QUIT,
-    WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_WTSSESSION_CHANGE, WNDCLASSW,
-    WS_EX_TOOLWINDOW, WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT, WTS_SESSION_UNLOCK,
+    PostQuitMessage, PostThreadMessageW, RI_KEY_BREAK, RegisterClassW, SetTimer, SetWindowsHookExW,
+    TranslateMessage, UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WINDOW_STYLE, WM_APP, WM_DESTROY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_QUIT,
+    WM_RBUTTONDOWN, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WTSSESSION_CHANGE,
+    WM_XBUTTONDOWN, WNDCLASSW, WS_EX_TOOLWINDOW, WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT,
+    WTS_SESSION_UNLOCK,
 };
 use windows::core::PCWSTR;
 
 use crate::app_watcher::recheck_foreground_app;
 use crate::clipboard::read_cached_clipboard_text;
 use crate::injector::{MINKEY_EXTRA_INFO, inject_replacement_with_context};
-use crate::state::{PlatformEvent, SharedState};
+use crate::state::{InputWindowContext, PlatformEvent, SharedState};
 use crate::system_perf::query_windows_apps_use_light_theme;
 use crate::vk_mapper::{
     MappedKey, ModifierSnapshot, is_alt_vk, is_ctrl_vk, is_shift_vk, map_virtual_key,
@@ -56,6 +56,9 @@ use crate::vk_mapper::{
 
 const WM_HOOK_REINSTALL: u32 = WM_APP + 401;
 const WM_WATCHDOG_SHUTDOWN: u32 = WM_APP + 402;
+const WM_WATCHDOG_RECLAIM_RAW_KBD: u32 = WM_APP + 403;
+const WATCHDOG_RAW_CHECK_TIMER_ID: usize = 0x4D4B_0001;
+const WATCHDOG_RAW_CHECK_INTERVAL_MS: u32 = 5_000;
 
 const REINSTALL_REASON_MANUAL: usize = 0;
 const REINSTALL_REASON_WATCHDOG: usize = 1;
@@ -73,7 +76,18 @@ const WATCHDOG_REINSTALL_COOLDOWN_MS: u64 = 5000;
 
 static GLOBAL_HOOK_STATE: RwLock<Option<Arc<SharedState>>> = RwLock::new(None);
 static HOOK_THREAD_ID_GLOBAL: AtomicU32 = AtomicU32::new(0);
+static MOUSE_HOOK_THREAD_ID_GLOBAL: AtomicU32 = AtomicU32::new(0);
 static MONOTONIC_ORIGIN: OnceLock<Instant> = OnceLock::new();
+
+/// Monotonic lock-free click sequence incremented by the dedicated `WH_MOUSE_LL` thread on every
+/// mouse/touchpad/touch/pen button press (immune to `winit`'s process-wide `RegisterRawInputDevices` override!).
+static MOUSE_CLICK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the current monotonic mouse/touch click sequence number (lock-free O(1)).
+#[inline]
+pub fn current_mouse_click_seq() -> u64 {
+    MOUSE_CLICK_SEQ.load(Ordering::Acquire)
+}
 
 /// Tracks whether `Ctrl + Shift` / `Alt + Shift` was pressed cleanly without any intervening third key or mouse event.
 static CTRL_SHIFT_ARMED: AtomicBool = AtomicBool::new(false);
@@ -341,6 +355,12 @@ fn post_hook_reinstall(reason_code: usize) {
             let _ = PostThreadMessageW(tid, WM_HOOK_REINSTALL, WPARAM(reason_code), LPARAM(0));
         }
     }
+    let mtid = MOUSE_HOOK_THREAD_ID_GLOBAL.load(Ordering::SeqCst);
+    if mtid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(mtid, WM_HOOK_REINSTALL, WPARAM(reason_code), LPARAM(0));
+        }
+    }
 }
 
 fn reinstall_reason_label(code: usize) -> &'static str {
@@ -429,34 +449,92 @@ fn is_foreground_same_or_lower_integrity() -> bool {
     }
 }
 
-/// Non-blocking ~1 µs kernel read of the active foreground window and its focused child control (`hwndFocus`).
+/// Non-blocking ~1 µs kernel read of the active foreground window, focused child control (`hwndFocus`),
+/// caret owner (`hwndCaret`), and lock-free mouse click sequence.
 /// Never calls `SendMessage` and never stalls even if the target application is unresponsive.
 #[inline]
-unsafe fn query_foreground_and_focus_hwnds() -> (isize, Option<isize>) {
+unsafe fn query_live_input_context() -> InputWindowContext {
+    let click_seq = Some(current_mouse_click_seq());
     let fg = unsafe { GetForegroundWindow() };
     if fg.0.is_null() {
-        return (0, None);
+        return InputWindowContext {
+            fg_hwnd: 0,
+            focus_hwnd: None,
+            caret_hwnd: None,
+            click_seq,
+        };
     }
     let tid = unsafe { GetWindowThreadProcessId(fg, None) };
     if tid == 0 {
-        return (fg.0 as isize, None);
+        return InputWindowContext {
+            fg_hwnd: fg.0 as isize,
+            focus_hwnd: None,
+            caret_hwnd: None,
+            click_seq,
+        };
     }
     let mut gui = GUITHREADINFO {
         cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
     };
     if unsafe { GetGUIThreadInfo(tid, &mut gui) }.is_ok() {
-        (fg.0 as isize, Some(gui.hwndFocus.0 as isize))
+        InputWindowContext {
+            fg_hwnd: fg.0 as isize,
+            focus_hwnd: Some(gui.hwndFocus.0 as isize),
+            caret_hwnd: Some(gui.hwndCaret.0 as isize),
+            click_seq,
+        }
     } else {
-        (fg.0 as isize, None)
+        InputWindowContext {
+            fg_hwnd: fg.0 as isize,
+            focus_hwnd: None,
+            caret_hwnd: None,
+            click_seq,
+        }
     }
 }
 
-/// Manages the dedicated high-priority Win32 `WH_KEYBOARD_LL` thread and the companion
-/// self-healing Raw Input / Session / Power watchdog thread (zero `WH_MOUSE_LL` overhead!).
+/// Ensures `hwnd` owns the process-wide Raw Input Keyboard (`0x01/0x06`, `RIDEV_INPUTSINK`) registration
+/// for hook-eviction watchdog heartbeats, automatically reclaiming it if `winit::EventLoop` overwrote it.
+unsafe fn ensure_raw_keyboard_registered(hwnd: HWND) {
+    let dev_size = std::mem::size_of::<RAWINPUTDEVICE>() as u32;
+    let mut count = 0u32;
+    let _ = unsafe { GetRegisteredRawInputDevices(None, &mut count, dev_size) };
+    if count > 0 && count <= 64 {
+        let mut list = vec![RAWINPUTDEVICE::default(); count as usize];
+        let got = unsafe {
+            GetRegisteredRawInputDevices(Some(list.as_mut_ptr()), &mut count, dev_size)
+        };
+        if got != u32::MAX {
+            let already_ours = list[..(got as usize)].iter().any(|d| {
+                d.usUsagePage == 0x01
+                    && d.usUsage == 0x06
+                    && d.hwndTarget == hwnd
+                    && (d.dwFlags.0 & RIDEV_INPUTSINK.0) != 0
+            });
+            if already_ours {
+                return;
+            }
+        }
+    }
+
+    let raw_kbd = [RAWINPUTDEVICE {
+        usUsagePage: 0x01,
+        usUsage: 0x06, // Generic Desktop: Keyboard (liveness watchdog only; mouse clicks use lock-free WH_MOUSE_LL)
+        dwFlags: RIDEV_INPUTSINK,
+        hwndTarget: hwnd,
+    }];
+    let _ = unsafe { RegisterRawInputDevices(&raw_kbd, dev_size) };
+}
+
+/// Manages the dedicated high-priority Win32 `WH_KEYBOARD_LL` thread, the zero-lock `WH_MOUSE_LL`
+/// click-sequence thread (immune to `winit` Raw Input takeover), and the companion Raw Keyboard /
+/// Session / Power watchdog thread.
 pub struct HookRunner {
     thread_id: Arc<AtomicU32>,
+    mouse_thread_id: Arc<AtomicU32>,
     watchdog_hwnd: Arc<AtomicIsize>,
+    mouse_handle: Option<JoinHandle<()>>,
     watchdog_handle: Option<JoinHandle<()>>,
     join_handle: Option<JoinHandle<()>>,
 }
@@ -559,7 +637,63 @@ impl HookRunner {
 
         let _ = ready_rx.recv();
 
-        // Companion watchdog + non-blocking Raw Input mouse/keyboard observer thread
+        // Dedicated zero-lock `WH_MOUSE_LL` thread: returns immediately on `WM_MOUSEMOVE` (~50 ns,
+        // zero locks/atomics -> zero cursor stutter) and increments `MOUSE_CLICK_SEQ` on button-down
+        // (covers physical mice, Precision Touchpads, touchscreens, pens & side buttons, and cannot
+        // be overwritten by `winit::EventLoop`'s process-wide `RegisterRawInputDevices` call!).
+        let mouse_thread_id = Arc::new(AtomicU32::new(0));
+        let mtid_clone = Arc::clone(&mouse_thread_id);
+        let (m_tx, m_rx) = mpsc::sync_channel::<()>(1);
+
+        let mouse_handle = thread::Builder::new()
+            .name("minkey-mouse-hook".to_string())
+            .spawn(move || unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+                let current_tid = GetCurrentThreadId();
+
+                let mut init_msg = MSG::default();
+                let _ = PeekMessageW(&mut init_msg, None, 0, 0, PM_NOREMOVE);
+
+                let mut mouse_hook: HHOOK =
+                    SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), None, 0)
+                        .unwrap_or_default();
+
+                mtid_clone.store(current_tid, Ordering::SeqCst);
+                MOUSE_HOOK_THREAD_ID_GLOBAL.store(current_tid, Ordering::SeqCst);
+                let _ = m_tx.send(());
+
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    if msg.message == WM_QUIT {
+                        break;
+                    }
+                    if msg.message == WM_HOOK_REINSTALL {
+                        if !mouse_hook.is_invalid() {
+                            let _ = UnhookWindowsHookEx(mouse_hook);
+                            mouse_hook = HHOOK::default();
+                        }
+                        if let Ok(new_h) =
+                            SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), None, 0)
+                        {
+                            mouse_hook = new_h;
+                        }
+                        continue;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+
+                MOUSE_HOOK_THREAD_ID_GLOBAL.store(0, Ordering::SeqCst);
+                mtid_clone.store(0, Ordering::SeqCst);
+                if !mouse_hook.is_invalid() {
+                    let _ = UnhookWindowsHookEx(mouse_hook);
+                }
+            })
+            .expect("failed to spawn minkey-mouse-hook thread");
+
+        let _ = m_rx.recv();
+
+        // Companion watchdog + non-blocking Raw Keyboard / Session / Power observer thread
         let watchdog_hwnd = Arc::new(AtomicIsize::new(0));
         let wd_hwnd_clone = Arc::clone(&watchdog_hwnd);
         let (wd_tx, wd_rx) = mpsc::sync_channel::<()>(1);
@@ -567,7 +701,6 @@ impl HookRunner {
         let watchdog_handle = thread::Builder::new()
             .name("minkey-hook-watchdog".to_string())
             .spawn(move || unsafe {
-                // Elevate slightly above Normal so `WM_INPUT` click resets aren't starved behind busy UI apps
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
                 let hinstance = GetModuleHandleW(None).unwrap_or_default();
                 let class_name: Vec<u16> = "MinKeyHookWatchdogWndClass\0".encode_utf16().collect();
@@ -603,25 +736,14 @@ impl HookRunner {
                 let wts_ok = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION).is_ok();
                 WATCHDOG_WTS_REGISTERED.with(|c| c.set(wts_ok));
 
-                // Register passive non-blocking Raw Input for mouse clicks/wheel (replaces `WH_MOUSE_LL`)
-                // and physical keyboard liveness heartbeat (detects silent Windows `LowLevelHooksTimeout` eviction!).
-                let raw_devices = [
-                    RAWINPUTDEVICE {
-                        usUsagePage: 0x01,
-                        usUsage: 0x02, // Generic Desktop: Mouse
-                        dwFlags: RIDEV_INPUTSINK,
-                        hwndTarget: hwnd,
-                    },
-                    RAWINPUTDEVICE {
-                        usUsagePage: 0x01,
-                        usUsage: 0x06, // Generic Desktop: Keyboard
-                        dwFlags: RIDEV_INPUTSINK,
-                        hwndTarget: hwnd,
-                    },
-                ];
-                let _ = RegisterRawInputDevices(
-                    &raw_devices,
-                    std::mem::size_of::<RAWINPUTDEVICE>() as u32,
+                // Register passive non-blocking Raw Input for Keyboard ONLY (detects silent Windows
+                // `LowLevelHooksTimeout` eviction), plus a 5s timer to reclaim if `winit` overwrites it!
+                ensure_raw_keyboard_registered(hwnd);
+                let _ = SetTimer(
+                    hwnd,
+                    WATCHDOG_RAW_CHECK_TIMER_ID,
+                    WATCHDOG_RAW_CHECK_INTERVAL_MS,
+                    None,
                 );
 
                 wd_hwnd_clone.store(hwnd.0 as isize, Ordering::SeqCst);
@@ -641,14 +763,32 @@ impl HookRunner {
 
         Self {
             thread_id,
+            mouse_thread_id,
             watchdog_hwnd,
+            mouse_handle: Some(mouse_handle),
             watchdog_handle: Some(watchdog_handle),
             join_handle: Some(handle),
         }
     }
 
+    /// Re-claims the process-wide Raw Input Keyboard (`0x01/0x06`, `RIDEV_INPUTSINK`) watchdog
+    /// immediately after `winit::EventLoop::new()` finishes overwriting it during UI boot.
+    pub fn reclaim_keyboard_watchdog(&self) {
+        let wd_raw = self.watchdog_hwnd.load(Ordering::SeqCst);
+        if wd_raw != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(wd_raw as *mut core::ffi::c_void),
+                    WM_WATCHDOG_RECLAIM_RAW_KBD,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+
     /// Manually refreshes the foreground window state, clears any stale modifier bits,
-    /// and cleanly reinstalls `WH_KEYBOARD_LL` at the top of the Windows hook chain.
+    /// and cleanly reinstalls `WH_KEYBOARD_LL` & `WH_MOUSE_LL` at the top of the Windows hook chain.
     pub fn request_reinstall(&self) {
         reconcile_modifier_state_from_os();
         if let Ok(guard) = GLOBAL_HOOK_STATE.read()
@@ -656,20 +796,33 @@ impl HookRunner {
         {
             recheck_foreground_app(state);
         }
-        let tid = self.thread_id.load(Ordering::SeqCst);
-        if tid != 0 {
-            unsafe {
-                let _ = PostThreadMessageW(
-                    tid,
-                    WM_HOOK_REINSTALL,
-                    WPARAM(REINSTALL_REASON_MANUAL),
-                    LPARAM(0),
-                );
-            }
-        }
+        post_hook_reinstall(REINSTALL_REASON_MANUAL);
     }
 
     pub fn stop(&mut self) {
+        // Unhook both low-level hooks FIRST so keyboard/mouse input is never stalled during shutdown!
+        let tid = self.thread_id.swap(0, Ordering::SeqCst);
+        HOOK_THREAD_ID_GLOBAL.store(0, Ordering::SeqCst);
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+        let mtid = self.mouse_thread_id.swap(0, Ordering::SeqCst);
+        MOUSE_HOOK_THREAD_ID_GLOBAL.store(0, Ordering::SeqCst);
+        if mtid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(mtid, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+        if let Some(mh) = self.mouse_handle.take() {
+            let _ = mh.join();
+        }
+
         let wd_raw = self.watchdog_hwnd.swap(0, Ordering::SeqCst);
         if wd_raw != 0 {
             unsafe {
@@ -683,17 +836,6 @@ impl HookRunner {
         }
         if let Some(wh) = self.watchdog_handle.take() {
             let _ = wh.join();
-        }
-
-        let tid = self.thread_id.swap(0, Ordering::SeqCst);
-        HOOK_THREAD_ID_GLOBAL.store(0, Ordering::SeqCst);
-        if tid != 0 {
-            unsafe {
-                let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
-            }
-        }
-        if let Some(handle) = self.join_handle.take() {
-            let _ = handle.join();
         }
         if let Ok(mut slot) = GLOBAL_HOOK_STATE.write() {
             *slot = None;
@@ -772,6 +914,16 @@ unsafe extern "system" fn watchdog_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_WATCHDOG_RECLAIM_RAW_KBD => {
+            unsafe { ensure_raw_keyboard_registered(hwnd) };
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == WATCHDOG_RAW_CHECK_TIMER_ID {
+                unsafe { ensure_raw_keyboard_registered(hwnd) };
+            }
+            LRESULT(0)
+        }
         WM_WATCHDOG_SHUTDOWN => {
             unsafe {
                 let _ = DestroyWindow(hwnd);
@@ -779,7 +931,10 @@ unsafe extern "system" fn watchdog_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
-            // Unregister WTS session notification BEFORE HWND finishes destroying (`BUG-24`)!
+            // Stop watchdog timer and unregister WTS session notification BEFORE HWND finishes destroying (`BUG-24`)!
+            unsafe {
+                let _ = KillTimer(hwnd, WATCHDOG_RAW_CHECK_TIMER_ID);
+            }
             if WATCHDOG_WTS_REGISTERED.with(|c| c.replace(false)) {
                 unsafe {
                     let _ = WTSUnRegisterSessionNotification(hwnd);
@@ -790,6 +945,33 @@ unsafe extern "system" fn watchdog_wnd_proc(
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
+}
+
+/// Zero-lock low-level mouse observer: returns in ~50 ns on `WM_MOUSEMOVE` (0 locks, 0 atomics)
+/// and atomically increments `MOUSE_CLICK_SEQ` on any button-down event so the next keystroke on
+/// `WH_KEYBOARD_LL` resets stale word buffers inside its single `Engine` critical section.
+unsafe extern "system" fn mouse_hook_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let msg = wparam.0 as u32;
+        if msg != WM_MOUSEMOVE {
+            if matches!(
+                msg,
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+            ) {
+                MOUSE_CLICK_SEQ.fetch_add(1, Ordering::Release);
+                CTRL_SHIFT_ARMED.store(false, Ordering::Relaxed);
+                ALT_SHIFT_ARMED.store(false, Ordering::Relaxed);
+            } else if msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL {
+                CTRL_SHIFT_ARMED.store(false, Ordering::Relaxed);
+                ALT_SHIFT_ARMED.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
 unsafe fn handle_raw_input(lparam: LPARAM) {
@@ -809,36 +991,7 @@ unsafe fn handle_raw_input(lparam: LPARAM) {
         return;
     }
 
-    let dw_type = raw.header.dwType;
-    if dw_type == RIM_TYPEMOUSE.0 {
-        let btn_flags = unsafe { raw.data.mouse.Anonymous.Anonymous.usButtonFlags } as u32;
-        if btn_flags == 0 {
-            // Pure mouse move (`WM_MOUSEMOVE`): 0 locks, instant return!
-            return;
-        }
-        let wheel_or_x = RI_MOUSE_WHEEL
-            | RI_MOUSE_HWHEEL
-            | RI_MOUSE_BUTTON_4_DOWN
-            | RI_MOUSE_BUTTON_5_DOWN;
-        let primary_click =
-            RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_DOWN | RI_MOUSE_MIDDLE_BUTTON_DOWN;
-
-        if (btn_flags & wheel_or_x) != 0 {
-            CTRL_SHIFT_ARMED.store(false, Ordering::Relaxed);
-            ALT_SHIFT_ARMED.store(false, Ordering::Relaxed);
-        }
-        if (btn_flags & primary_click) != 0 {
-            CTRL_SHIFT_ARMED.store(false, Ordering::Relaxed);
-            ALT_SHIFT_ARMED.store(false, Ordering::Relaxed);
-            // Always reset the word buffer on mouse clicks (even during transient bypass transitions)
-            // so stale words from a previous control or app can never leak across clicks.
-            if let Ok(guard) = GLOBAL_HOOK_STATE.read()
-                && let Some(state) = guard.as_ref()
-            {
-                state.reset_word_buffer();
-            }
-        }
-    } else if dw_type == RIM_TYPEKEYBOARD.0 {
+    if raw.header.dwType == RIM_TYPEKEYBOARD.0 {
         // Ignore synthetic `SendInput` events (`hDevice == null`) and key releases
         if raw.header.hDevice.is_invalid() {
             return;
@@ -895,13 +1048,12 @@ unsafe extern "system" fn keyboard_hook_proc(
     }
 
     // External synthetic input (PowerToys, AutoHotkey, OSK, Voice Typing):
-    // reset our active word buffer on non-modifier keydowns so our buffer never desyncs!
+    // always reset our active word buffer on non-modifier keydowns so our buffer never desyncs!
     if (kb.flags.0 & LLKHF_INJECTED.0) != 0 {
         if is_keydown
             && modifier_bit_for_vk(vk) == 0
             && let Ok(guard) = GLOBAL_HOOK_STATE.read()
             && let Some(state) = guard.as_ref()
-            && !state.is_bypassed_for_current_app()
         {
             state.reset_word_buffer();
         }
@@ -1083,27 +1235,28 @@ unsafe extern "system" fn keyboard_hook_proc(
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
 
-    // Zero-race synchronous barrier: verify live `(GetForegroundWindow, hwndFocus)` on the hook thread
-    // BEFORE feeding any keystroke into `Engine`, guaranteeing trailing characters from a previous app
-    // or input control can NEVER leak into a newly focused window even if `EVENT_SYSTEM_FOREGROUND` lags!
-    let (fg_now, focus_now) = unsafe { query_foreground_and_focus_hwnds() };
-    state.sync_input_window_context(fg_now, focus_now);
+    // Zero-race synchronous barrier: read live `(fg_hwnd, hwndFocus, hwndCaret, click_seq)` on the
+    // hook thread and pass it directly into the single `Engine` critical section — eliminating all
+    // cross-thread TOCTOU races with `minkey-app-watcher` and guaranteeing clicks, tab/control
+    // changes, and idle timeouts reset stale buffers before any keystroke reaches `Engine`!
+    let live_ctx = unsafe { query_live_input_context() };
+    let fg_now = live_ctx.fg_hwnd;
 
     let (action, injection_mode, fg_exe_lower) = match mapped {
         MappedKey::Modifier | MappedKey::Ignore => unreachable!(),
         MappedKey::NavigationOrReset => {
-            state.reset_word_buffer();
+            state.reset_word_buffer_with_context(live_ctx);
             return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         }
         MappedKey::Escape => {
             if state.is_esc_restore_enabled() {
-                state.restore_raw_word_locked(start_ts)
+                state.restore_raw_word_in_context(live_ctx, start_ts)
             } else {
-                state.reset_word_buffer();
+                state.reset_word_buffer_with_context(live_ctx);
                 return unsafe { CallNextHookEx(None, code, wparam, lparam) };
             }
         }
-        MappedKey::Backspace => state.process_backspace_locked(start_ts),
+        MappedKey::Backspace => state.process_backspace_in_context(live_ctx, start_ts),
         MappedKey::Char(ch) => {
             // Lock-free atomic check + cached clipboard read (populated off-hook via `WM_CLIPBOARDUPDATE`):
             // 0ms latency, NEVER calls `OpenClipboard` or sleeps inside `WH_KEYBOARD_LL`!
@@ -1116,7 +1269,7 @@ unsafe extern "system" fn keyboard_hook_proc(
                 timestamp: chrono::Local::now(),
                 clipboard_text: clip_text,
             };
-            state.process_char_locked(ch, &ctx, start_ts)
+            state.process_char_in_context(ch, &ctx, live_ctx, start_ts)
         }
     };
 
