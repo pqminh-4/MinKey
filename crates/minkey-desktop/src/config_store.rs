@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use minkey_core::{EngineConfig, InputMethod, SnippetEntry, SnippetStore, ToneStyle};
 use minkey_platform_win::PlatformSettings;
+use minstudio_ui::{BackdropBlurMode, GlassSettings, ThemeMode};
 use serde::{Deserialize, Serialize};
 
 use crate::updater::is_portable_runtime;
@@ -178,34 +179,168 @@ fn default_true() -> bool {
     true
 }
 
+fn default_ui_theme() -> String {
+    "vision_glass".to_string()
+}
+
 fn default_ui_accent() -> String {
-    "sapphire".to_string()
+    "indigo".to_string()
 }
 
 fn default_performance_mode() -> String {
     "auto".to_string()
 }
 
+fn default_backdrop_frost() -> f32 {
+    GlassSettings::balanced().backdrop_frost
+}
+
+fn default_menu_expanded_frost() -> f32 {
+    GlassSettings::balanced().menu_expanded_frost
+}
+
+fn default_blur_mode() -> String {
+    "win11_acrylic".to_string()
+}
+
+/// Persisted VisionOS Glass clarity & expanded menu frost settings (MinDesign v3.1).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PersistedGlassSettings {
+    /// Backdrop frost/tint density (`0.0..=1.0`, default `0.24`).
+    #[serde(default = "default_backdrop_frost")]
+    pub backdrop_frost: f32,
+    /// Opacity/frost density of the expanded Left Floating Dock (`0.65..=0.98`, default `0.90`).
+    #[serde(default = "default_menu_expanded_frost")]
+    pub menu_expanded_frost: f32,
+    /// Native Windows 11 OS blur mode (`"win11_acrylic"` | `"clear_glass"`).
+    #[serde(default = "default_blur_mode")]
+    pub blur_mode: String,
+}
+
+impl Default for PersistedGlassSettings {
+    fn default() -> Self {
+        Self::from_glass_settings(GlassSettings::balanced())
+    }
+}
+
+impl PersistedGlassSettings {
+    pub fn sanitize(&mut self) {
+        if !self.backdrop_frost.is_finite() {
+            self.backdrop_frost = default_backdrop_frost();
+        }
+        self.backdrop_frost = self.backdrop_frost.clamp(0.0, 1.0);
+
+        if !self.menu_expanded_frost.is_finite() {
+            self.menu_expanded_frost = default_menu_expanded_frost();
+        }
+        self.menu_expanded_frost = self.menu_expanded_frost.clamp(0.65, 0.98);
+
+        self.blur_mode = normalize_blur_mode(&self.blur_mode);
+    }
+
+    pub fn to_glass_settings(&self) -> GlassSettings {
+        let backdrop_frost = if self.backdrop_frost.is_finite() {
+            self.backdrop_frost.clamp(0.0, 1.0)
+        } else {
+            default_backdrop_frost()
+        };
+        let menu_expanded_frost = if self.menu_expanded_frost.is_finite() {
+            self.menu_expanded_frost.clamp(0.65, 0.98)
+        } else {
+            default_menu_expanded_frost()
+        };
+        let blur_mode = match normalize_blur_mode(&self.blur_mode).as_str() {
+            "clear_glass" => BackdropBlurMode::ClearGlass,
+            _ => BackdropBlurMode::Win11Acrylic,
+        };
+        GlassSettings {
+            backdrop_frost,
+            menu_expanded_frost,
+            blur_mode,
+        }
+    }
+
+    pub fn from_glass_settings(glass: GlassSettings) -> Self {
+        Self {
+            backdrop_frost: glass.backdrop_frost.clamp(0.0, 1.0),
+            menu_expanded_frost: glass.menu_expanded_frost.clamp(0.65, 0.98),
+            blur_mode: match glass.blur_mode {
+                BackdropBlurMode::Win11Acrylic => "win11_acrylic".to_string(),
+                BackdropBlurMode::ClearGlass => "clear_glass".to_string(),
+            },
+        }
+    }
+}
+
+pub fn normalize_blur_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "clear_glass" | "clearglass" | "clear" | "0-blur" | "zero_blur" => {
+            "clear_glass".to_string()
+        }
+        _ => "win11_acrylic".to_string(),
+    }
+}
+
+pub fn theme_mode_to_id(mode: ThemeMode) -> &'static str {
+    match mode {
+        ThemeMode::VisionGlass => "vision_glass",
+        ThemeMode::VisionGlassLight => "vision_glass_light",
+        ThemeMode::ObsidianAurora => "obsidian_aurora",
+        ThemeMode::LuminousPearl => "luminous_pearl",
+        ThemeMode::OpticalLite => "optical_lite",
+    }
+}
+
+/// Normalizes persisted theme identifiers across all 5 `ThemeMode` variants + `"system"`,
+/// keeping legacy v0.6.x `"dark"` / `"light"` config files seamlessly backward-compatible.
 pub fn normalize_ui_theme(theme: &str) -> String {
     match theme.trim().to_ascii_lowercase().as_str() {
-        "light" => "light".to_string(),
+        "vision_glass" | "visionglass" | "vision_dark" | "vision" | "dark" => {
+            "vision_glass".to_string()
+        }
+        "vision_glass_light" | "visionglasslight" | "vision_light" | "light" => {
+            "vision_glass_light".to_string()
+        }
+        "obsidian_aurora" | "obsidianaurora" | "obsidian" => "obsidian_aurora".to_string(),
+        "luminous_pearl" | "luminouspearl" | "pearl" => "luminous_pearl".to_string(),
+        "optical_lite" | "opticallite" | "lite" => "optical_lite".to_string(),
         "system" => "system".to_string(),
-        _ => "dark".to_string(),
+        _ => "vision_glass".to_string(),
+    }
+}
+
+pub fn resolve_theme_mode(ui_theme: &str, windows_uses_light: bool) -> ThemeMode {
+    match normalize_ui_theme(ui_theme).as_str() {
+        "vision_glass" => ThemeMode::VisionGlass,
+        "vision_glass_light" => ThemeMode::VisionGlassLight,
+        "obsidian_aurora" => ThemeMode::ObsidianAurora,
+        "luminous_pearl" => ThemeMode::LuminousPearl,
+        "optical_lite" => ThemeMode::OpticalLite,
+        "system" => {
+            if windows_uses_light {
+                ThemeMode::VisionGlassLight
+            } else {
+                ThemeMode::VisionGlass
+            }
+        }
+        _ => ThemeMode::VisionGlass,
     }
 }
 
 pub fn resolve_is_dark_theme(ui_theme: &str, windows_uses_light: bool) -> bool {
-    match ui_theme {
-        "light" => false,
-        "system" => !windows_uses_light,
-        _ => true,
-    }
+    resolve_theme_mode(ui_theme, windows_uses_light).is_dark()
 }
 
 pub fn normalize_ui_accent(accent: &str) -> String {
-    match accent {
-        "sapphire" | "indigo" | "emerald" | "amber" | "rose" => accent.to_string(),
-        _ => "sapphire".to_string(),
+    match accent.trim().to_ascii_lowercase().as_str() {
+        "indigo" | "royal_iris" | "signature" => "indigo".to_string(),
+        "sapphire" | "borealis" => "sapphire".to_string(),
+        "violet" | "nebula" => "violet".to_string(),
+        "emerald" => "emerald".to_string(),
+        "amber" | "gold" => "amber".to_string(),
+        "rose" | "solar_rose" => "rose".to_string(),
+        _ => "indigo".to_string(),
     }
 }
 
@@ -225,11 +360,21 @@ pub struct PersistentStore {
     pub active_profile_id: String,
     /// Legacy compatibility flag kept for seamless v0.4.x JSON migration.
     pub eco_ram_mode: bool,
-    /// UI theme (`"dark"` | `"light"` | `"system"`).
+    /// Whether UI chrome & labels use Vietnamese (`true`) or English (`false`).
+    #[serde(default = "default_true")]
+    pub ui_lang_vi: bool,
+    /// UI theme (`"vision_glass"` | `"vision_glass_light"` | `"obsidian_aurora"` | `"luminous_pearl"` | `"optical_lite"` | `"system"`).
+    #[serde(default = "default_ui_theme")]
     pub ui_theme: String,
-    /// UI accent palette (`"sapphire"` | `"indigo"` | `"emerald"` | `"amber"` | `"rose"`).
+    /// UI accent palette (`"indigo"` Royal Iris default | `"sapphire"` | `"violet"` | `"emerald"` | `"amber"` | `"rose"`).
     #[serde(default = "default_ui_accent")]
     pub ui_accent: String,
+    /// Live VisionOS Glass clarity & menu frost preferences (MinDesign v3.1).
+    #[serde(default)]
+    pub glass: PersistedGlassSettings,
+    /// Whether the VisionOS Left Floating Pill Dock stays pinned expanded (`208px`).
+    #[serde(default)]
+    pub dock_pinned: bool,
     /// Visual & runtime performance profile (`"auto"` | `"quality"` | `"lite"`).
     #[serde(default = "default_performance_mode")]
     pub performance_mode: String,
@@ -287,8 +432,11 @@ impl Default for PersistentStore {
             version: 1,
             active_profile_id: "default".to_string(),
             eco_ram_mode: false,
-            ui_theme: "dark".to_string(),
+            ui_lang_vi: true,
+            ui_theme: default_ui_theme(),
             ui_accent: default_ui_accent(),
+            glass: PersistedGlassSettings::default(),
+            dock_pinned: false,
             performance_mode: default_performance_mode(),
             start_minimized_to_tray: true,
             auto_elevate_admin: true,
@@ -397,6 +545,7 @@ impl PersistentStore {
         }
         self.ui_theme = normalize_ui_theme(&self.ui_theme);
         self.ui_accent = normalize_ui_accent(&self.ui_accent);
+        self.glass.sanitize();
         self.performance_mode = normalize_performance_mode(&self.performance_mode);
         // Migrate legacy v0.4.x `eco_ram_mode: true` -> `performance_mode = "lite"` (`BUG-26`)
         if self.eco_ram_mode && self.performance_mode == "auto" {
@@ -548,10 +697,41 @@ mod tests {
         assert!(loaded.start_minimized_to_tray);
         assert!(loaded.auto_elevate_admin);
         assert!(loaded.auto_check_updates);
-        assert_eq!(loaded.ui_theme, "dark");
-        assert_eq!(loaded.ui_accent, "sapphire");
+        assert!(loaded.ui_lang_vi);
+        assert_eq!(loaded.ui_theme, "vision_glass");
+        assert_eq!(loaded.ui_accent, "indigo");
+        assert!((loaded.glass.backdrop_frost - 0.24).abs() < 0.001);
+        assert!((loaded.glass.menu_expanded_frost - 0.90).abs() < 0.001);
+        assert_eq!(loaded.glass.blur_mode, "win11_acrylic");
+        assert!(!loaded.dock_pinned);
         assert_eq!(loaded.performance_mode, "auto");
         assert_eq!(loaded.skipped_update_version, None);
+
+        // Legacy v0.6.x dark/light/sapphire + new 5-mode & GlassSettings compatibility
+        let legacy_path = tmp_dir.join("legacy.json");
+        let legacy_json = r#"{
+            "ui_theme": "light",
+            "ui_accent": "sapphire",
+            "glass": { "backdrop_frost": 1.8, "menu_expanded_frost": 0.2, "blur_mode": "ClearGlass" },
+            "dock_pinned": true,
+            "profiles": [ { "id": "default", "name": "Mặc định" } ]
+        }"#;
+        fs::write(&legacy_path, legacy_json).unwrap();
+        let legacy = PersistentStore::load_from_path(&legacy_path);
+        assert_eq!(legacy.ui_theme, "vision_glass_light");
+        assert_eq!(legacy.ui_accent, "sapphire");
+        assert!(legacy.dock_pinned);
+        let g = legacy.glass.to_glass_settings();
+        assert!((g.backdrop_frost - 1.0).abs() < 0.001);
+        assert!((g.menu_expanded_frost - 0.65).abs() < 0.001);
+        assert_eq!(g.blur_mode, BackdropBlurMode::ClearGlass);
+
+        for mode in ThemeMode::ALL {
+            let id = theme_mode_to_id(mode);
+            assert_eq!(resolve_theme_mode(id, false), mode);
+        }
+        assert_eq!(resolve_theme_mode("system", false), ThemeMode::VisionGlass);
+        assert_eq!(resolve_theme_mode("system", true), ThemeMode::VisionGlassLight);
 
         let corrupt_path = tmp_dir.join("corrupt.json");
         fs::write(&corrupt_path, "{ invalid json !!!").unwrap();

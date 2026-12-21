@@ -6,12 +6,9 @@ use std::time::{Duration, Instant};
 
 use iced::futures::SinkExt;
 use iced::keyboard;
-use iced::widget::{
-    button, column, container, image as iced_image, mouse_area, operation, row, space, stack,
-    text_editor,
-};
+use iced::widget::{button, image as iced_image, operation, row, text_editor};
 use iced::{
-    Alignment, Border, Element, Length, Padding, Point, Size, Subscription, Task, Theme, window,
+    Alignment, Element, Event, Point, Size, Subscription, Task, Theme, mouse, time, window,
 };
 use minkey_ai::{
     AiQuickAction, AiRuntimeConfig, CliLoginStatus, build_web_companion_prompt,
@@ -28,32 +25,36 @@ use minkey_platform_win::{
     AppInputRule, AutoStartStatus, CapturedSelection, CustomHotkey, ForegroundAppInfo,
     HardwareProfile, InjectionMode, PerAppOverride, PlatformEvent, PlatformService,
     PlatformSettings, SharedState, SingleInstanceGuard, TrayProfileSummary, TrayQuickAction,
-    accent_name_to_id, can_use_elevated_auto_start, capture_inline_selection,
-    clamp_hud_to_monitor_sized, commit_inline_replacement, get_app_icon_data_url,
-    get_monitor_dpi_at_point, is_running_as_admin, open_url_unelevated, query_auto_start_status,
-    query_caret_or_cursor_point, query_windows_apps_use_light_theme, read_clipboard_text,
-    recheck_foreground_app, refocus_window, request_relaunch_as_admin,
+    accent_name_to_id, apply_window_backdrop_hwnd, can_use_elevated_auto_start,
+    capture_inline_selection, clamp_hud_to_monitor_sized, commit_inline_replacement,
+    get_app_icon_data_url, get_monitor_dpi_at_point, is_running_as_admin, open_url_unelevated,
+    query_auto_start_status, query_caret_or_cursor_point, query_windows_apps_use_light_theme,
+    read_clipboard_text, recheck_foreground_app, refocus_window, request_relaunch_as_admin,
     resolve_effective_performance_mode, set_auto_start_configured, set_window_position_physical,
     style_native_frameless_window, write_clipboard_text,
 };
+use minstudio_ui::chrome::{TitlebarProps, spatial_header};
+use minstudio_ui::theme::ghost_btn_style;
+use minstudio_ui::{
+    AppId, BackdropBlurMode, BackdropStatus, DockItem, FloatingDockState, GlassSettings,
+    LayoutPreset, SpatialShellProps, StudioTheme, ThemeMode, apply_window_backdrop_with_blur,
+    bottom_action_dock, left_floating_dock, spatial_shell,
+};
 
 use crate::config_store::{
-    AiPromptPreset, PersistentStore, TypingStats, UserProfile, is_portable_local_config_active,
-    normalize_performance_mode, normalize_ui_accent, normalize_ui_theme, resolve_is_dark_theme,
-    set_portable_local_config_mode,
+    AiPromptPreset, PersistedGlassSettings, PersistentStore, TypingStats, UserProfile,
+    is_portable_local_config_active, normalize_performance_mode, normalize_ui_accent,
+    normalize_ui_theme, resolve_is_dark_theme, resolve_theme_mode, set_portable_local_config_mode,
+    theme_mode_to_id,
 };
 use crate::diagnostics;
-use crate::icons::{IconKind, icon};
-use crate::theme::{
-    AccentId, PaletteTokens, close_window_button_style, generate_liquid_glass_backdrop,
-    ghost_button_style,
-};
+use crate::theme::{AccentId, PaletteTokens, generate_liquid_glass_backdrop};
 use crate::updater::{
     UpdateInfo, UpdateProgress, check_for_updates, download_and_verify_update,
     extract_short_summary, is_portable_runtime, launch_staged_update,
 };
 use crate::views;
-use crate::widgets::bento::{PillTone, glass_nav_rail, status_pill, tip};
+use crate::widgets::bento::{PillTone, status_pill};
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../packaging/icons/32x32.png");
 pub const COMMAND_PALETTE_INPUT_ID: &str = "minkey-command-palette-input";
@@ -98,16 +99,80 @@ pub enum NavTab {
 }
 
 impl NavTab {
-    pub const RAIL_PRIMARY: [(NavTab, IconKind, &'static str); 5] = [
-        (NavTab::Control, IconKind::Sliders, "Điều khiển"),
-        (NavTab::Engine, IconKind::Cpu, "Bộ gõ"),
-        (NavTab::Apps, IconKind::AppsGrid, "Ứng dụng"),
-        (NavTab::Snippets, IconKind::Snippets, "Gõ tắt"),
-        (NavTab::Ai, IconKind::Sparkles, "AI"),
+    pub const ALL: [NavTab; 6] = [
+        NavTab::Control,
+        NavTab::Engine,
+        NavTab::Apps,
+        NavTab::Snippets,
+        NavTab::Ai,
+        NavTab::System,
     ];
 
-    pub const RAIL_BOTTOM: (NavTab, IconKind, &'static str) =
-        (NavTab::System, IconKind::Settings, "Hệ thống");
+    pub const fn label_for(self, is_vi: bool) -> &'static str {
+        if is_vi {
+            match self {
+                NavTab::Control => "Tập trung",
+                NavTab::Engine => "Bộ gõ",
+                NavTab::Apps => "Ứng dụng",
+                NavTab::Snippets => "Gõ tắt",
+                NavTab::Ai => "Trợ lý AI",
+                NavTab::System => "Hệ thống",
+            }
+        } else {
+            match self {
+                NavTab::Control => "Focus",
+                NavTab::Engine => "Engine",
+                NavTab::Apps => "App Rules",
+                NavTab::Snippets => "Macros",
+                NavTab::Ai => "AI Bar",
+                NavTab::System => "Settings",
+            }
+        }
+    }
+
+    pub const fn sublabel_for(self, is_vi: bool) -> &'static str {
+        if is_vi {
+            match self {
+                NavTab::Control => "V/E · Sandbox",
+                NavTab::Engine => "Telex · VNI · Phím",
+                NavTab::Apps => "Smart Per-App",
+                NavTab::Snippets => "Biến động · Macro",
+                NavTab::Ai => "AI Command Bar",
+                NavTab::System => "Kính mờ · Hồ sơ",
+            }
+        } else {
+            match self {
+                NavTab::Control => "V/E · Sandbox",
+                NavTab::Engine => "Telex · VNI · Keys",
+                NavTab::Apps => "Smart Per-App",
+                NavTab::Snippets => "Dynamic Snippets",
+                NavTab::Ai => "Inline Assistant",
+                NavTab::System => "Glass · Profiles",
+            }
+        }
+    }
+
+    pub const fn monogram_for(self, is_vi: bool) -> &'static str {
+        if is_vi {
+            match self {
+                NavTab::Control => "TT",
+                NavTab::Engine => "BG",
+                NavTab::Apps => "ƯD",
+                NavTab::Snippets => "GT",
+                NavTab::Ai => "AI",
+                NavTab::System => "HT",
+            }
+        } else {
+            match self {
+                NavTab::Control => "FC",
+                NavTab::Engine => "EN",
+                NavTab::Apps => "AP",
+                NavTab::Snippets => "MC",
+                NavTab::Ai => "AI",
+                NavTab::System => "ST",
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,11 +183,25 @@ pub enum SystemSubTab {
 }
 
 impl SystemSubTab {
-    pub const ITEMS: [(SystemSubTab, &'static str); 3] = [
+    pub const ITEMS_VI: [(SystemSubTab, &'static str); 3] = [
         (SystemSubTab::PerformanceTheme, "Hiệu năng & Giao diện"),
         (SystemSubTab::ConvertProfiles, "Chuyển mã & Hồ sơ"),
         (SystemSubTab::WindowsUpdates, "Windows & Cập nhật"),
     ];
+
+    pub const ITEMS_EN: [(SystemSubTab, &'static str); 3] = [
+        (SystemSubTab::PerformanceTheme, "Performance & Glass"),
+        (SystemSubTab::ConvertProfiles, "Converter & Profiles"),
+        (SystemSubTab::WindowsUpdates, "Windows & Updates"),
+    ];
+
+    pub const fn items_for(is_vi: bool) -> &'static [(SystemSubTab, &'static str); 3] {
+        if is_vi {
+            &Self::ITEMS_VI
+        } else {
+            &Self::ITEMS_EN
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -411,8 +490,22 @@ pub struct MinKeyApp {
     pub dashboard_id: Option<window::Id>,
     pub dashboard_maximized: bool,
     pub ai_bar_id: Option<window::Id>,
+    pub window_open_seq: u64,
+    pub dashboard_open_seq: u64,
+    pub ai_bar_open_seq: u64,
 
-    // Cached Liquid Glass atmospheric mesh backdrop (rebuilt only on Theme/Accent change)
+    // MinDesign v3.2 Option 2 — Ultra-Minimal Focus, VisionOS Floating Dock & Live Glass state
+    pub layout_preset: LayoutPreset,
+    pub backdrop_status: BackdropStatus,
+    pub glass: GlassSettings,
+    pub glass_save_seq: u64,
+    pub dock: FloatingDockState,
+    pub glass_panel_open: bool,
+    pub shader_phase: f32,
+    pub cursor_norm: [f32; 2],
+    pub dashboard_size: Size,
+
+    // Cached Liquid Glass atmospheric mesh backdrop (used by Floating AI Bar; rebuilt on Theme/Accent change)
     pub backdrop_handle: iced_image::Handle,
 
     // Navigation & overlays
@@ -669,10 +762,26 @@ pub enum Message {
     AiBarClearCopiedBadge,
     AiBarCommitClipboardWeb,
 
-    // Theme, Accent, Performance
+    // Theme, Language, Accent, VisionOS Glass, Floating Dock & Performance
+    BackdropUpdated(BackdropStatus),
+    ToggleUiLanguage,
+    SetThemeMode(ThemeMode),
+    CycleThemeMode,
     SetTheme(String),
     ToggleTheme,
     SetAccent(AccentId),
+    DockHover(bool),
+    ToggleDockPin,
+    ToggleGlassPanel,
+    SetGlassPreset(GlassSettings),
+    SetBackdropFrost(f32),
+    SetMenuExpandedFrost(f32),
+    SetBlurMode(BackdropBlurMode),
+    GlassDebouncedSave(u64),
+    DashboardCursorMoved(window::Id, Point),
+    DashboardCursorLeft(window::Id),
+    DashboardResized(window::Id, Size),
+    UiTick(f32),
     SetPerformanceMode(String),
     CyclePerformanceMode,
     RelaunchForRenderer,
@@ -778,6 +887,13 @@ impl MinKeyApp {
         let initial_dark = resolve_is_dark_theme(&store.ui_theme, windows_uses_light);
         let initial_backdrop =
             generate_liquid_glass_backdrop(initial_dark, AccentId::from_str_name(&store.ui_accent));
+        let initial_glass = store.glass.to_glass_settings();
+        let layout_preset = LayoutPreset::default_for_app(AppId::MinKey);
+        let initial_dock = if store.dock_pinned {
+            FloatingDockState::pinned_expanded()
+        } else {
+            FloatingDockState::compact_minimal()
+        };
 
         let mut app = Self {
             shared: bridge.shared,
@@ -797,6 +913,18 @@ impl MinKeyApp {
             dashboard_id: None,
             dashboard_maximized: false,
             ai_bar_id: None,
+            window_open_seq: 0,
+            dashboard_open_seq: 0,
+            ai_bar_open_seq: 0,
+            layout_preset,
+            backdrop_status: BackdropStatus::Disabled,
+            glass: initial_glass,
+            glass_save_seq: 0,
+            dock: initial_dock,
+            glass_panel_open: false,
+            shader_phase: 0.0,
+            cursor_norm: [-1.0, -1.0],
+            dashboard_size: Size::new(1040.0, 660.0),
             backdrop_handle: initial_backdrop,
             active_tab: NavTab::Control,
             system_sub_tab: SystemSubTab::PerformanceTheme,
@@ -939,12 +1067,34 @@ impl MinKeyApp {
         resolve_is_dark_theme(&self.store.ui_theme, self.windows_uses_light)
     }
 
+    pub fn ui_is_vi(&self) -> bool {
+        self.store.ui_lang_vi
+    }
+
+    pub fn effective_theme_mode(&self) -> ThemeMode {
+        resolve_theme_mode(&self.store.ui_theme, self.windows_uses_light)
+    }
+
+    pub fn effective_studio_is_lite(&self) -> bool {
+        self.render_lite() || self.effective_theme_mode().is_lite()
+    }
+
     pub fn accent_id(&self) -> AccentId {
         AccentId::from_str_name(&self.store.ui_accent)
     }
 
     pub fn palette(&self) -> PaletteTokens {
-        PaletteTokens::build(self.is_dark(), self.accent_id(), self.render_lite())
+        PaletteTokens::build_v3(
+            self.effective_theme_mode(),
+            self.accent_id(),
+            self.render_lite(),
+            self.backdrop_status,
+            self.glass,
+        )
+    }
+
+    pub fn studio_theme(&self) -> StudioTheme {
+        self.palette().to_studio_theme()
     }
 
     pub fn renderer_restart_needed(&self) -> bool {
@@ -988,7 +1138,7 @@ impl MinKeyApp {
         self.shared.set_hud_visual_prefs(
             self.is_lite(),
             !self.is_dark(),
-            accent_name_to_id(&self.store.ui_accent),
+            accent_name_to_id(self.accent_id().hud_accent_name()),
         );
     }
 
@@ -1090,12 +1240,13 @@ impl MinKeyApp {
 
         let icon = window::icon::from_file_data(APP_ICON_PNG, None).ok();
         let settings = window::Settings {
-            size: Size::new(900.0, 556.0),
-            min_size: Some(Size::new(820.0, 510.0)),
+            size: Size::new(1040.0, 660.0),
+            min_size: Some(Size::new(900.0, 580.0)),
             position: window::Position::Centered,
             resizable: true,
             decorations: false,
-            transparent: false,
+            // Enable true per-pixel transparency on wgpu GPU renderer; keep opaque on tiny-skia CPU fallback (`0 MB VRAM`).
+            transparent: !self.launch_renderer_is_lite,
             visible: true,
             level: window::Level::Normal,
             icon,
@@ -1110,6 +1261,9 @@ impl MinKeyApp {
         };
 
         let (id, open_task) = window::open(settings);
+        self.window_open_seq = self.window_open_seq.wrapping_add(1);
+        self.dashboard_open_seq = self.window_open_seq;
+        self.dashboard_size = Size::new(1040.0, 660.0);
         self.windows.insert(id, WindowKind::Dashboard);
         self.dashboard_id = Some(id);
         self.dashboard_maximized = false;
@@ -1189,6 +1343,8 @@ impl MinKeyApp {
         };
 
         let (id, open_task) = window::open(settings);
+        self.window_open_seq = self.window_open_seq.wrapping_add(1);
+        self.ai_bar_open_seq = self.window_open_seq;
         self.windows.insert(id, WindowKind::AiBar);
         self.ai_bar_id = Some(id);
         open_task.map(Message::WindowOpened)
@@ -1207,14 +1363,84 @@ impl MinKeyApp {
         .map(|()| Message::NoOp)
     }
 
+    /// Applies Windows 11 DWM Acrylic / ClearGlass (0-Blur) / Opaque backdrop specifically to the
+    /// Dashboard window, protecting `AiBar` and `tiny-skia` software fallback (`0 MB VRAM`).
+    fn apply_dashboard_backdrop(&self) -> Task<Message> {
+        let Some(dash_id) = self.dashboard_id else {
+            return Task::none();
+        };
+        let mode = self.effective_theme_mode();
+        if self.render_lite() {
+            let status = if mode.is_translucent() {
+                BackdropStatus::OpaqueFallback
+            } else {
+                BackdropStatus::Disabled
+            };
+            return Task::batch([
+                self.apply_dwm_style(dash_id),
+                Task::done(Message::BackdropUpdated(status)),
+            ]);
+        }
+
+        // Only invoke `minstudio_ui::apply_window_backdrop_with_blur` (which targets `window::oldest()`)
+        // when Dashboard is guaranteed to be the oldest live window so `AiBar` is NEVER altered.
+        let dash_is_oldest =
+            self.ai_bar_id.is_none() || self.dashboard_open_seq < self.ai_bar_open_seq;
+        if dash_is_oldest {
+            apply_window_backdrop_with_blur(mode, self.glass.blur_mode, Message::BackdropUpdated)
+        } else {
+            let is_translucent = mode.is_translucent();
+            let is_dark = mode.is_dark();
+            let clear_glass = self.glass.blur_mode == BackdropBlurMode::ClearGlass;
+            window::run(dash_id, move |w| {
+                use iced::window::raw_window_handle::RawWindowHandle;
+                let code = if let Ok(handle) = w.window_handle()
+                    && let RawWindowHandle::Win32(win32) = handle.as_raw()
+                {
+                    apply_window_backdrop_hwnd(
+                        win32.hwnd.get(),
+                        is_translucent,
+                        is_dark,
+                        clear_glass,
+                    )
+                } else if is_translucent {
+                    4
+                } else {
+                    0
+                };
+                let status = match code {
+                    1 => BackdropStatus::AcrylicActive,
+                    2 => BackdropStatus::ClearGlassActive,
+                    3 => BackdropStatus::MicaFallback,
+                    4 => BackdropStatus::OpaqueFallback,
+                    _ => BackdropStatus::Disabled,
+                };
+                Message::BackdropUpdated(status)
+            })
+        }
+    }
+
     fn apply_dwm_style_all(&self) -> Task<Message> {
-        let tasks: Vec<Task<Message>> = self
-            .windows
-            .keys()
-            .copied()
-            .map(|id| self.apply_dwm_style(id))
-            .collect();
+        let mut tasks: Vec<Task<Message>> = Vec::new();
+        if self.dashboard_id.is_some() {
+            tasks.push(self.apply_dashboard_backdrop());
+        }
+        if let Some(ai_id) = self.ai_bar_id {
+            tasks.push(self.apply_dwm_style(ai_id));
+        }
         Task::batch(tasks)
+    }
+
+    fn schedule_glass_debounced_save(&mut self) -> Task<Message> {
+        self.glass_save_seq = self.glass_save_seq.wrapping_add(1);
+        let seq = self.glass_save_seq;
+        Task::perform(
+            async move {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                seq
+            },
+            Message::GlassDebouncedSave,
+        )
     }
 
     fn position_ai_bar_near_caret(id: window::Id, pre_anchor: Option<(i32, i32)>) -> Task<Message> {
@@ -1353,8 +1579,23 @@ impl MinKeyApp {
         }
     }
 
-    pub fn theme(&self, _id: window::Id) -> Theme {
-        self.palette().iced_theme()
+    pub fn theme(&self, id: window::Id) -> Theme {
+        match self.windows.get(&id).copied() {
+            Some(WindowKind::AiBar) => self.palette().iced_theme_ai_bar(),
+            _ => self.studio_theme().iced_theme(),
+        }
+    }
+
+    pub fn style(&self, theme: &Theme) -> iced::theme::Style {
+        if matches!(theme, Theme::Custom(c) if c.to_string().starts_with("MinKey AI Bar")) {
+            let p = self.palette();
+            iced::theme::Style {
+                background_color: p.bg_window,
+                text_color: p.text_primary,
+            }
+        } else {
+            self.studio_theme().application_style()
+        }
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
@@ -1362,43 +1603,29 @@ impl MinKeyApp {
         let close_req_sub = window::close_requests().map(Message::WindowCloseRequested);
         let close_done_sub = window::close_events().map(Message::WindowClosed);
 
-        // Filter ONLY relevant KeyPressed shortcuts + FileDropped so normal typing doesn't spam redraws (`BUG-37`).
-        let event_sub = iced::event::listen_with(|ev, status, win_id| match ev {
-            iced::Event::Window(window::Event::FileDropped(path)) => {
-                Some(Message::FileDropped(path))
+        let track_cursor = self.dashboard_id.is_some() && !self.effective_studio_is_lite();
+        let event_sub = if track_cursor {
+            iced::event::listen_with(listen_events_full)
+        } else {
+            iced::event::listen_with(listen_events_lite)
+        };
+
+        // 0% CPU when minimized to tray; 60fps spring animation only during dock hover/expand,
+        // 30fps gentle aurora veil shimmer only while Dashboard is open in non-Lite mode.
+        let ui_timer = if self.dashboard_id.is_some() {
+            if self.dock.is_animating() {
+                time::every(Duration::from_millis(16)).map(|_| Message::UiTick(0.016))
+            } else if !self.effective_studio_is_lite() {
+                time::every(Duration::from_millis(33)).map(|_| Message::UiTick(0.033))
+            } else {
+                Subscription::none()
             }
-            iced::Event::Keyboard(
-                ref kev @ keyboard::Event::KeyPressed {
-                    ref key, modifiers, ..
-                },
-            ) => {
-                let is_relevant = (modifiers.control()
-                    && matches!(
-                        key.as_ref(),
-                        keyboard::Key::Character("k" | "K" | "1" | "2" | "3" | "4" | "5" | "6")
-                    ))
-                    || matches!(
-                        key.as_ref(),
-                        keyboard::Key::Named(
-                            keyboard::key::Named::Escape
-                                | keyboard::key::Named::ArrowUp
-                                | keyboard::key::Named::ArrowDown
-                                | keyboard::key::Named::Enter
-                        ) | keyboard::Key::Character("1" | "2" | "3" | "4")
-                    );
-                if is_relevant {
-                    let consumed = status == iced::event::Status::Captured;
-                    Some(Message::KeyboardShortcut(win_id, kev.clone(), consumed))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        });
+        } else {
+            Subscription::none()
+        };
 
         let update_timer = if self.store.auto_check_updates && self.capture_preview_dir.is_none() {
-            iced::time::every(Duration::from_secs(12 * 3600))
-                .map(|_| Message::CheckUpdatesNow(false))
+            time::every(Duration::from_secs(12 * 3600)).map(|_| Message::CheckUpdatesNow(false))
         } else {
             Subscription::none()
         };
@@ -1408,6 +1635,7 @@ impl MinKeyApp {
             close_req_sub,
             close_done_sub,
             event_sub,
+            ui_timer,
             update_timer,
         ])
     }
@@ -1419,15 +1647,17 @@ impl MinKeyApp {
             /* ---------------- Window Lifecycle ---------------- */
             Message::WindowOpened(id) => {
                 diagnostics::mark_wgpu_boot_succeeded();
-                let mut tasks = vec![self.apply_dwm_style(id)];
+                let mut tasks = Vec::new();
                 match self.windows.get(&id) {
                     Some(WindowKind::AiBar) => {
+                        tasks.push(self.apply_dwm_style(id));
                         if let Some(anchor) = self.ai_bar_anchor {
                             tasks.push(Self::position_ai_bar_near_caret(id, Some(anchor)));
                         }
                         tasks.push(window::gain_focus(id));
                     }
                     Some(WindowKind::Dashboard) => {
+                        tasks.push(self.apply_dashboard_backdrop());
                         tasks.push(window::is_maximized(id).map(Message::WindowMaximizedQueried));
                     }
                     None => {}
@@ -1446,7 +1676,10 @@ impl MinKeyApp {
                     self.dashboard_id = None;
                     self.dashboard_maximized = false;
                     self.command_palette_open = false;
+                    self.glass_panel_open = false;
                     self.update_modal_open = false;
+                    self.dock.set_hovered(false);
+                    self.cursor_norm = [-1.0, -1.0];
                     self.sync_telemetry_flag();
                 }
                 if self.ai_bar_id == Some(id) {
@@ -1570,7 +1803,10 @@ impl MinKeyApp {
                         if self.ai_bar_id == Some(win_id) {
                             return self.close_ai_bar_window_ex(true);
                         }
-                        if self.command_palette_open || self.update_modal_open {
+                        if self.command_palette_open
+                            || self.glass_panel_open
+                            || self.update_modal_open
+                        {
                             return self.update(Message::CloseOverlays);
                         }
                     }
@@ -1639,6 +1875,9 @@ impl MinKeyApp {
             }
             Message::ToggleCommandPalette => {
                 self.command_palette_open = !self.command_palette_open;
+                if self.command_palette_open {
+                    self.glass_panel_open = false;
+                }
                 self.command_query.clear();
                 self.command_selected_idx = 0;
                 if self.command_palette_open {
@@ -1652,7 +1891,9 @@ impl MinKeyApp {
                 Task::none()
             }
             Message::CommandPaletteMove(delta) => {
-                let len = views::overlays::filtered_palette_commands(&self.command_query).len();
+                let len =
+                    views::overlays::filtered_palette_commands(&self.command_query, self.ui_is_vi())
+                        .len();
                 if len > 0 {
                     let next = (self.command_selected_idx as i32 + delta).rem_euclid(len as i32);
                     self.command_selected_idx = next as usize;
@@ -1660,7 +1901,10 @@ impl MinKeyApp {
                 Task::none()
             }
             Message::CommandPaletteConfirm => {
-                let cmds = views::overlays::filtered_palette_commands(&self.command_query);
+                let cmds = views::overlays::filtered_palette_commands(
+                    &self.command_query,
+                    self.ui_is_vi(),
+                );
                 if let Some((_, _, msg)) = cmds.get(self.command_selected_idx).cloned() {
                     return self.update(Message::RunPaletteCommand(Box::new(msg)));
                 }
@@ -1674,6 +1918,7 @@ impl MinKeyApp {
             }
             Message::CloseOverlays => {
                 self.command_palette_open = false;
+                self.glass_panel_open = false;
                 if !self.update_installing {
                     self.update_modal_open = false;
                 }
@@ -2732,7 +2977,27 @@ impl MinKeyApp {
                 close_task
             }
 
-            /* ---------------- Theme, Accent, Performance ---------------- */
+            /* ---------------- Theme, Language, Accent, VisionOS Glass, Floating Dock & Performance ---------------- */
+            Message::BackdropUpdated(status) => {
+                self.backdrop_status = status;
+                Task::none()
+            }
+            Message::ToggleUiLanguage => {
+                self.store.ui_lang_vi = !self.store.ui_lang_vi;
+                self.persist_store();
+                Task::none()
+            }
+            Message::SetThemeMode(mode) => {
+                self.store.ui_theme = theme_mode_to_id(mode).to_string();
+                self.refresh_backdrop();
+                self.sync_hud_prefs();
+                self.persist_store();
+                self.apply_dwm_style_all()
+            }
+            Message::CycleThemeMode => {
+                let next = self.effective_theme_mode().next();
+                self.update(Message::SetThemeMode(next))
+            }
             Message::SetTheme(theme) => {
                 self.store.ui_theme = normalize_ui_theme(&theme);
                 self.windows_uses_light = query_windows_apps_use_light_theme();
@@ -2741,19 +3006,85 @@ impl MinKeyApp {
                 self.persist_store();
                 self.apply_dwm_style_all()
             }
-            Message::ToggleTheme => {
-                let next = match self.store.ui_theme.as_str() {
-                    "dark" => "light",
-                    "light" => "system",
-                    _ => "dark",
-                };
-                self.update(Message::SetTheme(next.to_string()))
-            }
+            Message::ToggleTheme => self.update(Message::CycleThemeMode),
             Message::SetAccent(acc) => {
                 self.store.ui_accent = normalize_ui_accent(acc.as_str());
                 self.refresh_backdrop();
                 self.sync_hud_prefs();
                 self.persist_store();
+                Task::none()
+            }
+            Message::DockHover(hovered) => {
+                self.dock.set_hovered(hovered);
+                Task::none()
+            }
+            Message::ToggleDockPin => {
+                self.dock.toggle_pin();
+                self.store.dock_pinned = self.dock.pinned;
+                self.persist_store();
+                Task::none()
+            }
+            Message::ToggleGlassPanel => {
+                // Appearance & Glass Effects live exclusively inside System Settings
+                self.glass_panel_open = false;
+                self.command_palette_open = false;
+                self.active_tab = NavTab::System;
+                Task::none()
+            }
+            Message::SetGlassPreset(preset) => {
+                self.glass = preset;
+                self.store.glass = PersistedGlassSettings::from_glass_settings(self.glass);
+                self.persist_store();
+                self.apply_dashboard_backdrop()
+            }
+            Message::SetBackdropFrost(val) => {
+                self.glass = self.glass.with_backdrop_frost(val);
+                self.store.glass = PersistedGlassSettings::from_glass_settings(self.glass);
+                self.schedule_glass_debounced_save()
+            }
+            Message::SetMenuExpandedFrost(val) => {
+                self.glass = self.glass.with_menu_expanded_frost(val);
+                self.store.glass = PersistedGlassSettings::from_glass_settings(self.glass);
+                self.schedule_glass_debounced_save()
+            }
+            Message::SetBlurMode(blur_mode) => {
+                self.glass.blur_mode = blur_mode;
+                self.store.glass = PersistedGlassSettings::from_glass_settings(self.glass);
+                self.persist_store();
+                self.apply_dashboard_backdrop()
+            }
+            Message::GlassDebouncedSave(seq) => {
+                if self.glass_save_seq == seq {
+                    self.persist_store();
+                }
+                Task::none()
+            }
+            Message::DashboardCursorMoved(win_id, pos) => {
+                if self.dashboard_id == Some(win_id) {
+                    self.cursor_norm = [
+                        (pos.x / self.dashboard_size.width.max(1.0)).clamp(0.0, 1.0),
+                        (pos.y / self.dashboard_size.height.max(1.0)).clamp(0.0, 1.0),
+                    ];
+                }
+                Task::none()
+            }
+            Message::DashboardCursorLeft(win_id) => {
+                if self.dashboard_id == Some(win_id) {
+                    self.cursor_norm = [-1.0, -1.0];
+                }
+                Task::none()
+            }
+            Message::DashboardResized(win_id, size) => {
+                if self.dashboard_id == Some(win_id) {
+                    self.dashboard_size = size;
+                }
+                Task::none()
+            }
+            Message::UiTick(dt) => {
+                self.dock.tick(dt);
+                if !self.effective_studio_is_lite() {
+                    self.shader_phase += dt;
+                }
                 Task::none()
             }
             Message::SetPerformanceMode(mode) => {
@@ -3030,6 +3361,12 @@ impl MinKeyApp {
                             prof.ai.has_api_key = has_api_key(&prof.ai.provider);
                         }
                         self.store = parsed;
+                        self.glass = self.store.glass.to_glass_settings();
+                        self.dock = if self.store.dock_pinned {
+                            FloatingDockState::pinned_expanded()
+                        } else {
+                            FloatingDockState::compact_minimal()
+                        };
                         let active = self.store.active_profile().clone();
                         self.shared.update_engine_config(active.engine);
                         self.shared.update_platform_settings(active.platform);
@@ -3471,8 +3808,8 @@ impl MinKeyApp {
                 };
                 match self.capture_step {
                     0 => {
-                        self.store.ui_theme = "dark".to_string();
-                        self.store.ui_accent = "sapphire".to_string();
+                        self.store.ui_theme = "vision_glass".to_string();
+                        self.store.ui_accent = "indigo".to_string();
                         self.store.active_profile_mut().engine.input_method = InputMethod::Telex;
                         self.store.active_profile_mut().engine.charset = Charset::Unicode;
                         self.store
@@ -3493,7 +3830,7 @@ impl MinKeyApp {
                         self.last_latency_us = 14;
                         self.capture_step = 1;
                         Task::batch([
-                            self.apply_dwm_style(dash_id),
+                            self.apply_dashboard_backdrop(),
                             Task::perform(
                                 async { tokio::time::sleep(Duration::from_millis(350)).await },
                                 |()| Message::CapturePreviewTick,
@@ -3503,16 +3840,16 @@ impl MinKeyApp {
                     1 => {
                         self.capture_step = 2;
                         window::screenshot(dash_id).map(|s| {
-                            Message::CapturePreviewSaved("liquid_glass_dark.png".to_string(), s)
+                            Message::CapturePreviewSaved("vision_glass_dark.png".to_string(), s)
                         })
                     }
                     2 => {
-                        self.store.ui_theme = "light".to_string();
+                        self.store.ui_theme = "vision_glass_light".to_string();
                         self.refresh_backdrop();
                         self.active_tab = NavTab::Control;
                         self.capture_step = 3;
                         Task::batch([
-                            self.apply_dwm_style(dash_id),
+                            self.apply_dashboard_backdrop(),
                             Task::perform(
                                 async { tokio::time::sleep(Duration::from_millis(350)).await },
                                 |()| Message::CapturePreviewTick,
@@ -3522,17 +3859,17 @@ impl MinKeyApp {
                     3 => {
                         self.capture_step = 4;
                         window::screenshot(dash_id).map(|s| {
-                            Message::CapturePreviewSaved("liquid_glass_light.png".to_string(), s)
+                            Message::CapturePreviewSaved("vision_glass_light.png".to_string(), s)
                         })
                     }
                     4 => {
-                        self.store.ui_theme = "dark".to_string();
+                        self.store.ui_theme = "vision_glass".to_string();
                         self.refresh_backdrop();
                         self.active_tab = NavTab::System;
                         self.system_sub_tab = SystemSubTab::PerformanceTheme;
                         self.capture_step = 5;
                         Task::batch([
-                            self.apply_dwm_style(dash_id),
+                            self.apply_dashboard_backdrop(),
                             Task::perform(
                                 async { tokio::time::sleep(Duration::from_millis(350)).await },
                                 |()| Message::CapturePreviewTick,
@@ -3542,7 +3879,7 @@ impl MinKeyApp {
                     5 => {
                         self.capture_step = 6;
                         window::screenshot(dash_id).map(|s| {
-                            Message::CapturePreviewSaved("liquid_glass_system.png".to_string(), s)
+                            Message::CapturePreviewSaved("vision_glass_system.png".to_string(), s)
                         })
                     }
                     _ => self.update(Message::QuitApp),
@@ -3564,8 +3901,11 @@ impl MinKeyApp {
 
     fn close_dashboard_window(&mut self) -> Task<Message> {
         self.command_palette_open = false;
+        self.glass_panel_open = false;
         self.update_modal_open = false;
         self.dashboard_maximized = false;
+        self.dock.set_hovered(false);
+        self.cursor_norm = [-1.0, -1.0];
         if let Some(id) = self.dashboard_id.take() {
             self.windows.remove(&id);
             self.sync_telemetry_flag();
@@ -3689,159 +4029,65 @@ impl MinKeyApp {
     }
 
     fn view_dashboard(&self, id: window::Id, p: PaletteTokens) -> Element<'_, Message> {
-        let perf_icon = if self.is_lite() {
-            IconKind::Feather
+        let t = p.to_studio_theme();
+        let is_vi = self.ui_is_vi();
+
+        // 1. MinDesign v3.2 Borderless Spatial Floating Header (Brand · Ctrl+K · Mode / VI-EN UI / Win controls)
+        let subtitle = if self.render_lite() {
+            "Lite CPU · 0 MB VRAM"
+        } else if is_vi {
+            "Royal Iris · Tối giản Tập trung"
         } else {
-            IconKind::Sparkles
+            "Royal Iris · Ultra-Minimal Focus"
         };
+        let header = spatial_header(TitlebarProps {
+            theme: t,
+            subtitle,
+            version: concat!("v", env!("CARGO_PKG_VERSION")),
+            is_vi,
+            on_toggle_mode: None,
+            on_toggle_lang: Message::ToggleUiLanguage,
+            on_open_palette: Some(Message::ToggleCommandPalette),
+            on_minimize: Some(Message::MinimizeWindow(id)),
+            on_maximize: Some(Message::ToggleMaximizeWindow(id)),
+            on_close: Some(Message::CloseDashboardToTray),
+            on_drag: Some(Message::DragWindow(id)),
+        });
 
-        // 1. Clean Floating Left Frosted Glass Rail
-        let left_rail = glass_nav_rail(
-            p,
-            &NavTab::RAIL_PRIMARY,
-            NavTab::RAIL_BOTTOM,
-            self.active_tab,
-            Message::SelectTab,
-            Message::DragWindow(id),
+        // 2. Slim Collapsed Left Hover-Expand Pill Dock (`compact_minimal`: 60px -> 208px high-frost Z-overlay)
+        let dock_items: Vec<DockItem<'_, Message>> = NavTab::ALL
+            .iter()
+            .map(|&tab| {
+                let accent = match tab {
+                    NavTab::Control => t.accent_from,
+                    NavTab::Engine => p.feat_cyan,
+                    NavTab::Apps => p.feat_violet,
+                    NavTab::Snippets => p.feat_emerald,
+                    NavTab::Ai => p.feat_amber,
+                    NavTab::System => t.accent_to,
+                };
+                DockItem {
+                    label: tab.label_for(is_vi),
+                    sublabel: Some(tab.sublabel_for(is_vi)),
+                    monogram: tab.monogram_for(is_vi),
+                    accent,
+                    active: self.active_tab == tab,
+                    on_press: Message::SelectTab(tab),
+                }
+            })
+            .collect();
+
+        let left_dock = left_floating_dock(
+            t,
+            self.dock,
+            dock_items,
+            is_vi,
+            Message::DockHover(true),
+            Message::DockHover(false),
+            Message::ToggleDockPin,
         );
 
-        // 2. Whisper-quiet minimal top-right window strip (full-height drag zone — `BUG-17`, toast moved to floating overlay — `BUG-19`)
-        let mut top_controls = row![
-            mouse_area(
-                container(space::horizontal())
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-            )
-            .on_press(Message::DragWindow(id)),
-        ]
-        .spacing(3)
-        .align_y(Alignment::Center)
-        .height(Length::Fill);
-
-        if let Some(upd) = &self.available_update {
-            top_controls = top_controls.push(
-                button(status_pill(
-                    p,
-                    PillTone::Ok,
-                    format!("↑ v{}", upd.latest_version),
-                ))
-                .padding(0)
-                .on_press(Message::OpenUpdateModal)
-                .style(ghost_button_style(p, 999.0)),
-            );
-        }
-
-        let subtle_icon_color = p.text_muted;
-        let perf_tip = match self.store.performance_mode.as_str() {
-            "lite" => "Hiệu năng: Siêu nhẹ CPU (Nhấn để đổi)",
-            "quality" => "Hiệu năng: Đẹp đầy đủ GPU (Nhấn để đổi)",
-            _ => "Hiệu năng: Tự động (Nhấn để đổi)",
-        };
-        let perf_btn = tip(
-            button(icon(
-                perf_icon,
-                13.5,
-                if self.is_lite() { p.ok } else { subtle_icon_color },
-            ))
-            .padding(Padding::from([5, 6]))
-            .on_press(Message::CyclePerformanceMode)
-            .style(ghost_button_style(p, 8.0)),
-            perf_tip,
-            p,
-        );
-
-        let hook_btn = tip(
-            button(icon(IconKind::Refresh, 13.0, subtle_icon_color))
-                .padding(Padding::from([5, 6]))
-                .on_press(Message::ReinstallHook)
-                .style(ghost_button_style(p, 8.0)),
-            "Làm mới Keyboard Hook (Khắc phục kẹt phím)",
-            p,
-        );
-
-        let cmd_btn = tip(
-            button(icon(IconKind::Search, 13.5, subtle_icon_color))
-                .padding(Padding::from([5, 6]))
-                .on_press(Message::ToggleCommandPalette)
-                .style(ghost_button_style(p, 8.0)),
-            "Bảng lệnh nhanh (Ctrl+K)",
-            p,
-        );
-
-        let (theme_icon, theme_tip) = match self.store.ui_theme.as_str() {
-            "light" => (IconKind::Sun, "Giao diện: Sáng (Nhấn chuyển Theo Windows)"),
-            "system" => (IconKind::Monitor, "Giao diện: Theo Windows (Nhấn chuyển Tối)"),
-            _ => (IconKind::Moon, "Giao diện: Tối (Nhấn chuyển Sáng)"),
-        };
-        let theme_btn = tip(
-            button(icon(theme_icon, 14.0, subtle_icon_color))
-                .padding(Padding::from([5, 6]))
-                .on_press(Message::ToggleTheme)
-                .style(ghost_button_style(p, 8.0)),
-            theme_tip,
-            p,
-        );
-
-        let win_icon_color = if p.is_dark {
-            p.text_secondary
-        } else {
-            p.text_primary
-        };
-        let min_btn = tip(
-            button(icon(IconKind::Minimize, 12.5, win_icon_color))
-                .padding(Padding::from([5, 7]))
-                .on_press(Message::MinimizeWindow(id))
-                .style(ghost_button_style(p, 8.0)),
-            "Thu nhỏ",
-            p,
-        );
-
-        let max_btn = tip(
-            button(icon(
-                if self.dashboard_maximized {
-                    IconKind::Restore
-                } else {
-                    IconKind::Maximize
-                },
-                12.0,
-                win_icon_color,
-            ))
-            .padding(Padding::from([5, 7]))
-            .on_press(Message::ToggleMaximizeWindow(id))
-            .style(ghost_button_style(p, 8.0)),
-            if self.dashboard_maximized {
-                "Khôi phục kích thước"
-            } else {
-                "Phóng to"
-            },
-            p,
-        );
-
-        let close_btn = tip(
-            button(icon(IconKind::Close, 13.0, win_icon_color))
-                .padding(Padding::from([5, 7]))
-                .on_press(Message::CloseDashboardToTray)
-                .style(close_window_button_style(p)),
-            "Ẩn xuống khay hệ thống",
-            p,
-        );
-
-        top_controls = top_controls
-            .push(perf_btn)
-            .push(hook_btn)
-            .push(cmd_btn)
-            .push(theme_btn)
-            .push(space::horizontal().width(Length::Fixed(4.0)))
-            .push(min_btn)
-            .push(max_btn)
-            .push(close_btn);
-
-        let top_strip = container(top_controls)
-            .width(Length::Fill)
-            .height(Length::Fixed(30.0))
-            .align_y(Alignment::Center);
-
-        // 3. Main Tab Page Stage
+        // 3. Main Tab Page Stage (Option 2 Ultra-Minimal Focus on Control; harmonized frosted glass on secondary pages)
         let page: Element<'_, Message> = match self.active_tab {
             NavTab::Control => views::control_view::view(self, p),
             NavTab::Engine => views::engine_view::view(self, p),
@@ -3851,66 +4097,106 @@ impl MinKeyApp {
             NavTab::System => views::system_view::view(self, p),
         };
 
-        let right_stage = column![
-            top_strip,
-            container(page).width(Length::Fill).height(Length::Fill),
-        ]
-        .spacing(12)
-        .width(Length::Fill)
-        .height(Length::Fill);
-
-        // 4. Atmospheric Liquid Glass Backdrop + Floating Foreground
-        let foreground = container(
-            row![left_rail, right_stage]
-                .spacing(20)
-                .width(Length::Fill)
-                .height(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .padding(Padding::from([18, 20]))
-        .style(move |_| container::Style {
-            background: None,
-            text_color: Some(p.text_primary),
-            border: Border {
-                color: p.border_glass,
-                width: 1.0,
-                radius: 0.0.into(),
-            },
-            ..container::Style::default()
+        // 4. Clean Bottom Floating Dock (Theme, Shared Moods & Glass live inside System Settings)
+        let bottom_dock = self.available_update.as_ref().map(|upd| {
+            let upd_row = row![button(status_pill(
+                p,
+                PillTone::Ok,
+                format!("↑ v{}", upd.latest_version),
+            ))
+            .padding(0)
+            .style(ghost_btn_style(t, false, 999.0))
+            .on_press(Message::OpenUpdateModal)]
+            .align_y(Alignment::Center);
+            bottom_action_dock(t, upd_row)
         });
 
-        let mut layers: Vec<Element<'_, Message>> = Vec::with_capacity(4);
-        if !p.is_lite {
-            layers.push(
-                iced_image(self.backdrop_handle.clone())
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .content_fit(iced::ContentFit::Cover)
-                    .filter_method(iced_image::FilterMethod::Linear)
-                    .into(),
-            );
-        }
-        layers.push(foreground.into());
-
-        if let Some((tone, msg)) = &self.toast
-            && !self.command_palette_open
-            && !self.update_modal_open
-        {
-            layers.push(views::overlays::floating_toast_overlay(*tone, msg, p));
-        }
-
-        if self.command_palette_open {
-            layers.push(views::overlays::command_palette_modal(self, p));
+        // 5. Elevated Modal / Toast Layer (Z3)
+        let modal_overlay = if self.command_palette_open {
+            Some(views::overlays::command_palette_modal(self, p))
         } else if self.update_modal_open {
-            layers.push(views::overlays::update_modal(self, p));
-        }
+            Some(views::overlays::update_modal(self, p))
+        } else {
+            self.toast
+                .as_ref()
+                .map(|(tone, msg)| views::overlays::floating_toast_overlay(*tone, msg, p))
+        };
 
-        stack(layers)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        // 6. Compose 4-Layer VisionOS Spatial Shell
+        spatial_shell(SpatialShellProps {
+            theme: t,
+            time_sec: self.shader_phase,
+            cursor_norm: self.cursor_norm,
+            dock_state: self.dock,
+            header,
+            left_dock,
+            main_content: page,
+            bottom_dock,
+            modal_overlay,
+        })
     }
+}
+
+/* ============================================================================
+   Filtered Iced Event Listeners (Zero Wasted Events in Lite / Tray Mode)
+   ============================================================================ */
+
+fn map_shared_event(ev: Event, status: iced::event::Status, win_id: window::Id) -> Option<Message> {
+    match ev {
+        Event::Window(window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),
+        Event::Window(window::Event::Resized(size)) => {
+            Some(Message::DashboardResized(win_id, size))
+        }
+        Event::Keyboard(
+            ref kev @ keyboard::Event::KeyPressed {
+                ref key, modifiers, ..
+            },
+        ) => {
+            let is_relevant = (modifiers.control()
+                && matches!(
+                    key.as_ref(),
+                    keyboard::Key::Character("k" | "K" | "1" | "2" | "3" | "4" | "5" | "6")
+                ))
+                || matches!(
+                    key.as_ref(),
+                    keyboard::Key::Named(
+                        keyboard::key::Named::Escape
+                            | keyboard::key::Named::ArrowUp
+                            | keyboard::key::Named::ArrowDown
+                            | keyboard::key::Named::Enter
+                    ) | keyboard::Key::Character("1" | "2" | "3" | "4")
+                );
+            if is_relevant {
+                let consumed = status == iced::event::Status::Captured;
+                Some(Message::KeyboardShortcut(win_id, kev.clone(), consumed))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn listen_events_full(
+    ev: Event,
+    status: iced::event::Status,
+    win_id: window::Id,
+) -> Option<Message> {
+    match ev {
+        Event::Mouse(mouse::Event::CursorMoved { position }) => {
+            Some(Message::DashboardCursorMoved(win_id, position))
+        }
+        Event::Mouse(mouse::Event::CursorLeft) => Some(Message::DashboardCursorLeft(win_id)),
+        other => map_shared_event(other, status, win_id),
+    }
+}
+
+fn listen_events_lite(
+    ev: Event,
+    status: iced::event::Status,
+    win_id: window::Id,
+) -> Option<Message> {
+    map_shared_event(ev, status, win_id)
 }
 
 /* ============================================================================
@@ -4242,8 +4528,67 @@ mod tests {
         let p = PaletteTokens::build(true, AccentId::Sapphire, should_render_lite(false, true));
         assert!(p.is_lite);
         assert_eq!(p.card_shadow().blur_radius, 0.0);
-        assert_eq!(p.rail_shadow().blur_radius, 0.0);
         assert_eq!(p.popover_shadow().blur_radius, 0.0);
+
+        // Verify VisionOS v3.1 5-mode & software-renderer fallback safety
+        for mode in ThemeMode::ALL {
+            let gpu_p = PaletteTokens::build_v3(
+                mode,
+                AccentId::Indigo,
+                false,
+                if mode.is_translucent() {
+                    BackdropStatus::AcrylicActive
+                } else {
+                    BackdropStatus::Disabled
+                },
+                GlassSettings::balanced(),
+            );
+            let studio = gpu_p.to_studio_theme();
+            assert_eq!(studio.is_dark, mode.is_dark());
+            assert_eq!(studio.is_lite, mode.is_lite());
+
+            // In tiny-skia CPU fallback (`force_lite = true`), never claim translucent/GPU shader active
+            let cpu_p = PaletteTokens::build_v3(
+                mode,
+                AccentId::Indigo,
+                true,
+                BackdropStatus::AcrylicActive,
+                GlassSettings::clear(),
+            );
+            let cpu_studio = cpu_p.to_studio_theme();
+            assert!(cpu_studio.is_lite);
+            assert!(!cpu_studio.backdrop_active);
+            assert_ne!(
+                cpu_studio.application_style().background_color,
+                iced::Color::TRANSPARENT
+            );
+        }
+
+        let preset = LayoutPreset::default_for_app(AppId::MinKey);
+        assert_eq!(preset, LayoutPreset::UltraMinimalFocus);
+
+        let mut dock = FloatingDockState::compact_minimal();
+        assert!(!dock.pinned);
+        assert_eq!(dock.width, 60.0);
+        dock.set_hovered(true);
+        for _ in 0..45 {
+            dock.tick(0.016);
+        }
+        assert!(dock.width > 190.0);
+
+        // Verify Royal Iris default & all Shared Moods resolve cleanly across ThemeModes
+        assert_eq!(AccentId::Indigo.to_mood(), None);
+        for acc in AccentId::ALL {
+            let p_dark = PaletteTokens::build_v3(
+                ThemeMode::VisionGlass,
+                acc,
+                false,
+                BackdropStatus::AcrylicActive,
+                GlassSettings::balanced(),
+            );
+            let st = p_dark.to_studio_theme();
+            assert_eq!(st.palette.mood, acc.to_mood());
+        }
     }
 
     #[test]

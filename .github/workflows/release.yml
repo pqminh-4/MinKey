@@ -150,24 +150,12 @@ jobs:
           $notesTemplate = @'
           ## MinKey v__VERSION__ (by Quốc Minh)
 
-          - **Khắc phục triệt để 100% lỗi rò rỉ ký tự cuối khi chuyển app / chuyển tab / click chuột (`v0.6.2` Hotfix)**:
-            - **Sửa lỗi `winit` ghi đè `RegisterRawInputDevices` làm mất toàn bộ reset click chuột**: Tách cơ chế bắt click chuột sang luồng `WH_MOUSE_LL` không khóa riêng biệt (`~50 ns` trên `WM_MOUSEMOVE`, 0 khựng chuột), hỗ trợ đầy đủ chuột, Precision Touchpad, cảm ứng và nút phụ; tự động thu hồi lại Raw Input Keyboard Watchdog (`0x01/0x06`) sau khi `iced`/`winit` khởi tạo.
-            - **Gộp rào chắn ngữ cảnh vào 1 Critical Section nguyên tử duy nhất trong `MutableCore`**: Triệt tiêu hoàn toàn race condition TOCTOU giữa `minkey-app-watcher` và `WH_KEYBOARD_LL`, đồng bộ đồng thời `(fg_hwnd, hwndFocus, hwndCaret, click_seq)` và tự hết hạn từ treo sau 8 giây không gõ.
-            - **Nhận diện chuyển tab / khung chat / ô nhập cùng `HWND` (Chrome, Edge, Zalo, Electron, VS Code, Win11 Notepad)**: Lọc vai trò MSAA trên luồng nền kèm chốt `input_key_seq` giúp xóa sạch từ cũ khi đổi ô nhập mà không làm gián đoạn gợi ý IntelliSense/Omnibox và không xóa nhầm chữ mới gõ.
-          - **Nâng cấp Lõi Gõ Tiếng Việt & Tiện ích IME (`v0.6.0`+)**:
-            - **Phím `Esc` khôi phục từ gốc & `Backspace` hoàn tác gõ tắt 1 nhịp**: Trả tức thì về từ tiếng Anh gốc khi gõ nhầm và hoàn tác snippet vừa bung ngay bằng Backspace.
-            - **Bảo vệ URL / Email / Biến Code & Từ điển ngoại lệ cá nhân**: Tự động giữ nguyên `.vn`, email, `snake_case` và cho phép thêm từ điển Tiếng Anh / Tiếng Việt tuỳ chỉnh + **Tự viết hoa đầu câu** (`Auto-Capitalize`).
-            - **Chuyển mã nhanh Clipboard toàn cục (`Ctrl+Shift+F6`) & Tự nhận diện bảng mã (`detect_charset`)**: Tự phân biệt Unicode, VNI Windows, TCVN3 (ABC), CP1258; hỗ trợ kéo-thả tệp `.txt` UniKey (UTF-8 & UTF-16) và biến động `{{weekday}}`.
-            - **System Tray mở rộng + Dark Mode menu Windows 11**: Đổi nhanh Kiểu gõ, Bảng mã, Quy tắc đặt dấu, Hồ sơ, Gõ tắt, Quy tắc ứng dụng đang mở và Kiểm tra cập nhật trực tiếp từ khay hệ thống.
-          - **Trải nghiệm AI Pro, Giao diện & Hệ thống Windows 11**:
-            - **AI Command Bar Streaming thời gian thực**: Hiển thị chữ chảy trực tiếp cho Gemini / OpenAI / Ollama, hỗ trợ Huỷ/Thử lại, Lịch sử 10 lần gần nhất, Preset tuỳ chỉnh, lưu cấu hình riêng từng Provider và tự quét model Ollama cục bộ (`/api/tags`).
-            - **Giao diện Theo Windows (`System` Theme) & Chuẩn tương phản WCAG AA**: Tự đồng bộ Sáng/Tối theo Windows 11, ô nhập đa dòng (`text_editor`), toàn bộ 7 provider trên AI Bar và Floating Toast không che nút cửa sổ.
-            - **Smart Per-App nâng cao & Caret UI Automation**: Nhận diện chính xác ứng dụng UWP (`ApplicationFrameHost`), chọn `.exe`, ghi đè Bảng mã / Kiểu gõ / Gõ tắt riêng từng ứng dụng và định vị con trỏ qua UI Automation (`IUIAutomationTextPattern2`) cho VS Code / Win11 Notepad / Discord.
-            - **Portable Local Config, Thống kê & Nhật ký Chẩn đoán**: Tùy chọn lưu cấu hình cạnh `.exe` cho bản Portable, thống kê gõ phím, trình xem & xuất báo cáo chẩn đoán kèm tự động fallback `wgpu` → `tiny-skia` an toàn.
-          - **Bảo mật & Đóng gói 64-bit chuẩn Production**:
-            - Siết chặt xác thực OTA **Ed25519** (ràng buộc đồng thời `version` & tên tệp chuẩn, chặn redirect ra ngoài kho lưu trữ chính chủ, hỗ trợ nâng quyền UAC từ Standard User & manifest `windows-x86_64-portable`).
-            - Hạ quyền bắt buộc xuống **Standard User** (COM `IShellWindows` + `CreateProcessWithTokenW` tách môi trường sạch) cho trình duyệt, Terminal OAuth và tiến trình AI CLI khi MinKey chạy quyền Administrator.
-            - Bộ cài đặt NSIS **64-bit chuẩn (`SetRegView 64` + `SetShellVarContext all`)**, tôn trọng bảo mật Clipboard của trình quản lý mật khẩu và kiểm thử cài đặt/gỡ cài đặt tự động trên CI.
+          - **Giao diện MinDesign v3.2 — VisionOS Ultra-Minimal Focus & Kính mờ xuyên thấu Windows 11**:
+            - **Nền kính xuyên thấu Windows 11 DWM (`Win11 Acrylic` & `ClearGlass 0-Blur`)**: Mặc định chế độ `VisionGlass` rộng mở, hỗ trợ đủ 5 chế độ hiển thị (`VisionGlass`, `VisionGlassLight`, `ObsidianAurora`, `LuminousPearl`, `OpticalLite`) cùng 6 sắc thái Shared Moods.
+            - **Bố cục Ultra-Minimal Focus tinh gọn**: Dynamic Island hiển thị trạng thái bộ gõ & độ trễ theo thời gian thực, công tắc chuyển **V / E** pha lê nổi khối trung tâm, thanh gõ thử tức thì và lối tắt nhanh AI Command Bar.
+            - **Left Hover-Expand Floating Pill Dock**: Thu gọn gọn gàng `60px`, tự động mở rộng nền kính mờ dày sắc nét (`~92%`) khi rê chuột mà không làm nhảy bố cục nội dung.
+            - **Màn hình chính sạch tuyệt đối**: Toàn bộ mục đổi chế độ giao diện, màu nhấn Shared Moods và thanh trượt chỉnh độ mờ kính (`GlassSettings`) được gom gọn vào tab **Hệ thống (Settings)**.
+            - **Bảo toàn 100% lõi gõ Tiếng Việt & hiệu năng**: Giữ nguyên động cơ `WH_KEYBOARD_LL` + `WH_MOUSE_LL` chống rò rỉ ký tự cuối, AI Command Bar streaming, Smart Per-App, nhánh CPU `tiny-skia` 0 MB VRAM và bộ tự động cập nhật ký số **Ed25519**.
           '@
           $notes = $notesTemplate.Replace('__VERSION__', $ver)
 

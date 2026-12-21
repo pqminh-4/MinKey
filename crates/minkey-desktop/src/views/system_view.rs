@@ -1,10 +1,13 @@
 use iced::widget::{
-    button, column, container, pick_list, row, scrollable, space, text, text_editor, text_input,
-    toggler,
+    button, column, container, pick_list, row, scrollable, slider, space, text, text_editor,
+    text_input, toggler,
 };
 use iced::{Alignment, Background, Border, Element, Length, Padding};
+use minstudio_ui::theme::{ghost_btn_style, glass_slider_style};
+use minstudio_ui::{BackdropBlurMode, GlassSettings, ThemeMode};
 
 use crate::app::{CaseOpt, CharsetOpt, Message, MinKeyApp, SystemSubTab, input_method_vn_name};
+use crate::config_store::theme_mode_to_id;
 use crate::diagnostics;
 use crate::icons::{IconKind, icon};
 use crate::theme::{
@@ -20,9 +23,10 @@ use crate::widgets::bento::{
 use crate::widgets::liquid_orb::brand_emblem;
 
 pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
+    let sub_items = SystemSubTab::items_for(app.ui_is_vi());
     let sub_bar = segmented_bar(
         p,
-        &SystemSubTab::ITEMS,
+        sub_items,
         app.system_sub_tab,
         Message::SelectSystemSubTab,
         true,
@@ -177,48 +181,110 @@ fn view_perf_theme<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Mess
         ));
     }
 
-    // 2. Theme Mode (Dark / Light / System Windows 11 — `FEAT-09`) & 5 Accent Swatches
-    let theme_mode = app.store.ui_theme.as_str();
-    let win_theme_sub = if app.windows_uses_light {
-        "Tự đổi theo Windows (hiện tại: Sáng)"
+    // 2. Theme Mode (5 MinDesign v3.2 Modes + Auto Windows) & Royal Iris + Shared Moods
+    let is_vi = app.ui_is_vi();
+    let studio = p.to_studio_theme();
+    let stored_theme = app.store.ui_theme.as_str();
+    let is_system_theme = stored_theme == "system";
+    let win_theme_sub = if is_vi {
+        if app.windows_uses_light {
+            "Tự theo Windows (hiện: Vision Light)"
+        } else {
+            "Tự theo Windows (hiện: Vision Dark)"
+        }
+    } else if app.windows_uses_light {
+        "Follow Windows (current: Vision Light)"
     } else {
-        "Tự đổi theo Windows (hiện tại: Tối)"
+        "Follow Windows (current: Vision Dark)"
     };
+    let backdrop_tone = if app.backdrop_status.is_translucent_active() {
+        PillTone::Ok
+    } else if matches!(app.backdrop_status, minstudio_ui::BackdropStatus::OpaqueFallback) {
+        PillTone::Warn
+    } else {
+        PillTone::Neutral
+    };
+    let preset_badge_label = if is_vi {
+        app.layout_preset.label_vi()
+    } else {
+        app.layout_preset.label_en()
+    };
+
     let theme_card = bento_card(
         p,
         column![
-            text("Giao diện & Bảng màu chủ đạo")
+            row![
+                text(if is_vi {
+                    "Giao diện 5 chế độ vật liệu kính & Màu chủ đạo"
+                } else {
+                    "5 VisionOS Glass Modes & Signature Moods"
+                })
                 .size(13.5)
                 .font(semibold_font())
                 .color(p.text_primary),
+                space::horizontal(),
+                status_pill(p, PillTone::Accent, preset_badge_label),
+                status_pill(p, backdrop_tone, app.backdrop_status.label()),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
             row![
                 theme_mode_card(
                     p,
-                    IconKind::Moon,
-                    "Tối · Cobalt",
-                    "Kính mờ sapphire sâu, êm mắt ban đêm",
-                    theme_mode == "dark",
-                    "dark",
+                    IconKind::Sparkles,
+                    "Vision Glass (Tối)",
+                    "Kính mờ xuyên thấu DWM Acrylic mặc định",
+                    !is_system_theme && stored_theme == theme_mode_to_id(ThemeMode::VisionGlass),
+                    theme_mode_to_id(ThemeMode::VisionGlass),
                 ),
                 theme_mode_card(
                     p,
                     IconKind::Sun,
-                    "Sáng · Glacial",
-                    "Kính mờ sương băng trong trẻo ban ngày",
-                    theme_mode == "light",
-                    "light",
+                    "Vision Glass (Sáng)",
+                    "Kính mờ sương trắng xuyên thấu ban ngày",
+                    !is_system_theme
+                        && stored_theme == theme_mode_to_id(ThemeMode::VisionGlassLight),
+                    theme_mode_to_id(ThemeMode::VisionGlassLight),
                 ),
                 theme_mode_card(
                     p,
                     IconKind::Monitor,
                     "Theo Windows",
                     win_theme_sub,
-                    theme_mode == "system",
+                    is_system_theme,
                     "system",
                 ),
             ]
             .spacing(8),
-            text("Màu nhấn (đồng bộ tức thì cả Bảng điều khiển, AI Bar & Floating Caret HUD)")
+            row![
+                theme_mode_card(
+                    p,
+                    IconKind::Moon,
+                    "Obsidian Aurora",
+                    "Cực quang tối đặc, chiều sâu tương phản cao",
+                    !is_system_theme
+                        && stored_theme == theme_mode_to_id(ThemeMode::ObsidianAurora),
+                    theme_mode_to_id(ThemeMode::ObsidianAurora),
+                ),
+                theme_mode_card(
+                    p,
+                    IconKind::Sun,
+                    "Luminous Pearl",
+                    "Ngọc trai sáng đặc thanh lịch ban ngày",
+                    !is_system_theme && stored_theme == theme_mode_to_id(ThemeMode::LuminousPearl),
+                    theme_mode_to_id(ThemeMode::LuminousPearl),
+                ),
+                theme_mode_card(
+                    p,
+                    IconKind::Feather,
+                    "Optical Lite",
+                    "Sắc nét không shader, siêu tiết kiệm pin",
+                    !is_system_theme && stored_theme == theme_mode_to_id(ThemeMode::OpticalLite),
+                    theme_mode_to_id(ThemeMode::OpticalLite),
+                ),
+            ]
+            .spacing(8),
+            text("Màu nhấn Signature (Royal Iris #6366F1 → #22D3EE) & Shared Moods (đồng bộ Dashboard, AI Bar & Caret HUD)")
                 .size(11.5)
                 .color(p.text_secondary),
             accent_swatches_row(app, p),
@@ -227,15 +293,183 @@ fn view_perf_theme<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Mess
     )
     .width(Length::Fill);
 
-    column![bento_card(p, perf_col).width(Length::Fill), theme_card]
-        .spacing(12)
-        .padding(Padding {
-            top: 0.0,
-            right: 4.0,
-            bottom: 8.0,
-            left: 0.0,
-        })
-        .into()
+    // 3. Cài đặt Kính mờ (Glass Clarity & Menu Frost — MinDesign v3.1)
+    let frost_pct = (app.glass.backdrop_frost * 100.0).round() as u32;
+    let menu_pct = (app.glass.menu_expanded_frost * 100.0).round() as u32;
+    let clear_preset = GlassSettings::clear();
+    let balanced_preset = GlassSettings::balanced();
+    let frosted_preset = GlassSettings::frosted();
+
+    let is_clear = (app.glass.backdrop_frost - clear_preset.backdrop_frost).abs() < 0.03
+        && app.glass.blur_mode == clear_preset.blur_mode;
+    let is_balanced = (app.glass.backdrop_frost - balanced_preset.backdrop_frost).abs() < 0.03
+        && app.glass.blur_mode == balanced_preset.blur_mode;
+    let is_frosted = (app.glass.backdrop_frost - frosted_preset.backdrop_frost).abs() < 0.03
+        && app.glass.blur_mode == frosted_preset.blur_mode;
+
+    let mut glass_col = column![
+        row![
+            icon(IconKind::Sliders, 15.0, p.accent_text),
+            text(if is_vi {
+                "Cài đặt Kính mờ (Glass Clarity & Menu Frost)"
+            } else {
+                "Glass Clarity & Expanded Dock Frost"
+            })
+            .size(13.5)
+            .font(semibold_font())
+            .color(p.text_primary),
+            space::horizontal(),
+            status_pill(p, backdrop_tone, app.backdrop_status.label()),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+        row![
+            button(
+                text(if is_vi { "Siêu trong" } else { "Ultra Clear" })
+                    .size(12.0)
+                    .font(semibold_font())
+            )
+            .padding(Padding::from([6, 14]))
+            .style(ghost_btn_style(studio, is_clear, 999.0))
+            .on_press(Message::SetGlassPreset(clear_preset)),
+            button(
+                text(if is_vi { "Cân bằng" } else { "Balanced" })
+                    .size(12.0)
+                    .font(semibold_font())
+            )
+            .padding(Padding::from([6, 14]))
+            .style(ghost_btn_style(studio, is_balanced, 999.0))
+            .on_press(Message::SetGlassPreset(balanced_preset)),
+            button(
+                text(if is_vi { "Mờ sâu" } else { "Deep Frost" })
+                    .size(12.0)
+                    .font(semibold_font())
+            )
+            .padding(Padding::from([6, 14]))
+            .style(ghost_btn_style(studio, is_frosted, 999.0))
+            .on_press(Message::SetGlassPreset(frosted_preset)),
+            space::horizontal(),
+            button(
+                text(if is_vi {
+                    BackdropBlurMode::Win11Acrylic.label_vi()
+                } else {
+                    BackdropBlurMode::Win11Acrylic.label_en()
+                })
+                .size(11.5)
+                .font(semibold_font())
+            )
+            .padding(Padding::from([6, 12]))
+            .style(ghost_btn_style(
+                studio,
+                app.glass.blur_mode == BackdropBlurMode::Win11Acrylic,
+                999.0,
+            ))
+            .on_press(Message::SetBlurMode(BackdropBlurMode::Win11Acrylic)),
+            button(
+                text(if is_vi {
+                    BackdropBlurMode::ClearGlass.label_vi()
+                } else {
+                    BackdropBlurMode::ClearGlass.label_en()
+                })
+                .size(11.5)
+                .font(semibold_font())
+            )
+            .padding(Padding::from([6, 12]))
+            .style(ghost_btn_style(
+                studio,
+                app.glass.blur_mode == BackdropBlurMode::ClearGlass,
+                999.0,
+            ))
+            .on_press(Message::SetBlurMode(BackdropBlurMode::ClearGlass)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+        container(
+            column![
+                row![
+                    column![
+                        text("Độ mờ nền (Backdrop Frost)")
+                            .size(12.0)
+                            .font(semibold_font())
+                            .color(p.text_primary),
+                        text("Thấp = xuyên thấu rõ hình nền & cửa sổ phía sau · Cao = mờ sâu êm mắt")
+                            .size(11.0)
+                            .color(p.text_muted),
+                    ]
+                    .spacing(1)
+                    .width(Length::Fill),
+                    text(format!("{frost_pct}%"))
+                        .size(12.5)
+                        .font(mono_font())
+                        .color(p.accent_text),
+                ]
+                .align_y(Alignment::Center),
+                slider(0.0..=1.0, app.glass.backdrop_frost, Message::SetBackdropFrost)
+                    .step(0.01_f32)
+                    .style(glass_slider_style(studio)),
+                row![
+                    column![
+                        text("Độ đục Menu mở rộng (Expanded Menu Frost)")
+                            .size(12.0)
+                            .font(semibold_font())
+                            .color(p.text_primary),
+                        text("Tự tăng độ đục khi di chuột mở rộng Left Floating Dock để chữ Tiếng Việt luôn sắc nét")
+                            .size(11.0)
+                            .color(p.text_muted),
+                    ]
+                    .spacing(1)
+                    .width(Length::Fill),
+                    text(format!("{menu_pct}%"))
+                        .size(12.5)
+                        .font(mono_font())
+                        .color(p.accent_text),
+                ]
+                .align_y(Alignment::Center),
+                slider(
+                    0.65..=0.98,
+                    app.glass.menu_expanded_frost,
+                    Message::SetMenuExpandedFrost,
+                )
+                .step(0.01_f32)
+                .style(glass_slider_style(studio)),
+            ]
+            .spacing(8),
+        )
+        .width(Length::Fill)
+        .padding(Padding::from([12, 14]))
+        .style(recessed_container_style(p, 12.0)),
+    ]
+    .spacing(10);
+
+    if app.render_lite() {
+        glass_col = glass_col.push(
+            text("Đang chạy chế độ Siêu nhẹ (tiny-skia CPU · 0 MB VRAM) — cửa sổ dùng nền đặc an toàn không tốn GPU.")
+                .size(11.0)
+                .color(p.text_muted),
+        );
+    } else if !app.effective_theme_mode().is_translucent() {
+        glass_col = glass_col.push(
+            text("Mẹo: chọn Vision Glass (Tối) hoặc Vision Glass (Sáng) để kích hoạt kính xuyên thấu Windows 11 DWM Acrylic / 0-Blur.")
+                .size(11.0)
+                .color(p.text_muted),
+        );
+    }
+
+    let glass_card = bento_card(p, glass_col).width(Length::Fill);
+
+    column![
+        bento_card(p, perf_col).width(Length::Fill),
+        theme_card,
+        glass_card,
+    ]
+    .spacing(12)
+    .padding(Padding {
+        top: 0.0,
+        right: 4.0,
+        bottom: 8.0,
+        left: 0.0,
+    })
+    .into()
 }
 
 fn view_convert_profiles<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
@@ -739,7 +973,7 @@ fn view_windows_updates<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a,
             brand_emblem(p, 38.0),
             column![
                 text(format!(
-                    "MinKey v{} — Liquid Glass Studio (100% Native Rust)",
+                    "MinKey v{} — MinDesign v3.2 Ultra-Minimal Focus (100% Native Rust)",
                     env!("CARGO_PKG_VERSION")
                 ))
                 .size(13.5)
@@ -939,9 +1173,7 @@ fn theme_mode_card<'a>(
 
 fn accent_swatches_row<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
     let active = app.accent_id();
-    let mut r = row![].spacing(8).width(Length::Fill);
-
-    for acc in AccentId::ALL {
+    let make_btn = |acc: AccentId| -> Element<'a, Message> {
         let swatch_pal = PaletteTokens::build(p.is_dark, acc, p.is_lite);
         let selected = acc == active;
         let dot_color = swatch_pal.accent;
@@ -964,7 +1196,7 @@ fn accent_swatches_row<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, 
             ..container::Style::default()
         });
 
-        let btn = button(
+        button(
             row![
                 dot,
                 text(acc.label())
@@ -1009,9 +1241,27 @@ fn accent_swatches_row<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, 
                 },
                 ..button::Style::default()
             }
-        });
-        r = r.push(btn);
-    }
+        })
+        .into()
+    };
 
-    r.into()
+    column![
+        row![
+            make_btn(AccentId::ALL[0]),
+            make_btn(AccentId::ALL[1]),
+            make_btn(AccentId::ALL[2]),
+        ]
+        .spacing(8)
+        .width(Length::Fill),
+        row![
+            make_btn(AccentId::ALL[3]),
+            make_btn(AccentId::ALL[4]),
+            make_btn(AccentId::ALL[5]),
+        ]
+        .spacing(8)
+        .width(Length::Fill),
+    ]
+    .spacing(8)
+    .width(Length::Fill)
+    .into()
 }

@@ -3,11 +3,13 @@ use iced::widget::{
     button, container, image as iced_image, pick_list, scrollable, text_editor, text_input, toggler,
 };
 use iced::{Background, Border, Color, Gradient, Radians, Shadow, Theme, Vector};
+use minstudio_ui::{AppId, BackdropStatus, GlassSettings, MoodId, StudioTheme, ThemeMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccentId {
-    Sapphire,
     Indigo,
+    Sapphire,
+    Violet,
     Emerald,
     Amber,
     Rose,
@@ -15,19 +17,21 @@ pub enum AccentId {
 
 impl AccentId {
     pub fn from_str_name(s: &str) -> Self {
-        match s {
-            "indigo" => Self::Indigo,
+        match s.trim().to_ascii_lowercase().as_str() {
+            "sapphire" | "borealis" => Self::Sapphire,
+            "violet" | "nebula" => Self::Violet,
             "emerald" => Self::Emerald,
-            "amber" => Self::Amber,
-            "rose" => Self::Rose,
-            _ => Self::Sapphire,
+            "amber" | "gold" => Self::Amber,
+            "rose" | "solar_rose" => Self::Rose,
+            _ => Self::Indigo,
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Sapphire => "sapphire",
             Self::Indigo => "indigo",
+            Self::Sapphire => "sapphire",
+            Self::Violet => "violet",
             Self::Emerald => "emerald",
             Self::Amber => "amber",
             Self::Rose => "rose",
@@ -36,29 +40,58 @@ impl AccentId {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Sapphire => "Sapphire",
-            Self::Indigo => "Indigo",
+            Self::Indigo => "Royal Iris",
+            Self::Sapphire => "Borealis",
+            Self::Violet => "Nebula",
             Self::Emerald => "Emerald",
-            Self::Amber => "Amber",
-            Self::Rose => "Rose",
+            Self::Amber => "Gold",
+            Self::Rose => "Solar Rose",
         }
     }
 
-    pub const ALL: [AccentId; 5] = [
-        Self::Sapphire,
+    /// Maps MinKey accent swatch to MinDesign v3.1 Signature (`None` = Royal Iris) or Shared Mood.
+    pub const fn to_mood(self) -> Option<MoodId> {
+        match self {
+            Self::Indigo => None, // Default MinKey Signature: Royal Iris (#6366F1 -> #22D3EE -> #818CF8)
+            Self::Sapphire => Some(MoodId::BorealisCyan),
+            Self::Violet => Some(MoodId::NebulaViolet),
+            Self::Emerald => Some(MoodId::EmeraldPrism),
+            Self::Amber => Some(MoodId::ObsidianGold),
+            Self::Rose => Some(MoodId::SolarRose),
+        }
+    }
+
+    /// Maps to native Caret HUD accent identifier (`minkey-platform-win`).
+    pub const fn hud_accent_name(self) -> &'static str {
+        match self {
+            Self::Indigo | Self::Violet => "indigo",
+            Self::Sapphire => "sapphire",
+            Self::Emerald => "emerald",
+            Self::Amber => "amber",
+            Self::Rose => "rose",
+        }
+    }
+
+    pub const ALL: [AccentId; 6] = [
         Self::Indigo,
+        Self::Sapphire,
+        Self::Violet,
         Self::Emerald,
         Self::Amber,
         Self::Rose,
     ];
 }
 
-/// Complete optical token sheet faithfully matched to Concept A (Apple Liquid Glass / VisionOS).
+/// Complete optical token sheet for MinDesign v3.1 (VisionOS Floating Dock & See-Through Frosted Glass).
 #[derive(Debug, Clone, Copy)]
 pub struct PaletteTokens {
     pub is_dark: bool,
     pub is_lite: bool,
-    #[allow(dead_code)]
+    pub is_translucent: bool,
+    pub backdrop_active: bool,
+    pub theme_mode: ThemeMode,
+    pub backdrop_status: BackdropStatus,
+    pub glass: GlassSettings,
     pub accent_id: AccentId,
 
     // Luminous Misty Frosted Glass Surface Hierarchy
@@ -164,7 +197,60 @@ pub fn best_contrast_ink(bg: Color) -> Color {
 }
 
 impl PaletteTokens {
+    pub fn to_studio_theme(self) -> StudioTheme {
+        let mut t = StudioTheme::with_glass(
+            AppId::MinKey,
+            self.theme_mode,
+            self.accent_id.to_mood(),
+            self.backdrop_status,
+            self.glass,
+        );
+        if self.is_lite {
+            t.is_lite = true;
+            t.is_translucent = false;
+            t.backdrop_active = false;
+        }
+        t
+    }
+
     pub fn build(is_dark: bool, accent_id: AccentId, is_lite: bool) -> Self {
+        let mode = if is_lite {
+            ThemeMode::OpticalLite
+        } else if is_dark {
+            ThemeMode::ObsidianAurora
+        } else {
+            ThemeMode::LuminousPearl
+        };
+        Self::build_v3(
+            mode,
+            accent_id,
+            is_lite,
+            BackdropStatus::Disabled,
+            GlassSettings::balanced(),
+        )
+    }
+
+    pub fn build_v3(
+        mode: ThemeMode,
+        accent_id: AccentId,
+        force_lite: bool,
+        backdrop_status: BackdropStatus,
+        glass: GlassSettings,
+    ) -> Self {
+        let is_lite = force_lite || mode.is_lite();
+        let is_dark = mode.is_dark();
+        let is_translucent = !is_lite && mode.is_translucent();
+        let effective_backdrop = if is_lite {
+            if mode.is_translucent() {
+                BackdropStatus::OpaqueFallback
+            } else {
+                BackdropStatus::Disabled
+            }
+        } else {
+            backdrop_status
+        };
+        let backdrop_active = is_translucent && effective_backdrop.is_translucent_active();
+
         let (
             accent,
             accent_hover,
@@ -200,7 +286,7 @@ impl PaletteTokens {
                 rgb8(116, 122, 246),
                 rgb8(76, 70, 214),
                 rgb8(182, 192, 255),
-                rgb8(146, 154, 255),
+                rgb8(34, 211, 238), // Royal Iris secondary cyan glow (#22D3EE)
                 rgb8(192, 202, 255),
                 rgba8(124, 128, 254, 0.24),
                 rgba8(176, 188, 255, 0.48),
@@ -214,6 +300,26 @@ impl PaletteTokens {
                 rgb8(67, 56, 202),
                 rgba8(79, 70, 229, 0.13),
                 rgba8(79, 70, 229, 0.34),
+            ),
+            (true, AccentId::Violet) => (
+                rgb8(168, 124, 255),
+                rgb8(148, 98, 246),
+                rgb8(109, 40, 217),
+                rgb8(206, 180, 255),
+                rgb8(192, 132, 252),
+                rgb8(216, 194, 255),
+                rgba8(168, 85, 247, 0.24),
+                rgba8(204, 176, 255, 0.48),
+            ),
+            (false, AccentId::Violet) => (
+                rgb8(116, 46, 214),
+                rgb8(98, 34, 188),
+                rgb8(82, 24, 160),
+                rgb8(142, 74, 236),
+                rgb8(168, 85, 247),
+                rgb8(94, 34, 182),
+                rgba8(124, 58, 237, 0.13),
+                rgba8(124, 58, 237, 0.34),
             ),
             (true, AccentId::Emerald) => (
                 rgb8(42, 214, 160),
@@ -282,46 +388,60 @@ impl PaletteTokens {
         let lite_window_bg = match (is_dark, accent_id) {
             (true, AccentId::Sapphire) => rgb8(28, 48, 76),
             (true, AccentId::Indigo) => rgb8(32, 40, 74),
+            (true, AccentId::Violet) => rgb8(36, 36, 72),
             (true, AccentId::Emerald) => rgb8(24, 52, 66),
             (true, AccentId::Amber) => rgb8(40, 38, 60),
             (true, AccentId::Rose) => rgb8(42, 34, 62),
             (false, AccentId::Sapphire) => rgb8(219, 234, 250),
             (false, AccentId::Indigo) => rgb8(224, 230, 251),
+            (false, AccentId::Violet) => rgb8(232, 226, 252),
             (false, AccentId::Emerald) => rgb8(218, 242, 238),
             (false, AccentId::Amber) => rgb8(244, 237, 228),
             (false, AccentId::Rose) => rgb8(244, 232, 242),
         };
 
+        let frost = glass.backdrop_frost.clamp(0.0, 1.0);
+        let glass_scale = if backdrop_active {
+            0.62 + 0.40 * frost
+        } else {
+            1.0
+        };
+
         let mut tokens = if is_dark {
-            // Matched 1:1 to Concept A Demo — Airy Luminous Frosted Slate-Sapphire Glass
+            // MinDesign v3.1 — VisionOS Dark Frosted / Obsidian Aurora (Royal Iris & Moods)
             Self {
                 is_dark: true,
                 is_lite,
+                is_translucent,
+                backdrop_active,
+                theme_mode: mode,
+                backdrop_status: effective_backdrop,
+                glass,
                 accent_id,
-                bg_window: if is_lite { lite_window_bg } else { rgb8(24, 42, 66) },
-                bg_topbar: rgba8(28, 48, 74, 0.28),
-                bg_rail_top: rgba8(116, 148, 182, 0.22),
-                bg_rail_bottom: rgba8(56, 84, 116, 0.28),
-                bg_glass_top: rgba8(214, 234, 250, 0.165),
-                bg_glass_bottom: rgba8(158, 194, 226, 0.085),
-                bg_glass_hover_top: rgba8(226, 242, 255, 0.225),
-                bg_glass_hover_bottom: rgba8(178, 212, 242, 0.125),
-                bg_bento_hover: rgba8(120, 158, 196, 0.28),
-                bg_recessed: rgba8(20, 36, 58, 0.34),
-                bg_pill_track: rgba8(22, 38, 62, 0.26),
-                bg_pill_active_top: rgba8(225, 242, 255, 0.28),
-                bg_pill_active_bottom: rgba8(168, 212, 246, 0.15),
-                bg_elevated: rgba8(116, 152, 188, 0.28),
-                bg_overlay: rgb8(24, 40, 64),
-                border_glass: rgba8(230, 244, 255, 0.24),
-                border_glass_bright: rgba8(242, 250, 255, 0.42),
-                border_subtle: rgba8(218, 236, 252, 0.16),
-                border_default: rgba8(226, 242, 255, 0.24),
-                border_strong: rgba8(240, 250, 255, 0.40),
-                dwm_border_rgb: (106, 138, 172),
-                text_primary: rgb8(246, 250, 255),
-                text_secondary: rgb8(214, 228, 244),
-                text_muted: rgb8(188, 208, 228),
+                bg_window: if is_lite { rgb8(10, 15, 28) } else { rgb8(4, 7, 17) },
+                bg_topbar: rgba8(15, 23, 46, 0.46),
+                bg_rail_top: rgba8(255, 255, 255, 0.14),
+                bg_rail_bottom: rgba8(12, 19, 38, 0.52),
+                bg_glass_top: rgba8(255, 255, 255, (0.16 * glass_scale).clamp(0.09, 0.22)),
+                bg_glass_bottom: rgba8(11, 18, 36, (0.52 * glass_scale).clamp(0.28, 0.62)),
+                bg_glass_hover_top: rgba8(255, 255, 255, (0.23 * glass_scale).clamp(0.14, 0.28)),
+                bg_glass_hover_bottom: rgba8(15, 24, 48, (0.58 * glass_scale).clamp(0.36, 0.68)),
+                bg_bento_hover: rgba8(32, 48, 88, (0.48 * glass_scale).clamp(0.32, 0.58)),
+                bg_recessed: rgba8(5, 9, 20, (0.54 * glass_scale).clamp(0.34, 0.62)),
+                bg_pill_track: rgba8(8, 13, 28, (0.48 * glass_scale).clamp(0.32, 0.58)),
+                bg_pill_active_top: rgba8(255, 255, 255, 0.24),
+                bg_pill_active_bottom: rgba8(20, 32, 62, 0.56),
+                bg_elevated: rgba8(22, 34, 66, 0.72),
+                bg_overlay: rgb8(10, 16, 34),
+                border_glass: rgba8(255, 255, 255, if is_translucent { 0.24 } else { 0.20 }),
+                border_glass_bright: rgba8(255, 255, 255, if is_translucent { 0.52 } else { 0.44 }),
+                border_subtle: rgba8(255, 255, 255, 0.14),
+                border_default: rgba8(255, 255, 255, 0.22),
+                border_strong: rgba8(255, 255, 255, 0.34),
+                dwm_border_rgb: (99, 102, 241),
+                text_primary: rgb8(248, 250, 255),
+                text_secondary: rgb8(196, 209, 230),
+                text_muted: rgb8(146, 163, 191),
                 text_on_accent,
                 accent,
                 accent_hover,
@@ -348,25 +468,30 @@ impl PaletteTokens {
                 toggle_off_knob: rgb8(232, 242, 252),
             }
         } else {
-            // Luminous Frosted Glacial Glass Light Twin
+            // MinDesign v3.1 — VisionOS Light Frosted Mist / Luminous Pearl
             Self {
                 is_dark: false,
                 is_lite,
+                is_translucent,
+                backdrop_active,
+                theme_mode: mode,
+                backdrop_status: effective_backdrop,
+                glass,
                 accent_id,
                 bg_window: if is_lite { lite_window_bg } else { rgb8(226, 238, 252) },
                 bg_topbar: rgba8(255, 255, 255, 0.42),
                 bg_rail_top: rgba8(255, 255, 255, 0.72),
                 bg_rail_bottom: rgba8(238, 246, 255, 0.56),
-                bg_glass_top: rgba8(255, 255, 255, 0.80),
-                bg_glass_bottom: rgba8(240, 247, 255, 0.58),
-                bg_glass_hover_top: rgba8(255, 255, 255, 0.90),
-                bg_glass_hover_bottom: rgba8(246, 250, 255, 0.74),
-                bg_bento_hover: rgba8(255, 255, 255, 0.86),
-                bg_recessed: rgba8(210, 226, 246, 0.46),
-                bg_pill_track: rgba8(206, 222, 244, 0.44),
+                bg_glass_top: rgba8(255, 255, 255, (0.80 * glass_scale).clamp(0.56, 0.88)),
+                bg_glass_bottom: rgba8(240, 247, 255, (0.58 * glass_scale).clamp(0.40, 0.70)),
+                bg_glass_hover_top: rgba8(255, 255, 255, (0.90 * glass_scale).clamp(0.68, 0.94)),
+                bg_glass_hover_bottom: rgba8(246, 250, 255, (0.74 * glass_scale).clamp(0.52, 0.82)),
+                bg_bento_hover: rgba8(255, 255, 255, (0.86 * glass_scale).clamp(0.66, 0.92)),
+                bg_recessed: rgba8(210, 226, 246, (0.46 * glass_scale).clamp(0.32, 0.58)),
+                bg_pill_track: rgba8(206, 222, 244, (0.44 * glass_scale).clamp(0.32, 0.56)),
                 bg_pill_active_top: rgba8(255, 255, 255, 0.96),
                 bg_pill_active_bottom: rgba8(240, 248, 255, 0.84),
-                bg_elevated: rgba8(255, 255, 255, 0.82),
+                bg_elevated: rgba8(255, 255, 255, 0.86),
                 bg_overlay: rgb8(246, 250, 255),
                 border_glass: rgba8(255, 255, 255, 0.90),
                 border_glass_bright: Color::WHITE,
@@ -433,12 +558,12 @@ impl PaletteTokens {
         tokens
     }
 
-    pub fn iced_theme(self) -> Theme {
+    pub fn iced_theme_ai_bar(self) -> Theme {
         Theme::custom(
             if self.is_dark {
-                "MinKey Liquid Glass Dark".to_string()
+                "MinKey AI Bar Dark".to_string()
             } else {
-                "MinKey Liquid Glass Light".to_string()
+                "MinKey AI Bar Light".to_string()
             },
             iced::theme::Palette {
                 background: self.bg_window,
@@ -465,24 +590,6 @@ impl PaletteTokens {
                 color: rgba8(24, 52, 104, 0.085),
                 offset: Vector::new(0.0, 6.0),
                 blur_radius: 18.0,
-            }
-        }
-    }
-
-    pub fn rail_shadow(self) -> Shadow {
-        if self.is_lite {
-            Shadow::default()
-        } else if self.is_dark {
-            Shadow {
-                color: rgba8(4, 12, 26, 0.32),
-                offset: Vector::new(0.0, 10.0),
-                blur_radius: 26.0,
-            }
-        } else {
-            Shadow {
-                color: rgba8(24, 52, 104, 0.10),
-                offset: Vector::new(0.0, 8.0),
-                blur_radius: 22.0,
             }
         }
     }
@@ -562,6 +669,17 @@ pub fn generate_liquid_glass_backdrop_bytes(is_dark: bool, accent: AccentId) -> 
                     (0.52, 0.48, 0.46, 36.0, 44.0, 84.0, 0.28),
                 ],
             ),
+            (true, AccentId::Violet) => (
+                [38.0, 34.0, 72.0],
+                [30.0, 28.0, 62.0],
+                [
+                    (0.84, 0.18, 0.72, 118.0, 104.0, 198.0, 0.54),
+                    (0.18, 0.30, 0.62, 134.0, 84.0, 212.0, 0.46),
+                    (0.24, 0.86, 0.64, 122.0, 92.0, 184.0, 0.40),
+                    (0.76, 0.78, 0.60, 84.0, 114.0, 182.0, 0.36),
+                    (0.52, 0.48, 0.46, 40.0, 38.0, 82.0, 0.28),
+                ],
+            ),
             (true, AccentId::Emerald) => (
                 [24.0, 50.0, 64.0],
                 [20.0, 42.0, 56.0],
@@ -616,6 +734,17 @@ pub fn generate_liquid_glass_backdrop_bytes(is_dark: bool, accent: AccentId) -> 
                     (0.22, 0.86, 0.60, 202.0, 186.0, 254.0, 0.36),
                     (0.78, 0.80, 0.60, 248.0, 250.0, 255.0, 0.52),
                     (0.50, 0.50, 0.45, 228.0, 234.0, 252.0, 0.24),
+                ],
+            ),
+            (false, AccentId::Violet) => (
+                [234.0, 226.0, 252.0],
+                [242.0, 236.0, 254.0],
+                [
+                    (0.84, 0.18, 0.72, 184.0, 198.0, 252.0, 0.44),
+                    (0.18, 0.26, 0.64, 196.0, 168.0, 254.0, 0.44),
+                    (0.22, 0.86, 0.60, 212.0, 184.0, 254.0, 0.36),
+                    (0.78, 0.80, 0.60, 250.0, 248.0, 255.0, 0.52),
+                    (0.50, 0.50, 0.45, 234.0, 230.0, 252.0, 0.24),
                 ],
             ),
             (false, AccentId::Emerald) => (
@@ -721,13 +850,18 @@ pub fn glass_fill(p: PaletteTokens, top: Color, bottom: Color) -> Background {
     }
 }
 
-/// Translucent Liquid Glass card container (bright top sheen -> airy mist glass).
+/// Translucent Frosted Glass card container (bright top sheen -> airy mist glass),
+/// adapting its specular rim cleanly when live DWM Acrylic / ClearGlass backdrop is active.
 pub fn bento_container_style(p: PaletteTokens) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(glass_fill(p, p.bg_glass_top, p.bg_glass_bottom)),
         text_color: Some(p.text_primary),
         border: Border {
-            color: p.border_glass,
+            color: if p.is_translucent && p.backdrop_active {
+                p.border_glass_bright
+            } else {
+                p.border_glass
+            },
             width: 1.0,
             radius: 18.0.into(),
         },
@@ -1143,6 +1277,324 @@ pub fn scrollable_style(
     }
 }
 
+/* ============================================================================
+   MinDesign v3.2 Option 2 — Ultra-Minimal Focus Styles
+   ============================================================================ */
+
+fn mix_rgb(a: Color, b: Color, t: f32, alpha: f32) -> Color {
+    let k = t.clamp(0.0, 1.0);
+    Color::from_rgba(
+        a.r + (b.r - a.r) * k,
+        a.g + (b.g - a.g) * k,
+        a.b + (b.b - a.b) * k,
+        alpha,
+    )
+}
+
+/// Computes the guaranteed WCAG-compliant foreground ink color for the focal V/E toggle pill.
+pub fn focus_toggle_ink(p: PaletteTokens, vi: bool) -> Color {
+    if !vi {
+        return p.text_primary;
+    }
+    if p.is_lite {
+        return p.text_on_accent;
+    }
+    if p.is_dark {
+        Color::WHITE
+    } else {
+        p.text_on_accent
+    }
+}
+
+/// Option 2 oversized tactile V/E centerpiece toggle capsule with luminous Royal Iris / Shared Mood
+/// gradient rim & aura glow in GPU mode, degrading to a crisp zero-shadow solid pill in `tiny-skia` Lite.
+pub fn focus_toggle_capsule_style(
+    p: PaletteTokens,
+    t: StudioTheme,
+    vi: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered);
+        let pressed = matches!(status, button::Status::Pressed);
+        let text_color = focus_toggle_ink(p, vi);
+
+        if p.is_lite {
+            let (bg, border_c) = if vi {
+                let c = if pressed {
+                    if p.is_dark {
+                        p.accent_hover
+                    } else {
+                        p.accent_deep
+                    }
+                } else if hovered {
+                    p.accent_light
+                } else {
+                    p.accent
+                };
+                (Background::Color(c), rgba8(255, 255, 255, 0.65))
+            } else {
+                let c = if pressed {
+                    p.bg_recessed
+                } else if hovered {
+                    p.bg_bento_hover
+                } else {
+                    p.bg_glass_top
+                };
+                (Background::Color(c), p.border_strong)
+            };
+            return button::Style {
+                background: Some(bg),
+                text_color,
+                border: Border {
+                    color: border_c,
+                    width: 1.5,
+                    radius: 999.0.into(),
+                },
+                shadow: Shadow::default(),
+                snap: true,
+            };
+        }
+
+        if vi {
+            let bg = if p.is_dark {
+                let base = rgb8(14, 20, 40);
+                let boost: f32 = if hovered { 0.08 } else if pressed { -0.04 } else { 0.0 };
+                let s0 = mix_rgb(base, t.accent_from, (0.58_f32 + boost).clamp(0.35, 0.78), 0.88);
+                let s1 = mix_rgb(base, t.accent_lobe3, (0.44_f32 + boost).clamp(0.28, 0.68), 0.82);
+                let s2 = mix_rgb(base, t.accent_to, (0.48_f32 + boost).clamp(0.30, 0.72), 0.82);
+                Background::Gradient(Gradient::Linear(
+                    Linear::new(Radians(1.62))
+                        .add_stop(0.0, s0)
+                        .add_stop(0.52, s1)
+                        .add_stop(1.0, s2),
+                ))
+            } else {
+                let s0 = if hovered { p.accent } else { p.accent_deep };
+                let s1 = p.accent;
+                let s2 = mix_rgb(p.accent, t.accent_to, 0.28, 0.94);
+                Background::Gradient(Gradient::Linear(
+                    Linear::new(Radians(1.62))
+                        .add_stop(0.0, Color { a: 0.95, ..s0 })
+                        .add_stop(0.55, Color { a: 0.93, ..s1 })
+                        .add_stop(1.0, s2),
+                ))
+            };
+
+            let rim = if p.is_dark {
+                Color {
+                    a: if hovered { 0.96 } else { 0.80 },
+                    ..p.accent_glow
+                }
+            } else {
+                rgba8(255, 255, 255, if hovered { 0.95 } else { 0.78 })
+            };
+
+            let shadow = if pressed {
+                Shadow::default()
+            } else {
+                Shadow {
+                    color: Color {
+                        a: if p.is_dark {
+                            if hovered { 0.58 } else { 0.44 }
+                        } else if hovered {
+                            0.36
+                        } else {
+                            0.26
+                        },
+                        ..t.accent_from
+                    },
+                    offset: Vector::new(0.0, if hovered { 12.0 } else { 10.0 }),
+                    blur_radius: if hovered { 38.0 } else { 30.0 },
+                }
+            };
+
+            button::Style {
+                background: Some(bg),
+                text_color,
+                border: Border {
+                    color: rim,
+                    width: 1.6,
+                    radius: 999.0.into(),
+                },
+                shadow,
+                snap: true,
+            }
+        } else {
+            let bg = if hovered {
+                glass_fill(p, p.bg_glass_hover_top, p.bg_glass_hover_bottom)
+            } else if pressed {
+                Background::Color(p.bg_recessed)
+            } else {
+                t.cut_glass_bg(true)
+            };
+
+            button::Style {
+                background: Some(bg),
+                text_color,
+                border: Border {
+                    color: if hovered { t.specular_top } else { t.border_strong },
+                    width: 1.3,
+                    radius: 999.0.into(),
+                },
+                shadow: if pressed {
+                    Shadow::default()
+                } else {
+                    Shadow {
+                        color: Color::from_rgba(0.0, 0.0, 0.0, if p.is_dark { 0.42 } else { 0.12 }),
+                        offset: Vector::new(0.0, 10.0),
+                        blur_radius: 24.0,
+                    }
+                },
+                snap: true,
+            }
+        }
+    }
+}
+
+/// Option 2 ultra-minimal translucent typing sandbox bar container.
+pub fn focus_sandbox_container_style(
+    p: PaletteTokens,
+    t: StudioTheme,
+) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        text_color: Some(p.text_primary),
+        background: Some(Background::Color(if p.is_lite {
+            p.bg_recessed
+        } else {
+            t.surface_inset
+        })),
+        border: Border {
+            color: if p.is_lite {
+                p.border_strong
+            } else {
+                t.border_hairline
+            },
+            width: 1.1,
+            radius: 14.0.into(),
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+/// Option 2 compact floating quick-action / context toggle capsule button.
+pub fn focus_capsule_btn_style(
+    p: PaletteTokens,
+    t: StudioTheme,
+    active: bool,
+    tint: Option<Color>,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let accent_c = tint.unwrap_or(t.accent_from);
+
+        let (bg, border_c, fg) = if active {
+            let fill = if p.is_lite {
+                p.accent_soft
+            } else {
+                Color {
+                    a: if p.is_dark {
+                        if hovered { 0.28 } else { 0.20 }
+                    } else if hovered {
+                        0.22
+                    } else {
+                        0.15
+                    },
+                    ..accent_c
+                }
+            };
+            let rim = if p.is_lite {
+                p.accent_border
+            } else {
+                Color {
+                    a: if hovered { 0.72 } else { 0.50 },
+                    ..accent_c
+                }
+            };
+            (fill, rim, p.text_primary)
+        } else if hovered {
+            (
+                if p.is_lite {
+                    p.bg_bento_hover
+                } else {
+                    t.surface_card_hover
+                },
+                t.border_strong,
+                p.text_primary,
+            )
+        } else {
+            (
+                if p.is_lite {
+                    p.bg_recessed
+                } else {
+                    t.surface_subtle
+                },
+                t.border_hairline,
+                p.text_secondary,
+            )
+        };
+
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: fg,
+            border: Border {
+                color: border_c,
+                width: 1.0,
+                radius: 999.0.into(),
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        }
+    }
+}
+
+/// Featherlight circular Shared Mood dot button for the Bottom Floating Action Dock.
+#[allow(dead_code)]
+pub fn mood_dot_btn_style(
+    dot_color: Color,
+    active: bool,
+    is_dark: bool,
+    is_lite: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let ring_color = if active {
+            if is_dark {
+                Color::WHITE
+            } else {
+                rgb8(15, 23, 42)
+            }
+        } else if hovered {
+            rgba8(255, 255, 255, if is_dark { 0.78 } else { 0.90 })
+        } else {
+            rgba8(255, 255, 255, if is_dark { 0.24 } else { 0.45 })
+        };
+
+        button::Style {
+            background: Some(Background::Color(dot_color)),
+            text_color: best_contrast_ink(dot_color),
+            border: Border {
+                color: ring_color,
+                width: if active { 2.0 } else { 1.0 },
+                radius: 999.0.into(),
+            },
+            shadow: if active && !is_lite {
+                Shadow {
+                    color: Color {
+                        a: if is_dark { 0.65 } else { 0.40 },
+                        ..dot_color
+                    },
+                    offset: Vector::ZERO,
+                    blur_radius: 10.0,
+                }
+            } else {
+                Shadow::default()
+            },
+            snap: true,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1155,7 +1607,6 @@ mod tests {
                 let l = PaletteTokens::build(is_dark, accent, true);
                 assert_eq!(q.accent_id, accent);
                 assert_eq!(l.card_shadow().blur_radius, 0.0);
-                assert_eq!(l.rail_shadow().blur_radius, 0.0);
                 assert_eq!(l.popover_shadow().blur_radius, 0.0);
                 assert!((l.bg_glass_top.a - 1.0).abs() < f32::EPSILON);
                 assert!((l.bg_rail_top.a - 1.0).abs() < f32::EPSILON);
@@ -1200,6 +1651,16 @@ mod tests {
                 assert_eq!(bytes.len(), (BACKDROP_W * BACKDROP_H * 4) as usize);
                 assert_eq!(bytes[3], 255);
                 assert_eq!(bytes[bytes.len() - 1], 255);
+
+                // Option 2 Ultra-Minimal Focus centerpiece toggle contrast & Lite zero-shadow guard
+                let ink_q = focus_toggle_ink(q, true);
+                let ink_l = focus_toggle_ink(l, true);
+                assert!(contrast_ratio(ink_l, l.accent) >= 4.5);
+                if !is_dark {
+                    assert!(contrast_ratio(ink_q, q.accent) >= 4.5);
+                } else {
+                    assert_eq!(ink_q, Color::WHITE);
+                }
             }
         }
     }

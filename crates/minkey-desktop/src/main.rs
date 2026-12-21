@@ -13,7 +13,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
-use iced::Font;
 use minkey_platform_win::{
     PlatformService, SharedState, SingleInstanceGuard, accent_name_to_id,
     can_use_elevated_auto_start, detect_hardware_profile, disable_windows_restart_manager,
@@ -24,6 +23,7 @@ use minkey_platform_win::{
 
 use crate::app::{DaemonBootBridge, MinKeyApp, install_runtime_bridge};
 use crate::config_store::{PersistentStore, resolve_is_dark_theme};
+use crate::theme::AccentId;
 use crate::updater::{cleanup_old_portable_exe, cleanup_stale_update_installers};
 
 fn extract_arg_value(args: &[String], flag: &str) -> Option<String> {
@@ -161,7 +161,8 @@ fn main() {
     shared.set_ai_hotkey_enabled(initial_profile.ai.enabled);
     let win_uses_light = query_windows_apps_use_light_theme();
     let is_dark = resolve_is_dark_theme(&store.ui_theme, win_uses_light);
-    shared.set_hud_visual_prefs(is_lite, !is_dark, accent_name_to_id(&store.ui_accent));
+    let hud_accent = AccentId::from_str_name(&store.ui_accent).hud_accent_name();
+    shared.set_hud_visual_prefs(is_lite, !is_dark, accent_name_to_id(hud_accent));
 
     let (tx, rx) = mpsc::channel();
     shared.subscribe(tx);
@@ -193,14 +194,20 @@ fn main() {
         rx,
     );
 
-    // 6. Launch 100% Native Rust Iced Multi-Window Daemon (Zero WebView!)
-    let run_res = iced::daemon(MinKeyApp::boot, MinKeyApp::update, MinKeyApp::view)
+    // 6. Launch 100% Native Rust Iced Multi-Window Daemon (Zero WebView! MinDesign v3.1 VisionOS)
+    let mut daemon_builder = iced::daemon(MinKeyApp::boot, MinKeyApp::update, MinKeyApp::view)
         .title(MinKeyApp::title)
         .theme(MinKeyApp::theme)
+        .style(MinKeyApp::style)
         .subscription(MinKeyApp::subscription)
-        .default_font(Font::with_name("Segoe UI"))
-        .antialiasing(!is_lite)
-        .run();
+        .default_font(minstudio_ui::fonts::UI_REGULAR)
+        .antialiasing(!is_lite);
+
+    for font_bytes in minstudio_ui::fonts::ALL_FONT_BYTES {
+        daemon_builder = daemon_builder.font(*font_bytes);
+    }
+
+    let run_res = daemon_builder.run();
 
     // Ensure `WH_KEYBOARD_LL` & System Tray are ALWAYS unhooked on exit
     if let Ok(mut guard) = service_cleanup.lock()

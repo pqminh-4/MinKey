@@ -14,10 +14,12 @@ path = "src/main.rs"
 minkey-core = { path = "../minkey-core" }
 minkey-platform-win = { path = "../minkey-platform-win" }
 minkey-ai = { path = "../minkey-ai" }
+minstudio-ui = { path = "../../vendor/mindesign/crates/minstudio-ui" }
 iced = { version = "0.14.0", default-features = false, features = [
     "wgpu",
     "tiny-skia",
     "crisp",
+    "advanced",
     "advanced-shaping",
     "tokio",
     "svg",

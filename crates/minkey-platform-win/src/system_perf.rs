@@ -205,7 +205,7 @@ fn query_total_ram_mb() -> u64 {
     }
 }
 
-fn query_windows_build_number() -> u32 {
+pub(crate) fn query_windows_build_number() -> u32 {
     let subkey: Vec<u16> = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\0"
         .encode_utf16()
         .collect();
@@ -245,7 +245,7 @@ fn query_windows_build_number() -> u32 {
     0
 }
 
-fn query_windows_transparency_enabled() -> bool {
+pub(crate) fn query_windows_transparency_enabled() -> bool {
     let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
         .encode_utf16()
         .collect();

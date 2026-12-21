@@ -21,7 +21,9 @@ pub use app_watcher::{
     is_focus_role_input_context_shift, is_non_game_productivity_app, query_caret_or_cursor_point,
     query_foreground_app, recheck_foreground_app,
 };
-pub use dwm_window::{set_window_position_physical, style_native_frameless_window};
+pub use dwm_window::{
+    apply_window_backdrop_hwnd, set_window_position_physical, style_native_frameless_window,
+};
 pub use clipboard::{
     ClipboardCacheRunner, clear_clipboard, clipboard_sequence_number,
     has_irreplaceable_clipboard_content, has_non_text_clipboard_content,

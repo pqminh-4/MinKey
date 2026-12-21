@@ -45,7 +45,7 @@ function Write-Utf8NoBom {
 
 Push-Location $Root
 try {
-    $branch = (git rev-parse --abbrev-ref HEAD).Trim()
+    $branch = ([string](git rev-parse --abbrev-ref HEAD)).Trim()
     if ($LASTEXITCODE -ne 0) { throw "Failed to determine git branch." }
     if ($branch -ne "main") {
         throw "Must run publish_release.ps1 from 'main' branch (current: '$branch')."
@@ -58,7 +58,7 @@ try {
     }
 
     $tagName = "v$Version"
-    $existingTag = (git tag -l $tagName).Trim()
+    $existingTag = (("" + (git tag -l $tagName)).Trim())
     if ($existingTag -eq $tagName) {
         throw "Git tag '$tagName' already exists locally."
     }
