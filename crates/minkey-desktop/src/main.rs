@@ -103,17 +103,6 @@ fn main() {
         Some(guard)
     };
 
-    diagnostics::log_line(
-        "INFO",
-        &format!(
-            "MinKey v{} starting (admin={}, portable={}, minimized={})",
-            env!("CARGO_PKG_VERSION"),
-            is_running_as_admin(),
-            updater::is_portable_runtime(),
-            cli_minimized
-        ),
-    );
-
     // Clean up replaced old Portable `.exe` and stale staged NSIS installers in the background
     if let Some(old_path) = portable_cleanup_old {
         thread::spawn(move || {
@@ -135,11 +124,29 @@ fn main() {
     // 4. Detect hardware profile & select optimal native renderer (`wgpu` GPU vs `tiny-skia` CPU 0 MB VRAM)
     let hw_profile = detect_hardware_profile();
     let effective_perf = resolve_effective_performance_mode(&store.performance_mode, &hw_profile);
-    let gpu_fallback_active = !force_quality_cli && diagnostics::check_and_record_gpu_crash_fallback();
+    let gpu_fallback_active = effective_perf != "lite"
+        && !force_quality_cli
+        && diagnostics::check_and_record_gpu_crash_fallback();
     let is_lite = effective_perf == "lite" || gpu_fallback_active;
+
+    diagnostics::log_line(
+        "INFO",
+        &format!(
+            "MinKey v{} starting (admin={}, portable={}, minimized={}, renderer={}, gpu_fallback={})",
+            env!("CARGO_PKG_VERSION"),
+            is_running_as_admin(),
+            updater::is_portable_runtime(),
+            cli_minimized,
+            if is_lite { "tiny-skia" } else { "wgpu" },
+            gpu_fallback_active
+        ),
+    );
 
     // SAFETY: called strictly on the main thread BEFORE launching any Iced worker threads or tokio runtimes.
     // Explicitly remove inherited `ICED_BACKEND=tiny-skia` when switching Lite -> Quality (`BUG-03`)!
+    // Note: `wgpu_booting.flag` is intentionally written ONLY right before the first GPU window opens
+    // (inside `MinKeyApp`), NEVER during headless `--minimized` tray startup, so Windows shutdown/reboot
+    // or installer updates never record a false-positive GPU crash fallback!
     if is_lite {
         unsafe {
             std::env::set_var("ICED_BACKEND", "tiny-skia");
@@ -148,7 +155,6 @@ fn main() {
         unsafe {
             std::env::remove_var("ICED_BACKEND");
         }
-        diagnostics::mark_wgpu_boot_starting();
     }
 
     // 5. Initialize SharedState & start background Win32 PlatformService (`WH_KEYBOARD_LL`, AppWatcher, HUD, System Tray)
@@ -188,6 +194,7 @@ fn main() {
             store,
             hw_profile,
             launch_renderer_is_lite: is_lite,
+            gpu_fallback_active,
             start_minimized: cli_minimized,
             capture_preview_dir,
         },

@@ -68,6 +68,7 @@ pub struct DaemonBootBridge {
     pub store: PersistentStore,
     pub hw_profile: HardwareProfile,
     pub launch_renderer_is_lite: bool,
+    pub gpu_fallback_active: bool,
     pub start_minimized: bool,
     pub capture_preview_dir: Option<PathBuf>,
 }
@@ -477,6 +478,8 @@ pub struct MinKeyApp {
     pub store: PersistentStore,
     pub hw_profile: HardwareProfile,
     pub launch_renderer_is_lite: bool,
+    pub gpu_fallback_active: bool,
+    pub wgpu_boot_verified: bool,
     pub is_admin: bool,
     pub is_portable: bool,
     pub portable_local_config: bool,
@@ -902,6 +905,8 @@ impl MinKeyApp {
             store,
             hw_profile: bridge.hw_profile,
             launch_renderer_is_lite: bridge.launch_renderer_is_lite,
+            gpu_fallback_active: bridge.gpu_fallback_active,
+            wgpu_boot_verified: bridge.launch_renderer_is_lite,
             is_admin,
             is_portable,
             portable_local_config,
@@ -1232,6 +1237,15 @@ impl MinKeyApp {
         }
     }
 
+    /// Marks `wgpu_booting.flag` immediately before opening the first GPU window in this session
+    /// (never during headless `--minimized` tray startup) so only genuine GPU window-init crashes
+    /// trigger `wgpu_fallback.flag`.
+    fn note_gpu_window_opening(&self) {
+        if !self.launch_renderer_is_lite && !self.wgpu_boot_verified {
+            diagnostics::mark_wgpu_boot_starting();
+        }
+    }
+
     fn spawn_dashboard_window(&mut self) -> Task<Message> {
         if let Some(id) = self.dashboard_id {
             self.sync_telemetry_flag();
@@ -1260,6 +1274,7 @@ impl MinKeyApp {
             ..window::Settings::default()
         };
 
+        self.note_gpu_window_opening();
         let (id, open_task) = window::open(settings);
         self.window_open_seq = self.window_open_seq.wrapping_add(1);
         self.dashboard_open_seq = self.window_open_seq;
@@ -1342,6 +1357,7 @@ impl MinKeyApp {
             ..window::Settings::default()
         };
 
+        self.note_gpu_window_opening();
         let (id, open_task) = window::open(settings);
         self.window_open_seq = self.window_open_seq.wrapping_add(1);
         self.ai_bar_open_seq = self.window_open_seq;
@@ -1493,6 +1509,8 @@ impl MinKeyApp {
     }
 
     fn shutdown_platform_service(&self) {
+        // Intentional shutdown / relaunch / update must never leave `wgpu_booting.flag` behind.
+        diagnostics::mark_wgpu_boot_succeeded();
         if let Ok(mut guard) = self.service.lock()
             && let Some(mut svc) = guard.take()
         {
@@ -1646,7 +1664,10 @@ impl MinKeyApp {
 
             /* ---------------- Window Lifecycle ---------------- */
             Message::WindowOpened(id) => {
-                diagnostics::mark_wgpu_boot_succeeded();
+                if !self.launch_renderer_is_lite && !self.wgpu_boot_verified {
+                    self.wgpu_boot_verified = true;
+                    diagnostics::mark_wgpu_boot_succeeded();
+                }
                 let mut tasks = Vec::new();
                 match self.windows.get(&id) {
                     Some(WindowKind::AiBar) => {
@@ -3089,7 +3110,7 @@ impl MinKeyApp {
             }
             Message::SetPerformanceMode(mode) => {
                 self.store.performance_mode = normalize_performance_mode(&mode);
-                if self.store.performance_mode == "quality" {
+                if !self.is_lite() {
                     diagnostics::clear_gpu_fallback_flag();
                 }
                 self.sync_hud_prefs();
@@ -3119,6 +3140,13 @@ impl MinKeyApp {
                         "Không xác định được đường dẫn thực thi của MinKey.",
                     );
                 };
+                // Clear persistent `wgpu_fallback.flag` whenever the user intentionally relaunches
+                // into GPU mode (`quality` or `auto` on GPU-capable hardware) so it never loops back!
+                if !self.is_lite() {
+                    diagnostics::clear_gpu_fallback_flag();
+                } else {
+                    diagnostics::mark_wgpu_boot_succeeded();
+                }
                 self.persist_store();
                 self.shutdown_platform_service();
                 // Explicitly remove `ICED_BACKEND` so child inherits clean renderer selection (`BUG-03`).
@@ -4617,5 +4645,38 @@ mod tests {
         let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
         utf8_bom.extend_from_slice(sample.as_bytes());
         assert_eq!(decode_text_bytes_utf8_or_utf16(&utf8_bom).unwrap(), sample);
+    }
+
+    #[test]
+    fn test_v071_auto_mode_gpu_fallback_and_relaunch_decision() {
+        let capable_hw = HardwareProfile {
+            total_ram_mb: 32_768,
+            logical_cpus: 16,
+            os_build: 26300,
+            is_windows_11: true,
+            supports_mica: true,
+            is_remote_desktop: false,
+            windows_transparency_enabled: true,
+            windows_animations_enabled: true,
+            recommended_mode: "quality".to_string(),
+            recommendation_reason: "Đủ mạnh cho chế độ Đẹp đầy đủ".to_string(),
+        };
+        // On a capable machine, "auto" resolves to "quality" (configured_lite = false).
+        let eff_auto = resolve_effective_performance_mode("auto", &capable_hw);
+        assert_eq!(eff_auto, "quality");
+        let configured_lite = eff_auto == "lite";
+        assert!(!configured_lite);
+
+        // When launched under `wgpu_fallback.flag` (`launch_renderer_is_lite = true`),
+        // runtime renders Lite CPU AND signals restart needed until fallback flag is cleared.
+        let launch_fallback_lite = true;
+        assert!(should_render_lite(configured_lite, launch_fallback_lite));
+        assert!(configured_lite != launch_fallback_lite);
+
+        // After `RelaunchForRenderer` clears `wgpu_fallback.flag`, next launch boots wgpu (`launch_renderer_is_lite = false`)
+        // -> restart banner disappears cleanly!
+        let launch_gpu_ok = false;
+        assert!(!should_render_lite(configured_lite, launch_gpu_ok));
+        assert!(configured_lite == launch_gpu_ok);
     }
 }

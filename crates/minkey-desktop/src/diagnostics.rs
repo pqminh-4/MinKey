@@ -1,6 +1,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use minkey_platform_win::{AutoStartStatus, HardwareProfile};
@@ -18,14 +18,6 @@ pub fn logs_dir() -> PathBuf {
 
 pub fn log_file_path() -> PathBuf {
     logs_dir().join("minkey.log")
-}
-
-fn wgpu_booting_marker_path() -> PathBuf {
-    logs_dir().join("wgpu_booting.flag")
-}
-
-fn wgpu_fallback_marker_path() -> PathBuf {
-    logs_dir().join("wgpu_fallback.flag")
 }
 
 /// Appends a timestamped log line into `%LOCALAPPDATA%\MinKey\logs\minkey.log` with automatic 512 KB rotation.
@@ -66,34 +58,63 @@ pub fn clear_logs() {
     let _ = fs::remove_file(logs_dir().join("minkey.log.1"));
 }
 
-/// Checks whether a previous `wgpu` GPU boot crashed unexpectedly (leaving `wgpu_booting.flag` behind)
-/// and automatically activates persistent `tiny-skia` software fallback (`FEAT-11`)!
-pub fn check_and_record_gpu_crash_fallback() -> bool {
-    let booting = wgpu_booting_marker_path();
-    let fallback = wgpu_fallback_marker_path();
+fn wgpu_booting_marker_in(dir: &Path) -> PathBuf {
+    dir.join("wgpu_booting.flag")
+}
+
+fn wgpu_fallback_marker_in(dir: &Path) -> PathBuf {
+    dir.join("wgpu_fallback.flag")
+}
+
+/// Checks whether a previous `wgpu` GPU window boot crashed unexpectedly (leaving `wgpu_booting.flag`
+/// behind) and automatically activates persistent `tiny-skia` software fallback (`FEAT-11`).
+pub fn check_and_record_gpu_crash_fallback_in(dir: &Path) -> bool {
+    let booting = wgpu_booting_marker_in(dir);
+    let fallback = wgpu_fallback_marker_in(dir);
     if booting.exists() {
         let _ = fs::remove_file(&booting);
         let _ = fs::write(&fallback, "auto_fallback_after_wgpu_crash");
-        log_line(
-            "WARN",
-            "Detected interrupted wgpu GPU startup on previous run — switching to tiny-skia CPU fallback.",
-        );
         return true;
     }
     fallback.exists()
 }
 
+pub fn check_and_record_gpu_crash_fallback() -> bool {
+    let dir = logs_dir();
+    let had_booting = wgpu_booting_marker_in(&dir).exists();
+    let active = check_and_record_gpu_crash_fallback_in(&dir);
+    if had_booting {
+        log_line(
+            "WARN",
+            "Detected interrupted wgpu GPU window startup on previous run — switching to tiny-skia CPU fallback.",
+        );
+    }
+    active
+}
+
+pub fn mark_wgpu_boot_starting_in(dir: &Path) {
+    let _ = fs::write(wgpu_booting_marker_in(dir), "booting");
+}
+
 pub fn mark_wgpu_boot_starting() {
-    let _ = fs::write(wgpu_booting_marker_path(), "booting");
+    mark_wgpu_boot_starting_in(&logs_dir());
+}
+
+pub fn mark_wgpu_boot_succeeded_in(dir: &Path) {
+    let _ = fs::remove_file(wgpu_booting_marker_in(dir));
 }
 
 pub fn mark_wgpu_boot_succeeded() {
-    let _ = fs::remove_file(wgpu_booting_marker_path());
+    mark_wgpu_boot_succeeded_in(&logs_dir());
+}
+
+pub fn clear_gpu_fallback_flag_in(dir: &Path) {
+    let _ = fs::remove_file(wgpu_fallback_marker_in(dir));
+    let _ = fs::remove_file(wgpu_booting_marker_in(dir));
 }
 
 pub fn clear_gpu_fallback_flag() {
-    let _ = fs::remove_file(wgpu_fallback_marker_path());
-    let _ = fs::remove_file(wgpu_booting_marker_path());
+    clear_gpu_fallback_flag_in(&logs_dir());
 }
 
 /// Installs a global panic hook writing crash details to `minkey.log` and alerting the user on release builds (`BUG-35`).
@@ -193,4 +214,49 @@ pub fn build_diagnostic_report(
         stuck_mod_recoveries,
         last_latency_us,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_v071_wgpu_boot_and_fallback_flag_lifecycle() {
+        let dir = std::env::temp_dir().join(format!(
+            "minkey_diag_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::create_dir_all(&dir);
+
+        // 1. Cold start or `--minimized` session (no GPU window ever opened): MUST NOT trigger fallback!
+        assert!(!check_and_record_gpu_crash_fallback_in(&dir));
+        assert!(!wgpu_fallback_marker_in(&dir).exists());
+
+        // 2. Normal GPU window open (`mark_wgpu_boot_starting` -> `WindowOpened` -> `mark_wgpu_boot_succeeded`):
+        mark_wgpu_boot_starting_in(&dir);
+        assert!(wgpu_booting_marker_in(&dir).exists());
+        mark_wgpu_boot_succeeded_in(&dir);
+        assert!(!wgpu_booting_marker_in(&dir).exists());
+        assert!(!check_and_record_gpu_crash_fallback_in(&dir));
+
+        // 3. Genuine GPU crash during window open leaves `wgpu_booting.flag` behind -> next launch activates fallback!
+        mark_wgpu_boot_starting_in(&dir);
+        assert!(check_and_record_gpu_crash_fallback_in(&dir));
+        assert!(!wgpu_booting_marker_in(&dir).exists());
+        assert!(wgpu_fallback_marker_in(&dir).exists());
+        // Persistent across subsequent launches until user explicitly retries GPU
+        assert!(check_and_record_gpu_crash_fallback_in(&dir));
+
+        // 4. Clicking "Khởi động lại ngay" / "Thử bật lại GPU" clears BOTH flags -> next launch retries wgpu!
+        clear_gpu_fallback_flag_in(&dir);
+        assert!(!wgpu_fallback_marker_in(&dir).exists());
+        assert!(!wgpu_booting_marker_in(&dir).exists());
+        assert!(!check_and_record_gpu_crash_fallback_in(&dir));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

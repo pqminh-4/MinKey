@@ -85,6 +85,9 @@ fn view_perf_theme<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Mess
     if hw.is_remote_desktop {
         hw_header = hw_header.push(status_pill(p, PillTone::Warn, "Remote Desktop"));
     }
+    if app.gpu_fallback_active {
+        hw_header = hw_header.push(status_pill(p, PillTone::Warn, "Dự phòng CPU"));
+    }
     hw_header = hw_header.push(space::horizontal()).push(
         text(format!("Renderer: {active_renderer}"))
             .size(11.5)
@@ -108,7 +111,9 @@ fn view_perf_theme<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Mess
                 } else {
                     PillTone::Accent
                 },
-                if app.renderer_restart_needed() {
+                if app.gpu_fallback_active && !app.is_lite() {
+                    "Đang dự phòng CPU (GPU fallback)".to_string()
+                } else if app.renderer_restart_needed() {
                     if app.is_lite() {
                         "Chờ khởi động lại → Siêu nhẹ".to_string()
                     } else {
@@ -163,15 +168,26 @@ fn view_perf_theme<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Mess
     .spacing(10);
 
     if app.renderer_restart_needed() {
+        let (banner_msg, btn_label) = if app.gpu_fallback_active && !app.is_lite() {
+            (
+                "MinKey đang chạy dự phòng tiny-skia CPU (0 MB VRAM) do lần khởi tạo GPU trước bị gián đoạn. Bấm nút bên phải để xóa cờ dự phòng và thử bật lại tăng tốc GPU.",
+                "Thử bật lại GPU & Khởi động lại",
+            )
+        } else {
+            (
+                "Cần khởi động lại nhanh MinKey để chuyển hẳn giữa wgpu GPU và tiny-skia CPU (0 MB VRAM).",
+                "Khởi động lại ngay",
+            )
+        };
         perf_col = perf_col.push(banner(
             p,
             PillTone::Warn,
             row![
-                text("Cần khởi động lại nhanh MinKey để chuyển hẳn giữa wgpu GPU và tiny-skia CPU (0 MB VRAM).")
+                text(banner_msg)
                     .size(11.5)
                     .color(p.warn)
                     .width(Length::Fill),
-                button(text("Khởi động lại ngay").size(11.5).font(semibold_font()))
+                button(text(btn_label).size(11.5).font(semibold_font()))
                     .padding(Padding::from([5, 11]))
                     .on_press(Message::RelaunchForRenderer)
                     .style(primary_button_style(p, 7.0)),

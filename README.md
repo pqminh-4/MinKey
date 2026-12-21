@@ -23,7 +23,7 @@
   <img src="docs/assets/dashboard-preview.png" alt="MinKey Liquid Glass Studio — 100% Native Rust UI" width="880" />
 </p>
 
-## Tính năng Nổi bật (v0.6.2)
+## Tính năng Nổi bật (v0.7.1)
 
 ### 1. Giao diện 100% Native Rust — Liquid Glass Studio (Không dùng WebView)
 - **Loại bỏ hoàn toàn WebView2 / Chromium / Node.js**: Toàn bộ giao diện được dựng thuần bằng **Rust (`iced 0.14`)**, khởi động tức thì, kéo thả cửa sổ siêu mượt và tiết kiệm **80–90% RAM** so với các ứng dụng nền trình duyệt.
@@ -63,8 +63,8 @@ Tải trực tiếp bản phát hành mới nhất tại **[GitHub Releases](htt
 
 | Phiên bản | Mô tả | Khuyên dùng |
 | :--- | :--- | :--- |
-| **`MinKey_0.7.0_x64-setup.exe`** | Bộ cài đặt nhanh NSIS 64-bit (`perMachine` vào `Program Files`) hỗ trợ **tự động cập nhật OTA (Ed25519)** & gỡ cài đặt dọn sạch Task/Registry | **Khuyên dùng nhất** |
-| **`MinKey_0.7.0_x64_portable.exe`** | Bản chạy độc lập 1 file duy nhất (hỗ trợ lưu cấu hình cạnh `.exe` & tự cập nhật Ed25519) | Mang theo USB / chạy thử nhanh |
+| **`MinKey_0.7.1_x64-setup.exe`** | Bộ cài đặt nhanh NSIS 64-bit (`perMachine` vào `Program Files`) hỗ trợ **tự động cập nhật OTA (Ed25519)** & gỡ cài đặt dọn sạch Task/Registry | **Khuyên dùng nhất** |
+| **`MinKey_0.7.1_x64_portable.exe`** | Bản chạy độc lập 1 file duy nhất (hỗ trợ lưu cấu hình cạnh `.exe` & tự cập nhật Ed25519) | Mang theo USB / chạy thử nhanh |
 
 ---
 
