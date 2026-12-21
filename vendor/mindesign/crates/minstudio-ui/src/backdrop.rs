@@ -125,6 +125,10 @@ fn apply_to_native_window(
         DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
     };
     use windows_sys::Win32::UI::Controls::MARGINS;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_SYSMENU,
+    };
 
     const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
     const DWMWA_MICA_EFFECT_21H2: u32 = 1029;
@@ -143,6 +147,22 @@ fn apply_to_native_window(
     let is_dark = mode.is_dark();
 
     unsafe {
+        // 0. Strip WS_SYSMENU on frameless windows so DwmExtendFrameIntoClientArea(-1)
+        // never draws ghost native caption buttons (`_ [] x`) over our VisionOS topbar.
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        if (style & (WS_SYSMENU as isize)) != 0 {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_SYSMENU as isize));
+            let _ = SetWindowPos(
+                hwnd,
+                core::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+
         // 1. Immersive Dark Mode polarity (Win10 19041+ / Win11)
         if build >= 19041 {
             let dark_val: BOOL = if is_dark { 1 } else { 0 };
@@ -175,8 +195,16 @@ fn apply_to_native_window(
                     &none as *const i32 as *const c_void,
                     core::mem::size_of::<i32>() as u32,
                 );
+            } else {
+                let _ = apply_win10_accent(hwnd, false, is_dark);
             }
-            let _ = apply_win10_accent(hwnd, false, is_dark);
+            let zero_margins = MARGINS {
+                cxLeftWidth: 0,
+                cxRightWidth: 0,
+                cyTopHeight: 0,
+                cyBottomHeight: 0,
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &zero_margins);
             return BackdropStatus::Disabled;
         }
 
@@ -190,19 +218,18 @@ fn apply_to_native_window(
                     &none as *const i32 as *const c_void,
                     core::mem::size_of::<i32>() as u32,
                 );
+            } else {
+                let _ = apply_win10_accent(hwnd, false, is_dark);
             }
-            let _ = apply_win10_accent(hwnd, false, is_dark);
+            let zero_margins = MARGINS {
+                cxLeftWidth: 0,
+                cxRightWidth: 0,
+                cyTopHeight: 0,
+                cyBottomHeight: 0,
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &zero_margins);
             return BackdropStatus::OpaqueFallback;
         }
-
-        // 5. Extend DWM glass sheet across entire frameless client area
-        let margins = MARGINS {
-            cxLeftWidth: -1,
-            cxRightWidth: -1,
-            cyTopHeight: -1,
-            cyBottomHeight: -1,
-        };
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
 
         // 5b. Crystal Clear 0-Blur Glass mode: disable DWM acrylic blur while keeping per-pixel alpha compositing
         if blur_mode == BackdropBlurMode::ClearGlass {
@@ -214,14 +241,30 @@ fn apply_to_native_window(
                     &none as *const i32 as *const c_void,
                     core::mem::size_of::<i32>() as u32,
                 );
+            } else {
+                let _ = apply_win10_accent(hwnd, false, is_dark);
             }
-            let _ = apply_win10_accent(hwnd, false, is_dark);
+            let margins = MARGINS {
+                cxLeftWidth: 0,
+                cxRightWidth: 0,
+                cyTopHeight: 0,
+                cyBottomHeight: 0,
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
             return BackdropStatus::ClearGlassActive;
         }
 
+        // 5. Extend DWM glass sheet across entire frameless client area for hardware Acrylic
+        let margins = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+
         // 6. Windows 11 22H2+ Hardware Acrylic Backdrop
         if build >= 22621 {
-            let _ = apply_win10_accent(hwnd, false, is_dark);
             let acrylic = DWMSBT_TRANSIENTWINDOW;
             let hr = DwmSetWindowAttribute(
                 hwnd,

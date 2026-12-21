@@ -7,7 +7,8 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::{
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+    GWL_STYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_SYSMENU,
 };
 use windows::core::{PCSTR, PCWSTR};
 
@@ -107,6 +108,22 @@ pub fn apply_window_backdrop_hwnd(
     let build = query_windows_build_number();
 
     unsafe {
+        // Strip WS_SYSMENU on frameless windows so DwmExtendFrameIntoClientArea(-1)
+        // never draws ghost native caption buttons (`_ [] x`) over our VisionOS topbar.
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        if (style & (WS_SYSMENU.0 as isize)) != 0 {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_SYSMENU.0 as isize));
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+
         if build >= 19041 {
             let dark_val: BOOL = BOOL(if is_dark { 1 } else { 0 });
             let _ = DwmSetWindowAttribute(
@@ -136,8 +153,16 @@ pub fn apply_window_backdrop_hwnd(
                     &none as *const i32 as *const core::ffi::c_void,
                     std::mem::size_of::<i32>() as u32,
                 );
+            } else {
+                let _ = apply_win10_accent(hwnd, false, is_dark);
             }
-            let _ = apply_win10_accent(hwnd, false, is_dark);
+            let zero_margins = MARGINS {
+                cxLeftWidth: 0,
+                cxRightWidth: 0,
+                cyTopHeight: 0,
+                cyBottomHeight: 0,
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &zero_margins);
             return 0;
         }
 
@@ -150,18 +175,18 @@ pub fn apply_window_backdrop_hwnd(
                     &none as *const i32 as *const core::ffi::c_void,
                     std::mem::size_of::<i32>() as u32,
                 );
+            } else {
+                let _ = apply_win10_accent(hwnd, false, is_dark);
             }
-            let _ = apply_win10_accent(hwnd, false, is_dark);
+            let zero_margins = MARGINS {
+                cxLeftWidth: 0,
+                cxRightWidth: 0,
+                cyTopHeight: 0,
+                cyBottomHeight: 0,
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &zero_margins);
             return 4;
         }
-
-        let margins = MARGINS {
-            cxLeftWidth: -1,
-            cxRightWidth: -1,
-            cyTopHeight: -1,
-            cyBottomHeight: -1,
-        };
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
 
         if clear_glass {
             if build >= 22621 {
@@ -172,13 +197,28 @@ pub fn apply_window_backdrop_hwnd(
                     &none as *const i32 as *const core::ffi::c_void,
                     std::mem::size_of::<i32>() as u32,
                 );
+            } else {
+                let _ = apply_win10_accent(hwnd, false, is_dark);
             }
-            let _ = apply_win10_accent(hwnd, false, is_dark);
+            let zero_margins = MARGINS {
+                cxLeftWidth: 0,
+                cxRightWidth: 0,
+                cyTopHeight: 0,
+                cyBottomHeight: 0,
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &zero_margins);
             return 2;
         }
 
+        let margins = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+
         if build >= 22621 {
-            let _ = apply_win10_accent(hwnd, false, is_dark);
             let acrylic = DWMSBT_TRANSIENTWINDOW;
             if DwmSetWindowAttribute(
                 hwnd,

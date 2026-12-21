@@ -150,16 +150,14 @@ jobs:
           $notesTemplate = @'
           ## MinKey v__VERSION__ (by Quốc Minh)
 
-          - **Sửa lỗi kẹt nút `"Khởi động lại ngay"` không chuyển được sang GPU `wgpu` (`v0.7.1` Hotfix)**:
-            - **Chấm dứt tạo nhầm `wgpu_fallback.flag` khi khởi chạy ẩn vào khay hệ thống (`--minimized`)**: Chỉ ghi `wgpu_booting.flag` ngay trước khi thực sự mở cửa sổ GPU đầu tiên trong phiên và luôn xóa sạch khi thoát/khởi động lại chủ động, nên tắt máy Windows hay cập nhật NSIS sẽ không bao giờ bị hiểu nhầm là crash GPU.
-            - **Xóa cờ dự phòng GPU ngay khi bấm `"Khởi động lại ngay"` / chuyển về `Tự động` hoặc `Đẹp đầy đủ (GPU)`**: Sửa triệt để vòng lặp bấm khởi động lại nhiều lần nhưng vẫn bị ép về `tiny-skia CPU (0 MB VRAM)`.
-            - **Hiển thị rõ trạng thái `GPU fallback` trong tab Hệ thống**: Phân biệt trực quan giữa trạng thái chờ khởi động lại thông thường và trạng thái dự phòng CPU kèm nút **"Thử bật lại GPU & Khởi động lại"** 1 chạm.
-          - **Giao diện MinDesign v3.2 — VisionOS Ultra-Minimal Focus & Kính mờ xuyên thấu Windows 11 (`v0.7.0`+)**:
-            - **Nền kính xuyên thấu Windows 11 DWM (`Win11 Acrylic` & `ClearGlass 0-Blur`)**: Mặc định chế độ `VisionGlass` rộng mở, hỗ trợ đủ 5 chế độ hiển thị (`VisionGlass`, `VisionGlassLight`, `ObsidianAurora`, `LuminousPearl`, `OpticalLite`) cùng 6 sắc thái Shared Moods.
-            - **Bố cục Ultra-Minimal Focus tinh gọn**: Dynamic Island hiển thị trạng thái bộ gõ & độ trễ theo thời gian thực, công tắc chuyển **V / E** pha lê nổi khối trung tâm, thanh gõ thử tức thì và lối tắt nhanh AI Command Bar.
-            - **Left Hover-Expand Floating Pill Dock**: Thu gọn gọn gàng `60px`, tự động mở rộng nền kính mờ dày sắc nét (`~92%`) khi rê chuột mà không làm nhảy bố cục nội dung.
-            - **Màn hình chính sạch tuyệt đối**: Toàn bộ mục đổi chế độ giao diện, màu nhấn Shared Moods và thanh trượt chỉnh độ mờ kính (`GlassSettings`) được gom gọn vào tab **Hệ thống (Settings)**.
-            - **Bảo toàn 100% lõi gõ Tiếng Việt & hiệu năng**: Giữ nguyên động cơ `WH_KEYBOARD_LL` + `WH_MOUSE_LL` chống rò rỉ ký tự cuối, AI Command Bar streaming, Smart Per-App, nhánh CPU `tiny-skia` 0 MB VRAM và bộ tự động cập nhật ký số **Ed25519**.
+          - **Sửa triệt để hiệu ứng kính mờ xuyên thấu Windows 11 thực sự (`v0.7.2` — DirectComposition + `WS_EX_NOREDIRECTIONBITMAP`)**:
+            - **Nhìn xuyên thấu hình nền và ứng dụng phía sau thật 100%**: Chuyển pipeline đồ họa Windows của Iced 0.14 / `wgpu` sang **DX12 DirectComposition (`DxgiFromVisual` + `PreMultiplied` alpha)** kết hợp cờ cửa sổ **`WS_EX_NOREDIRECTIONBITMAP`** (loại bỏ lớp bitmap GDI trắng/đục chặn phía sau swapchain).
+            - **Thanh trượt "Độ mờ nền" hoạt động chuẩn quang học**: Kéo giảm độ mờ sẽ thực sự làm trong suốt dần để nhìn rõ hình nền & cửa sổ phía sau ở cả chế độ **Win11 Acrylic (Mờ mịn)** lẫn **Xuyên rõ (0-Blur)**, không còn hiện tượng chỉ làm nền sáng/tối giả lập.
+            - **Xóa sạch bóng nút hệ thống thừa góc trên phải**: Tự động gỡ `WS_SYSMENU` trên cửa sổ không viền khi mở rộng khung DWM Acrylic mà vẫn giữ nguyên góc bo tròn Windows 11, đổ bóng tự nhiên và nhánh CPU siêu nhẹ `tiny-skia` (`0 MB VRAM`).
+          - **Sửa lỗi kẹt nút `"Khởi động lại ngay"` không chuyển được sang GPU `wgpu` (`v0.7.1`)**:
+            - Chấm dứt tạo nhầm `wgpu_fallback.flag` khi khởi chạy ẩn vào khay hệ thống (`--minimized`) và xóa cờ dự phòng GPU ngay khi chuyển về `Tự động` hoặc `Đẹp đầy đủ (GPU)`.
+          - **Giao diện MinDesign v3.2 — VisionOS Ultra-Minimal Focus (`v0.7.0`+)**:
+            - Đủ 5 chế độ giao diện (`VisionGlass`, `VisionGlassLight`, `ObsidianAurora`, `LuminousPearl`, `OpticalLite`), 6 Shared Moods, Left Hover-Expand Floating Pill Dock, màn hình chính tinh gọn (toàn bộ tùy chỉnh giao diện & kính nằm trong tab **Hệ thống**) và bảo toàn 100% lõi gõ Tiếng Việt + tự động cập nhật ký số **Ed25519**.
           '@
           $notes = $notesTemplate.Replace('__VERSION__', $ver)
 

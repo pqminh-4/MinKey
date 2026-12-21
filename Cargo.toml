@@ -19,3 +19,7 @@ serde_json = "1.0"
 thiserror = "2.0"
 unicode-normalization = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[patch.crates-io]
+iced_wgpu = { path = "vendor/mindesign/crates/iced_wgpu" }
+iced_winit = { path = "vendor/mindesign/crates/iced_winit" }
