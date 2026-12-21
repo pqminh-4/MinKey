@@ -1,4 +1,4 @@
-﻿; MinKey NSIS Installer Script (100% Native Rust Desktop — 64-bit perMachine into Program Files)
+; MinKey NSIS Installer Script (100% Native Rust Desktop — 64-bit perMachine into Program Files)
 ; Usage: makensis /DAPP_VERSION=0.6.2 /DBIN_PATH=..\target\release\minkey-app.exe packaging\installer.nsi
 
 !include "MUI2.nsh"
@@ -8,7 +8,7 @@
 !include "nsis\hooks.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.6.2"
+  !define APP_VERSION "0.7.0"
 !endif
 !ifndef BIN_PATH
   !define BIN_PATH "..\target\release\minkey-app.exe"
