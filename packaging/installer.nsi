@@ -8,10 +8,10 @@
 !include "nsis\hooks.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.7.2"
+  !define APP_VERSION "0.8.0"
 !endif
 !ifndef APP_VI_VERSION
-  !define APP_VI_VERSION "0.7.2.0"
+  !define APP_VI_VERSION "0.8.0.0"
 !endif
 !ifndef BIN_PATH
   !define BIN_PATH "..\target\release\minkey-app.exe"

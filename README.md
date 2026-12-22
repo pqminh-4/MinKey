@@ -63,8 +63,8 @@ Tải bản phát hành mới nhất tại **[GitHub Releases](https://github.co
 
 | Phiên bản | Mô tả | Khuyên dùng |
 | :--- | :--- | :--- |
-| **`MinKey_0.7.2_x64-setup.exe`** | Bộ cài đặt NSIS 64-bit (`perMachine` vào `Program Files`), hỗ trợ **tự động cập nhật OTA (Ed25519)** & gỡ cài đặt dọn sạch Task/Registry/Vault | **Khuyên dùng nhất** |
-| **`MinKey_0.7.2_x64_portable.exe`** | Bản chạy độc lập 1 file duy nhất (hỗ trợ lưu cấu hình cạnh `.exe` & tự cập nhật Ed25519 có nút Huỷ tải) | Mang theo USB / chạy thử nhanh |
+| **`MinKey_0.8.0_x64-setup.exe`** | Bộ cài đặt NSIS 64-bit (`perMachine` vào `Program Files`), hỗ trợ **tự động cập nhật OTA (Ed25519)** & gỡ cài đặt dọn sạch Task/Registry/Vault | **Khuyên dùng nhất** |
+| **`MinKey_0.8.0_x64_portable.exe`** | Bản chạy độc lập 1 file duy nhất (hỗ trợ lưu cấu hình cạnh `.exe` & tự cập nhật Ed25519 có nút Huỷ tải) | Mang theo USB / chạy thử nhanh |
 
 ---
 
