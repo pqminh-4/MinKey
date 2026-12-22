@@ -87,10 +87,25 @@ impl CustomHotkey {
         }
     }
 
+    pub const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            ctrl: false,
+            shift: false,
+            alt: false,
+            win: false,
+            vk: 0,
+        }
+    }
+
+    /// Returns `true` when this shortcut is enabled and has a valid trigger key (`vk != 0`).
+    pub const fn is_enabled(&self) -> bool {
+        self.enabled && self.vk != 0
+    }
+
     /// Returns `true` when this shortcut is enabled, has a valid trigger key, and matches `(vk, mods)` exactly.
     pub fn matches(&self, vk: u32, mods: ModifierSnapshot) -> bool {
-        self.enabled
-            && self.vk != 0
+        self.is_enabled()
             && vk == self.vk
             && mods.ctrl == self.ctrl
             && mods.shift == self.shift
@@ -100,8 +115,13 @@ impl CustomHotkey {
 
     /// Human-readable shortcut label (e.g. `"Ctrl+Shift+Space"` or `"Ctrl+Shift+F6"`).
     pub fn display_label(&self) -> String {
-        if !self.enabled || self.vk == 0 {
-            return "Đã tắt".to_string();
+        self.display_label_localized(true)
+    }
+
+    /// Human-readable shortcut label localized for Vietnamese (`vi = true`) or English (`vi = false`).
+    pub fn display_label_localized(&self, vi: bool) -> String {
+        if !self.is_enabled() {
+            return if vi { "Đã tắt" } else { "Disabled" }.to_string();
         }
         let mut parts: Vec<String> = Vec::new();
         if self.ctrl {
@@ -146,10 +166,15 @@ pub struct TrayProfileSummary {
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum TrayQuickAction {
     QuickConvertClipboard,
-    SwitchProfile { profile_id: String },
+    SwitchProfile {
+        profile_id: String,
+    },
     CheckForUpdates,
     RelaunchAsAdmin,
-    SetCurrentAppRule { exe_name: String, rule: AppInputRule },
+    SetCurrentAppRule {
+        exe_name: String,
+        rule: AppInputRule,
+    },
 }
 
 /// Events broadcast from the low-level platform layer to the System Tray & Native Rust UI.
@@ -157,10 +182,14 @@ pub enum TrayQuickAction {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PlatformEvent {
     /// Vietnamese / English mode toggled (`hud_point: None` defers caret lookup off-hook).
+    /// `from_per_app_rule` is `true` when caused by an automatic per-app switch (e.g. `ForceEnglish`),
+    /// so UI never persists that transient state over the user's global profile default.
     ModeChanged {
         vietnamese_enabled: bool,
         app_exe: String,
         hud_point: Option<(i32, i32)>,
+        #[serde(default)]
+        from_per_app_rule: bool,
     },
     /// Engine or platform settings changed from the native System Tray menu (needs persistence & UI sync).
     TrayConfigUpdated {
@@ -231,10 +260,14 @@ pub struct PlatformSettings {
     pub alt_z_toggle: bool,
     /// Alternative VI/EN toggle chord (`Alt + Shift` release, `FEAT-08`).
     pub alt_shift_toggle: bool,
+    /// Optional custom VI/EN toggle shortcut recorded by the user (in addition to chord toggles).
+    pub vi_toggle_custom_hotkey: Option<CustomHotkey>,
     /// Press `Esc` while typing to instantly restore the current Vietnamese word to raw ASCII (`FEAT-01`).
     pub esc_restore_raw_word: bool,
     /// Play a subtle two-tone audio cue when switching between VI and EN (`FEAT-08`).
     pub sound_feedback_on_switch: bool,
+    /// Emit `Shift+Enter` instead of plain `Enter` for newlines inside multi-line snippets in chat apps (Zalo/Discord/Slack/Teams).
+    pub snippet_multiline_shift_enter: bool,
     /// Configurable AI Inline Assistant global shortcut (`FEAT-08`).
     pub ai_hotkey: CustomHotkey,
     /// Configurable Quick Clipboard Charset Conversion global shortcut (`FEAT-03`, `FEAT-08`).
@@ -254,8 +287,10 @@ impl Default for PlatformSettings {
             ctrl_shift_toggle: true,
             alt_z_toggle: true,
             alt_shift_toggle: false,
+            vi_toggle_custom_hotkey: None,
             esc_restore_raw_word: true,
             sound_feedback_on_switch: false,
+            snippet_multiline_shift_enter: true,
             ai_hotkey: CustomHotkey::default_ai_bar(),
             quick_convert_hotkey: CustomHotkey::default_quick_convert(),
             show_floating_hud: true,
@@ -268,21 +303,66 @@ impl Default for PlatformSettings {
 impl PlatformSettings {
     /// Combined human-readable label of active VI/EN switch shortcuts for Tray & Dashboard UI.
     pub fn vi_toggle_hotkey_summary(&self) -> String {
-        let mut parts: Vec<&'static str> = Vec::new();
+        self.vi_toggle_hotkey_summary_localized(true)
+    }
+
+    pub fn vi_toggle_hotkey_summary_localized(&self, vi: bool) -> String {
+        let mut parts: Vec<String> = Vec::new();
         if self.ctrl_shift_toggle {
-            parts.push("Ctrl+Shift");
+            parts.push("Ctrl+Shift".to_string());
         }
         if self.alt_z_toggle {
-            parts.push("Alt+Z");
+            parts.push("Alt+Z".to_string());
         }
         if self.alt_shift_toggle {
-            parts.push("Alt+Shift");
+            parts.push("Alt+Shift".to_string());
+        }
+        if let Some(ref custom) = self.vi_toggle_custom_hotkey
+            && custom.is_enabled()
+        {
+            parts.push(custom.display_label_localized(vi));
         }
         if parts.is_empty() {
-            "Chưa bật".to_string()
+            if vi { "Chưa bật" } else { "None" }.to_string()
         } else {
             parts.join(" / ")
         }
+    }
+
+    /// Detects conflicting active global hotkey bindings between VI/EN (`Alt+Z` / custom),
+    /// AI Command Bar, and Quick-Convert Clipboard.
+    pub fn find_hotkey_conflicts(&self) -> Vec<(&'static str, &'static str)> {
+        let mut active: Vec<(&'static str, CustomHotkey)> = Vec::new();
+        if self.alt_z_toggle {
+            active.push(("alt_z", CustomHotkey::default_vi_alt_z()));
+        }
+        if let Some(ref c) = self.vi_toggle_custom_hotkey
+            && c.is_enabled()
+        {
+            active.push(("vi_custom", c.clone()));
+        }
+        if self.ai_hotkey.is_enabled() {
+            active.push(("ai", self.ai_hotkey.clone()));
+        }
+        if self.quick_convert_hotkey.is_enabled() {
+            active.push(("quick_convert", self.quick_convert_hotkey.clone()));
+        }
+        let mut conflicts = Vec::new();
+        for i in 0..active.len() {
+            for j in (i + 1)..active.len() {
+                let a = &active[i].1;
+                let b = &active[j].1;
+                if a.vk == b.vk
+                    && a.ctrl == b.ctrl
+                    && a.shift == b.shift
+                    && a.alt == b.alt
+                    && a.win == b.win
+                {
+                    conflicts.push((active[i].0, active[j].0));
+                }
+            }
+        }
+        conflicts
     }
 }
 
@@ -396,8 +476,10 @@ pub struct SharedState {
     alt_shift_toggle: AtomicBool,
     esc_restore_raw_word: AtomicBool,
     sound_feedback_on_switch: AtomicBool,
+    snippet_multiline_shift_enter: AtomicBool,
     ai_hotkey_enabled: AtomicBool,
     /// Packed `CustomHotkey` bitfields for lock-free hook matching (`enabled|ctrl|shift|alt|win|vk`).
+    vi_custom_hotkey_packed: AtomicU64,
     ai_hotkey_packed: AtomicU64,
     quick_convert_hotkey_packed: AtomicU64,
     bypassed_now: AtomicBool,
@@ -458,6 +540,12 @@ impl SharedState {
         let as_tog = platform_settings.alt_shift_toggle;
         let esc_res = platform_settings.esc_restore_raw_word;
         let sound_fb = platform_settings.sound_feedback_on_switch;
+        let shift_enter = platform_settings.snippet_multiline_shift_enter;
+        let vi_custom_hk = platform_settings
+            .vi_toggle_custom_hotkey
+            .as_ref()
+            .map(pack_hotkey)
+            .unwrap_or(0);
         let ai_hk = pack_hotkey(&platform_settings.ai_hotkey);
         let qc_hk = pack_hotkey(&platform_settings.quick_convert_hotkey);
         let base_engine_config = engine_cfg.clone();
@@ -486,7 +574,9 @@ impl SharedState {
             alt_shift_toggle: AtomicBool::new(as_tog),
             esc_restore_raw_word: AtomicBool::new(esc_res),
             sound_feedback_on_switch: AtomicBool::new(sound_fb),
+            snippet_multiline_shift_enter: AtomicBool::new(shift_enter),
             ai_hotkey_enabled: AtomicBool::new(true),
+            vi_custom_hotkey_packed: AtomicU64::new(vi_custom_hk),
             ai_hotkey_packed: AtomicU64::new(ai_hk),
             quick_convert_hotkey_packed: AtomicU64::new(qc_hk),
             bypassed_now: AtomicBool::new(false),
@@ -542,6 +632,14 @@ impl SharedState {
 
     pub fn is_sound_feedback_enabled(&self) -> bool {
         self.sound_feedback_on_switch.load(Ordering::Relaxed)
+    }
+
+    pub fn is_snippet_multiline_shift_enter_enabled(&self) -> bool {
+        self.snippet_multiline_shift_enter.load(Ordering::Relaxed)
+    }
+
+    pub fn vi_toggle_custom_hotkey(&self) -> CustomHotkey {
+        unpack_hotkey(self.vi_custom_hotkey_packed.load(Ordering::Relaxed))
     }
 
     pub fn ai_hotkey(&self) -> CustomHotkey {
@@ -665,61 +763,115 @@ impl SharedState {
         self.lock_core().engine.config().clone()
     }
 
+    /// Returns the baseline global/profile `EngineConfig` WITHOUT active per-app overrides merged.
+    /// System Tray actions MUST mutate this baseline rather than `engine_config()` so active
+    /// `PerAppOverride` entries never leak permanently into the saved global profile!
+    pub fn base_engine_config(&self) -> EngineConfig {
+        self.lock_core().base_engine_config.clone()
+    }
+
+    /// Exports the bounded map of remembered per-app VI/EN states for disk persistence.
+    pub fn remembered_app_modes_snapshot(&self) -> HashMap<String, bool> {
+        self.lock_core().remembered_app_modes.clone()
+    }
+
+    /// Restores persisted per-app `RememberLast` VI/EN states (bounded to 200 entries).
+    pub fn load_remembered_app_modes(&self, modes: HashMap<String, bool>) {
+        let mut guard = self.lock_core();
+        guard.remembered_app_modes.clear();
+        for (k, v) in modes.into_iter().take(MAX_REMEMBERED_APPS) {
+            let norm = k.trim().to_ascii_lowercase();
+            if !norm.is_empty() {
+                guard.remembered_app_modes.insert(norm, v);
+            }
+        }
+    }
+
     pub fn update_engine_config(&self, cfg: EngineConfig) {
-        let mode_changed = {
+        let (mode_changed, clip_became_active) = {
             let mut guard = self.lock_core();
             let prev_vi = guard.engine.config().vietnamese_enabled;
             let vi = cfg.vietnamese_enabled;
             let exe = guard.current_app.exe_name.to_ascii_lowercase();
-            if !exe.is_empty() {
-                guard.remembered_app_modes.insert(exe.clone(), vi);
+            let self_focused = self.self_window_focused.load(Ordering::Relaxed);
+            if !exe.is_empty() && !self_focused {
+                insert_remembered_app_mode(&mut guard.remembered_app_modes, exe.clone(), vi);
             }
             guard.base_engine_config = cfg.clone();
-            let effective = if self.self_window_focused.load(Ordering::Relaxed) {
+            let effective = if self_focused || !guard.platform_settings.smart_per_app_enabled {
                 cfg
             } else {
                 apply_per_app_override(&cfg, &guard.platform_settings.per_app_overrides, &exe)
             };
             guard.engine.set_config(effective);
             let has_clip = compute_has_clipboard_snippet(&guard.engine);
-            self.has_clipboard_snippet.store(has_clip, Ordering::Relaxed);
-            if prev_vi != vi { Some((vi, exe)) } else { None }
+            let prev_clip = self.has_clipboard_snippet.swap(has_clip, Ordering::Relaxed);
+            let mc = if prev_vi != vi { Some((vi, exe)) } else { None };
+            (mc, has_clip && !prev_clip)
         };
-        // Only flash the Floating Caret HUD when VI/EN mode actually changed!
+        if clip_became_active {
+            crate::clipboard::request_clipboard_cache_refresh();
+        }
+        // Only flash the Floating Caret HUD + optional audio cue when VI/EN mode actually changed!
         if let Some((vi_enabled, exe)) = mode_changed {
+            crate::hook::play_switch_sound_if_enabled(self, vi_enabled);
             self.emit(PlatformEvent::ModeChanged {
                 vietnamese_enabled: vi_enabled,
                 app_exe: exe,
                 hud_point: None,
+                from_per_app_rule: false,
             });
         }
     }
 
     pub fn update_engine_config_from_tray(&self, cfg: EngineConfig) {
-        let (vi_changed, vi_enabled, exe, engine_snap, platform_snap) = {
+        let (vi_changed, vi_enabled, exe, engine_snap, platform_snap, clip_became_active) = {
             let mut guard = self.lock_core();
-            let prev_vi = guard.engine.config().vietnamese_enabled;
-            let vi = cfg.vietnamese_enabled;
+            let prev_effective_vi = guard.engine.config().vietnamese_enabled;
+            let prev_base_vi = guard.base_engine_config.vietnamese_enabled;
+            let explicit_vi_change = cfg.vietnamese_enabled != prev_base_vi;
             let exe = guard.current_app.exe_name.to_ascii_lowercase();
-            if !exe.is_empty() {
-                guard.remembered_app_modes.insert(exe.clone(), vi);
-            }
+            let self_focused = self.self_window_focused.load(Ordering::Relaxed);
             guard.base_engine_config = cfg.clone();
-            let effective = if self.self_window_focused.load(Ordering::Relaxed) {
+            let mut effective = if self_focused || !guard.platform_settings.smart_per_app_enabled {
                 cfg.clone()
             } else {
                 apply_per_app_override(&cfg, &guard.platform_settings.per_app_overrides, &exe)
             };
+            // If the tray menu modified another setting (e.g. charset/method/snippets) without
+            // changing `vietnamese_enabled`, keep the current app's active VI/EN mode intact!
+            if !explicit_vi_change {
+                effective.vietnamese_enabled = prev_effective_vi;
+            } else if !exe.is_empty() && !self_focused {
+                insert_remembered_app_mode(
+                    &mut guard.remembered_app_modes,
+                    exe.clone(),
+                    effective.vietnamese_enabled,
+                );
+            }
+            let vi = effective.vietnamese_enabled;
             guard.engine.set_config(effective);
             let has_clip = compute_has_clipboard_snippet(&guard.engine);
-            self.has_clipboard_snippet.store(has_clip, Ordering::Relaxed);
-            (prev_vi != vi, vi, exe, cfg, guard.platform_settings.clone())
+            let prev_clip = self.has_clipboard_snippet.swap(has_clip, Ordering::Relaxed);
+            (
+                explicit_vi_change && prev_effective_vi != vi,
+                vi,
+                exe,
+                cfg,
+                guard.platform_settings.clone(),
+                has_clip && !prev_clip,
+            )
         };
+        if clip_became_active {
+            crate::clipboard::request_clipboard_cache_refresh();
+        }
         if vi_changed {
+            crate::hook::play_switch_sound_if_enabled(self, vi_enabled);
             self.emit(PlatformEvent::ModeChanged {
                 vietnamese_enabled: vi_enabled,
                 app_exe: exe,
                 hud_point: None,
+                from_per_app_rule: false,
             });
         }
         self.emit(PlatformEvent::TrayConfigUpdated {
@@ -736,47 +888,28 @@ impl SharedState {
         normalize_per_app_rules(&mut settings.per_app_rules);
         normalize_per_app_overrides(&mut settings.per_app_overrides);
         self.sync_platform_atomics(&settings);
-        let bypass_change = {
+        let (bypass_change, clip_became_active) = {
             let mut guard = self.lock_core();
             guard.platform_settings = settings;
+            let mut clip_now = false;
             // Re-apply per-app overrides for current external app (never over MinKey itself!)
             if !self.self_window_focused.load(Ordering::Relaxed) {
                 let exe = guard.current_app.exe_name.to_ascii_lowercase();
-                let mut effective = apply_per_app_override(
-                    &guard.base_engine_config,
-                    &guard.platform_settings.per_app_overrides,
-                    &exe,
-                );
+                let mut effective = if guard.platform_settings.smart_per_app_enabled {
+                    apply_per_app_override(
+                        &guard.base_engine_config,
+                        &guard.platform_settings.per_app_overrides,
+                        &exe,
+                    )
+                } else {
+                    guard.base_engine_config.clone()
+                };
                 effective.vietnamese_enabled = guard.engine.config().vietnamese_enabled;
                 guard.engine.set_config(effective);
                 let has_clip = compute_has_clipboard_snippet(&guard.engine);
-                self.has_clipboard_snippet.store(has_clip, Ordering::Relaxed);
+                let prev_clip = self.has_clipboard_snippet.swap(has_clip, Ordering::Relaxed);
+                clip_now = has_clip && !prev_clip;
             }
-            let reason = if self.self_window_focused.load(Ordering::Relaxed) {
-                None
-            } else {
-                compute_bypass_reason(&guard.platform_settings, &guard.current_app)
-            };
-            let bypass = reason.is_some();
-            let prev = self.bypassed_now.swap(bypass, Ordering::Relaxed);
-            if prev != bypass {
-                Some((bypass, reason))
-            } else {
-                None
-            }
-        };
-        if let Some((bypassed, reason)) = bypass_change {
-            self.emit(PlatformEvent::BypassStateChanged { bypassed, reason });
-        }
-    }
-
-    pub fn update_platform_settings_from_tray(&self, mut settings: PlatformSettings) {
-        normalize_per_app_rules(&mut settings.per_app_rules);
-        normalize_per_app_overrides(&mut settings.per_app_overrides);
-        self.sync_platform_atomics(&settings);
-        let (engine, platform, bypass_change) = {
-            let mut guard = self.lock_core();
-            guard.platform_settings = settings.clone();
             let reason = if self.self_window_focused.load(Ordering::Relaxed) {
                 None
             } else {
@@ -789,8 +922,58 @@ impl SharedState {
             } else {
                 None
             };
-            (guard.base_engine_config.clone(), settings, ch)
+            (ch, clip_now)
         };
+        if clip_became_active {
+            crate::clipboard::request_clipboard_cache_refresh();
+        }
+        if let Some((bypassed, reason)) = bypass_change {
+            self.emit(PlatformEvent::BypassStateChanged { bypassed, reason });
+        }
+    }
+
+    pub fn update_platform_settings_from_tray(&self, mut settings: PlatformSettings) {
+        normalize_per_app_rules(&mut settings.per_app_rules);
+        normalize_per_app_overrides(&mut settings.per_app_overrides);
+        self.sync_platform_atomics(&settings);
+        let (engine, platform, bypass_change, clip_became_active) = {
+            let mut guard = self.lock_core();
+            guard.platform_settings = settings.clone();
+            let mut clip_now = false;
+            if !self.self_window_focused.load(Ordering::Relaxed) {
+                let exe = guard.current_app.exe_name.to_ascii_lowercase();
+                let mut effective = if guard.platform_settings.smart_per_app_enabled {
+                    apply_per_app_override(
+                        &guard.base_engine_config,
+                        &guard.platform_settings.per_app_overrides,
+                        &exe,
+                    )
+                } else {
+                    guard.base_engine_config.clone()
+                };
+                effective.vietnamese_enabled = guard.engine.config().vietnamese_enabled;
+                guard.engine.set_config(effective);
+                let has_clip = compute_has_clipboard_snippet(&guard.engine);
+                let prev_clip = self.has_clipboard_snippet.swap(has_clip, Ordering::Relaxed);
+                clip_now = has_clip && !prev_clip;
+            }
+            let reason = if self.self_window_focused.load(Ordering::Relaxed) {
+                None
+            } else {
+                compute_bypass_reason(&guard.platform_settings, &guard.current_app)
+            };
+            let bypass = reason.is_some();
+            let prev = self.bypassed_now.swap(bypass, Ordering::Relaxed);
+            let ch = if prev != bypass {
+                Some((bypass, reason))
+            } else {
+                None
+            };
+            (guard.base_engine_config.clone(), settings, ch, clip_now)
+        };
+        if clip_became_active {
+            crate::clipboard::request_clipboard_cache_refresh();
+        }
         if let Some((bypassed, reason)) = bypass_change {
             self.emit(PlatformEvent::BypassStateChanged { bypassed, reason });
         }
@@ -808,21 +991,36 @@ impl SharedState {
             .store(settings.esc_restore_raw_word, Ordering::Relaxed);
         self.sound_feedback_on_switch
             .store(settings.sound_feedback_on_switch, Ordering::Relaxed);
+        self.snippet_multiline_shift_enter
+            .store(settings.snippet_multiline_shift_enter, Ordering::Relaxed);
+        self.vi_custom_hotkey_packed.store(
+            settings
+                .vi_toggle_custom_hotkey
+                .as_ref()
+                .map(pack_hotkey)
+                .unwrap_or(0),
+            Ordering::Relaxed,
+        );
         self.ai_hotkey_packed
             .store(pack_hotkey(&settings.ai_hotkey), Ordering::Relaxed);
-        self.quick_convert_hotkey_packed
-            .store(pack_hotkey(&settings.quick_convert_hotkey), Ordering::Relaxed);
-    }
-
-    pub fn snippets(&self) -> Vec<SnippetEntry> {
-        self.lock_core().engine.snippets().entries().to_vec()
+        self.quick_convert_hotkey_packed.store(
+            pack_hotkey(&settings.quick_convert_hotkey),
+            Ordering::Relaxed,
+        );
     }
 
     pub fn set_snippets(&self, entries: Vec<SnippetEntry>) {
-        let mut guard = self.lock_core();
-        guard.engine.snippets_mut().set_entries(entries);
-        let has_clip = compute_has_clipboard_snippet(&guard.engine);
-        self.has_clipboard_snippet.store(has_clip, Ordering::Relaxed);
+        let has_clip = {
+            let mut guard = self.lock_core();
+            guard.engine.snippets_mut().set_entries(entries);
+            let has_clip = compute_has_clipboard_snippet(&guard.engine);
+            self.has_clipboard_snippet
+                .store(has_clip, Ordering::Relaxed);
+            has_clip
+        };
+        if has_clip {
+            crate::clipboard::request_clipboard_cache_refresh();
+        }
     }
 
     /// Lock-free O(1) check whether any enabled snippet references `{{clipboard}}`.
@@ -844,7 +1042,7 @@ impl SharedState {
             guard.base_engine_config.vietnamese_enabled = next;
             let exe = guard.current_app.exe_name.to_ascii_lowercase();
             if !exe.is_empty() && !self.self_window_focused.load(Ordering::Relaxed) {
-                guard.remembered_app_modes.insert(exe.clone(), next);
+                insert_remembered_app_mode(&mut guard.remembered_app_modes, exe.clone(), next);
             }
             (next, exe)
         };
@@ -855,30 +1053,9 @@ impl SharedState {
             vietnamese_enabled: next_vi,
             app_exe: exe,
             hud_point: None,
+            from_per_app_rule: false,
         });
         next_vi
-    }
-
-    pub fn set_vietnamese_mode(&self, enabled: bool) {
-        let (changed, exe) = {
-            let mut guard = self.lock_core();
-            let prev = guard.engine.config().vietnamese_enabled;
-            guard.engine.set_vietnamese_enabled(enabled);
-            guard.base_engine_config.vietnamese_enabled = enabled;
-            let exe = guard.current_app.exe_name.to_ascii_lowercase();
-            if !exe.is_empty() && !self.self_window_focused.load(Ordering::Relaxed) {
-                guard.remembered_app_modes.insert(exe.clone(), enabled);
-            }
-            (prev != enabled, exe)
-        };
-
-        if changed {
-            self.emit(PlatformEvent::ModeChanged {
-                vietnamese_enabled: enabled,
-                app_exe: exe,
-                hud_point: None,
-            });
-        }
     }
 
     pub fn current_input_key_seq(&self) -> u64 {
@@ -985,7 +1162,8 @@ impl SharedState {
                 self.has_pending_buffer_mirror
                     .store(guard.engine.has_pending_buffer(), Ordering::Relaxed);
                 let has_clip = compute_has_clipboard_snippet(&guard.engine);
-                self.has_clipboard_snippet.store(has_clip, Ordering::Relaxed);
+                self.has_clipboard_snippet
+                    .store(has_clip, Ordering::Relaxed);
             }
             if prev_bypass {
                 self.emit(PlatformEvent::BypassStateChanged {
@@ -1041,12 +1219,16 @@ impl SharedState {
                 .store(false, Ordering::Relaxed);
 
             let exe_lower = app.exe_name.to_ascii_lowercase();
-            // Apply optional per-app overrides (Charset / InputMethod / Snippets) on top of base config (`FEAT-12`)
-            let mut effective_cfg = apply_per_app_override(
-                &guard.base_engine_config,
-                &guard.platform_settings.per_app_overrides,
-                &exe_lower,
-            );
+            // Apply optional per-app overrides (Charset / InputMethod / Snippets) ONLY when `smart_per_app_enabled` is ON
+            let mut effective_cfg = if guard.platform_settings.smart_per_app_enabled {
+                apply_per_app_override(
+                    &guard.base_engine_config,
+                    &guard.platform_settings.per_app_overrides,
+                    &exe_lower,
+                )
+            } else {
+                guard.base_engine_config.clone()
+            };
             effective_cfg.vietnamese_enabled = guard.engine.config().vietnamese_enabled;
 
             if guard.platform_settings.smart_per_app_enabled && !exe_lower.is_empty() {
@@ -1079,7 +1261,8 @@ impl SharedState {
             self.has_pending_buffer_mirror
                 .store(guard.engine.has_pending_buffer(), Ordering::Relaxed);
             let has_clip = compute_has_clipboard_snippet(&guard.engine);
-            self.has_clipboard_snippet.store(has_clip, Ordering::Relaxed);
+            self.has_clipboard_snippet
+                .store(has_clip, Ordering::Relaxed);
             guard.current_app = app.clone();
         }
 
@@ -1094,6 +1277,7 @@ impl SharedState {
                 vietnamese_enabled: vi,
                 app_exe: exe,
                 hud_point: None,
+                from_per_app_rule: true,
             });
         }
     }
@@ -1106,7 +1290,7 @@ impl SharedState {
         self.process_backspace_inner(Some(input_ctx), start_ts)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn process_backspace_locked(
         &self,
         start_ts: Instant,
@@ -1175,7 +1359,7 @@ impl SharedState {
     ) -> (KeyAction, InjectionMode, String) {
         let telemetry = self.telemetry_active.load(Ordering::Relaxed);
         let self_focused = self.self_window_focused.load(Ordering::Relaxed);
-        let (action, mode, exe, telemetry_ev) = {
+        let (action, mode, exe, telemetry_ev, stats_ev) = {
             let mut guard = self.lock_core();
             let _ = guard.sync_context_locked(
                 input_ctx,
@@ -1212,10 +1396,23 @@ impl SharedState {
             } else {
                 None
             };
-            (res.action, mode, exe, ev)
+            let stats = if res.restored_to_english {
+                Some(PlatformEvent::TypingStatsDelta {
+                    vietnamese_words: 0,
+                    english_restores: 1,
+                    snippet_expansions: 0,
+                    chars_saved: 0,
+                })
+            } else {
+                None
+            };
+            (res.action, mode, exe, ev, stats)
         };
         if let Some(ev) = telemetry_ev {
             self.emit(ev);
+        }
+        if let Some(st) = stats_ev {
+            self.emit(st);
         }
         (action, mode, exe)
     }
@@ -1230,7 +1427,7 @@ impl SharedState {
         self.process_char_inner(ch, ctx, Some(input_ctx), start_ts)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn process_char_locked(
         &self,
         ch: char,
@@ -1275,56 +1472,29 @@ impl SharedState {
             let elapsed_us = start_ts.elapsed().as_micros() as u64;
             self.record_latency_us(elapsed_us);
 
-            // Lightweight productivity stats on word boundary commits (`FEAT-11`)
-            let stats = if !ch.is_alphanumeric() && prev_chars > 0 {
-                match &res.action {
-                    KeyAction::Replace {
-                        backspace_count,
-                        insert_text,
-                        ..
-                    } => {
-                        let ins_chars = insert_text.chars().count();
-                        if ins_chars > backspace_count + 2 {
-                            // Dynamic snippet expansion!
-                            let saved = ins_chars.saturating_sub(*backspace_count + 1) as u64;
-                            Some(PlatformEvent::TypingStatsDelta {
-                                vietnamese_words: 0,
-                                english_restores: 0,
-                                snippet_expansions: 1,
-                                chars_saved: saved,
-                            })
-                        } else if prev_has_vn && insert_text.is_ascii() {
-                            // Smart English auto-restore!
-                            Some(PlatformEvent::TypingStatsDelta {
-                                vietnamese_words: 0,
-                                english_restores: 1,
-                                snippet_expansions: 0,
-                                chars_saved: 0,
-                            })
-                        } else if prev_has_vn {
-                            Some(PlatformEvent::TypingStatsDelta {
-                                vietnamese_words: 1,
-                                english_restores: 0,
-                                snippet_expansions: 0,
-                                chars_saved: 0,
-                            })
-                        } else {
-                            None
-                        }
-                    }
-                    KeyAction::PassThrough => {
-                        if prev_has_vn {
-                            Some(PlatformEvent::TypingStatsDelta {
-                                vietnamese_words: 1,
-                                english_restores: 0,
-                                snippet_expansions: 0,
-                                chars_saved: 0,
-                            })
-                        } else {
-                            None
-                        }
-                    }
-                }
+            // Accurate productivity stats driven directly by `ProcessResult` flags (zero fragile heuristics!)
+            let stats = if let Some(ref expanded) = res.expanded_snippet {
+                let saved = expanded.chars().count().saturating_sub(prev_chars) as u64;
+                Some(PlatformEvent::TypingStatsDelta {
+                    vietnamese_words: 0,
+                    english_restores: 0,
+                    snippet_expansions: 1,
+                    chars_saved: saved,
+                })
+            } else if res.restored_to_english {
+                Some(PlatformEvent::TypingStatsDelta {
+                    vietnamese_words: 0,
+                    english_restores: 1,
+                    snippet_expansions: 0,
+                    chars_saved: 0,
+                })
+            } else if !pending && prev_chars > 0 && prev_has_vn {
+                Some(PlatformEvent::TypingStatsDelta {
+                    vietnamese_words: 1,
+                    english_restores: 0,
+                    snippet_expansions: 0,
+                    chars_saved: 0,
+                })
             } else {
                 None
             };
@@ -1448,6 +1618,18 @@ fn find_rule_case_insensitive(
     })
 }
 
+const MAX_REMEMBERED_APPS: usize = 200;
+
+fn insert_remembered_app_mode(map: &mut HashMap<String, bool>, exe_lower: String, vi: bool) {
+    if map.len() >= MAX_REMEMBERED_APPS
+        && !map.contains_key(&exe_lower)
+        && let Some(first_key) = map.keys().next().cloned()
+    {
+        map.remove(&first_key);
+    }
+    map.insert(exe_lower, vi);
+}
+
 fn compute_bypass_reason(settings: &PlatformSettings, app: &ForegroundAppInfo) -> Option<String> {
     if settings.game_fullscreen_bypass && app.is_fullscreen {
         let label = if app.exe_name.is_empty() {
@@ -1457,10 +1639,12 @@ fn compute_bypass_reason(settings: &PlatformSettings, app: &ForegroundAppInfo) -
         };
         return Some(format!("Game Fullscreen ({label})"));
     }
-    if matches!(
-        find_rule_case_insensitive(&settings.per_app_rules, &app.exe_name.to_ascii_lowercase()),
-        Some(AppInputRule::BypassHook)
-    ) {
+    if settings.smart_per_app_enabled
+        && matches!(
+            find_rule_case_insensitive(&settings.per_app_rules, &app.exe_name.to_ascii_lowercase()),
+            Some(AppInputRule::BypassHook)
+        )
+    {
         return Some(format!("Per-App Bypass ({})", app.exe_name));
     }
     None
@@ -1653,8 +1837,71 @@ mod tests {
 
         // 5. Stale word expiry (`>= STALE_WORD_TIMEOUT`): typing after an idle pause never drags old word!
         let t_later = t0 + STALE_WORD_TIMEOUT + Duration::from_secs(1);
-        let (act_c, _, _) = state.process_char_in_context('c', &snippet_ctx, caret_shift_ctx, t_later);
+        let (act_c, _, _) =
+            state.process_char_in_context('c', &snippet_ctx, caret_shift_ctx, t_later);
         assert_eq!(act_c, KeyAction::PassThrough);
         assert_eq!(state.lock_core().engine.current_word_utf8(), "c");
+    }
+
+    #[test]
+    fn test_v073_typing_stats_delta_short_snippet_and_esc_restore() {
+        let state = SharedState::new(EngineConfig::default(), PlatformSettings::default());
+        state.set_snippets(vec![SnippetEntry {
+            trigger: "ok".to_string(),
+            expansion: "OK".to_string(),
+            category: "Test".to_string(),
+            enabled: true,
+            case_sensitive: false,
+        }]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.subscribe(tx);
+
+        let ctx = InputWindowContext {
+            fg_hwnd: 7001,
+            focus_hwnd: Some(7002),
+            caret_hwnd: None,
+            click_seq: Some(1),
+        };
+        let snippet_ctx = SnippetContext::default();
+        let t0 = Instant::now();
+
+        // 1. Short snippet ("ok" -> "OK", same char length!) MUST increment `snippets_expanded`
+        for ch in "ok ".chars() {
+            let _ = state.process_char_in_context(ch, &snippet_ctx, ctx, t0);
+        }
+        // 2. English word auto-restore ("windows ") MUST increment `english_words_restored`
+        for ch in "windows ".chars() {
+            let _ = state.process_char_in_context(ch, &snippet_ctx, ctx, t0);
+        }
+        // 3. Explicit Esc restore ("vieejt" -> Esc) MUST increment `english_words_restored`
+        for ch in "vieejt".chars() {
+            let _ = state.process_char_in_context(ch, &snippet_ctx, ctx, t0);
+        }
+        let _ = state.restore_raw_word_in_context(ctx, t0);
+
+        let events: Vec<_> = rx.try_iter().collect();
+        let total_snippets: u64 = events
+            .iter()
+            .filter_map(|e| match e {
+                PlatformEvent::TypingStatsDelta {
+                    snippet_expansions, ..
+                } => Some(*snippet_expansions),
+                _ => None,
+            })
+            .sum();
+        let total_restores: u64 = events
+            .iter()
+            .filter_map(|e| match e {
+                PlatformEvent::TypingStatsDelta {
+                    english_restores, ..
+                } => Some(*english_restores),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(total_snippets, 1, "Short snippet expansion must be counted");
+        assert!(
+            total_restores >= 2,
+            "Both auto-English restore and Esc restore must be counted (got {total_restores})"
+        );
     }
 }

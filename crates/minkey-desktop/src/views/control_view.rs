@@ -1,12 +1,13 @@
 use iced::widget::{button, column, container, row, space, text, text_input};
 use iced::{Alignment, Element, Length, Padding};
-use minkey_core::{Charset, InputMethod, Tone};
+use minkey_core::{InputMethod, Tone};
 use minstudio_ui::fonts::{DISPLAY_SEMIBOLD, MONO_MEDIUM, UI_SEMIBOLD};
 use minstudio_ui::theme::ghost_btn_style;
 use minstudio_ui::widgets::{keycap, v_divider};
 use minstudio_ui::{focus_column_stage, focus_stage_frame};
 
-use crate::app::{Message, MinKeyApp, NavTab, input_method_vn_name};
+use crate::app::{Message, MinKeyApp, NavTab};
+use crate::i18n::{charset_short, input_method_name, input_method_upper, tone_label, tr};
 use crate::icons::IconKind;
 use crate::theme::{
     PaletteTokens, focus_sandbox_container_style, focus_toggle_capsule_style, focus_toggle_ink,
@@ -38,34 +39,14 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
     let t = p.to_studio_theme();
     let eng = app.engine();
     let plat = app.platform();
-    let vi = eng.vietnamese_enabled;
+    let vi = app.runtime_vietnamese_enabled;
     let is_vi = app.ui_is_vi();
 
-    let method_name = input_method_vn_name(eng.input_method);
-    let method_upper = match eng.input_method {
-        InputMethod::Telex => "TELEX",
-        InputMethod::SimpleTelex => "SIMPLE TELEX",
-        InputMethod::Vni => "VNI",
-        InputMethod::Viqr => "VIQR",
-        InputMethod::Custom => {
-            if is_vi {
-                "TUỲ CHỈNH"
-            } else {
-                "CUSTOM"
-            }
-        }
-    };
-    let charset_short = match eng.charset {
-        Charset::Unicode => "Unicode",
-        Charset::UnicodeComposite => "NFD",
-        Charset::VniWindows => "VNI Win",
-        Charset::Tcvn3 => "TCVN3",
-        Charset::Cp1258 => "CP1258",
-    };
+    let method_name = input_method_name(eng.input_method, is_vi);
+    let method_upper = input_method_upper(eng.input_method, is_vi);
+    let cs_short = charset_short(eng.charset);
 
-    // -------------------------------------------------------------------------
-    // 1. TOP CENTERED DYNAMIC ISLAND (Hook Health · Active App · Telex/VNI · Live Status)
-    // -------------------------------------------------------------------------
+    // 1. TOP CENTERED DYNAMIC ISLAND
     let led_color = if app.bypass_reason.is_some() {
         p.warn
     } else if vi {
@@ -75,11 +56,7 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
     };
 
     let latency_text = if app.last_latency_us == 0 {
-        if is_vi {
-            "Sẵn sàng".to_string()
-        } else {
-            "Ready".to_string()
-        }
+        tr(is_vi, "Sẵn sàng", "Ready").to_string()
     } else {
         format!("{} µs", app.last_latency_us)
     };
@@ -123,44 +100,49 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
         .padding(Padding::from([3, 8]))
         .style(ghost_btn_style(t, false, 999.0))
         .on_press(Message::ToggleVietnamese),
-        if is_vi {
-            "Trạng thái bộ gõ & độ trễ Native Rust (Nhấn chuyển VI/EN)"
-        } else {
-            "Live IME status & Native Rust latency (Click to toggle VI/EN)"
-        },
+        tr(
+            is_vi,
+            "Trạng thái bộ gõ & độ trễ Native Rust (Nhấn chuyển VI/EN)",
+            "Live IME status & Native Rust latency (Click to toggle VI/EN)",
+        ),
         p,
     );
 
     let hook_health_btn = tip_top(
-        button(
-            text(hook_app_label)
-                .font(MONO_MEDIUM)
-                .size(10.5)
-                .color(if app.bypass_reason.is_some() {
-                    p.warn
-                } else {
-                    p.text_secondary
-                }),
-        )
+        button(text(hook_app_label).font(MONO_MEDIUM).size(10.5).color(
+            if app.bypass_reason.is_some() {
+                p.warn
+            } else {
+                p.text_secondary
+            },
+        ))
         .padding(Padding::from([3, 8]))
         .style(ghost_btn_style(t, false, 999.0))
         .on_press(Message::SelectTab(NavTab::Apps)),
-        if is_vi {
-            "Ứng dụng hiện hành & sức khoẻ Keyboard Hook (Mở Quy tắc Ứng dụng)"
-        } else {
-            "Active app & Keyboard Hook health (Open Smart App Rules)"
-        },
+        tr(
+            is_vi,
+            "Ứng dụng hiện hành & sức khoẻ Keyboard Hook (Mở Quy tắc Ứng dụng)",
+            "Active app & Keyboard Hook health (Open Smart App Rules)",
+        ),
         p,
     );
 
     let telex_island_btn = button(text("Telex").font(UI_SEMIBOLD).size(10.5))
         .padding(Padding::from([3, 8]))
-        .style(ghost_btn_style(t, eng.input_method == InputMethod::Telex, 999.0))
+        .style(ghost_btn_style(
+            t,
+            eng.input_method == InputMethod::Telex,
+            999.0,
+        ))
         .on_press(Message::SetInputMethod(InputMethod::Telex));
 
     let vni_island_btn = button(text("VNI").font(UI_SEMIBOLD).size(10.5))
         .padding(Padding::from([3, 8]))
-        .style(ghost_btn_style(t, eng.input_method == InputMethod::Vni, 999.0))
+        .style(ghost_btn_style(
+            t,
+            eng.input_method == InputMethod::Vni,
+            999.0,
+        ))
         .on_press(Message::SetInputMethod(InputMethod::Vni));
 
     let mut island_row = row![
@@ -178,9 +160,9 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
         island_row = island_row.push(status_pill(p, PillTone::Accent, method_name));
     }
 
-    island_row = island_row.push(
+    island_row = island_row.push(tip_top(
         button(
-            text(charset_short)
+            text(cs_short)
                 .font(MONO_MEDIUM)
                 .size(10.0)
                 .color(p.text_muted),
@@ -188,11 +170,15 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
         .padding(Padding::from([3, 7]))
         .style(ghost_btn_style(t, false, 999.0))
         .on_press(Message::SelectTab(NavTab::Engine)),
-    );
+        tr(
+            is_vi,
+            "Bảng mã đầu ra hiện tại (Nhấn để cấu hình Bộ gõ)",
+            "Active output charset (Click to configure Engine)",
+        ),
+        p,
+    ));
 
-    // -------------------------------------------------------------------------
-    // 2. CENTERED FOCAL HERO STAGE (Open See-Through Canvas + Glowing V/E Centerpiece)
-    // -------------------------------------------------------------------------
+    // 2. CENTERED FOCAL HERO STAGE
     let mut hero_stack = column![]
         .spacing(14)
         .width(Length::Fill)
@@ -213,11 +199,11 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
                     .font(semibold_font())
                     .color(p.warn),
                     space::horizontal(),
-                    text(if is_vi {
-                        "Ô thử bên dưới vẫn gõ bình thường"
-                    } else {
-                        "Live sandbox remains active below"
-                    })
+                    text(tr(
+                        is_vi,
+                        "Ô thử bên dưới vẫn gõ bình thường",
+                        "Live sandbox remains active below",
+                    ))
                     .size(10.5)
                     .color(p.text_secondary),
                 ]
@@ -232,13 +218,11 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
     let hero_title = if vi {
         format!(
             "{} · {}",
-            if is_vi { "TIẾNG VIỆT" } else { "VIETNAMESE" },
+            tr(is_vi, "TIẾNG VIỆT", "VIETNAMESE"),
             method_upper
         )
-    } else if is_vi {
-        "TIẾNG ANH · EN".to_string()
     } else {
-        "ENGLISH · DIRECT".to_string()
+        tr(is_vi, "TIẾNG ANH · EN", "ENGLISH · DIRECT").to_string()
     };
 
     let hotkey_summary = plat.vi_toggle_hotkey_summary();
@@ -281,7 +265,7 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
 
     hero_stack = hero_stack.push(centerpiece_toggle);
 
-    // 2B. Clean Compact Input Method Pills directly below centerpiece
+    // 2B. Compact Input Method Pills
     let methods = if is_vi {
         &HERO_METHODS_VI
     } else {
@@ -290,12 +274,8 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
     let method_pills = segmented_bar(p, methods, eng.input_method, Message::SetInputMethod, false);
     hero_stack = hero_stack.push(method_pills);
 
-    // 2C. Minimalist Live Typing Sandbox Input + Inline Syllable Breakdown Chips
-    let sandbox_placeholder = if is_vi {
-        "gõ tiếng Việt nhanh..."
-    } else {
-        "type Vietnamese here..."
-    };
+    // 2C. Minimalist Live Typing Sandbox Input + Syllable Breakdown Chips
+    let sandbox_placeholder = tr(is_vi, "gõ tiếng Việt nhanh...", "type Vietnamese here...");
 
     let mut sandbox_inner = row![
         text_input(sandbox_placeholder, &app.sandbox_text)
@@ -310,14 +290,14 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
 
     if !app.sandbox_text.is_empty() {
         sandbox_inner = sandbox_inner.push(
-            button(text(if is_vi { "Xoá" } else { "Clear" }).size(10.5))
+            button(text(tr(is_vi, "Xoá", "Clear")).size(10.5))
                 .padding(Padding::from([3, 9]))
                 .on_press(Message::SandboxClear)
                 .style(secondary_button_style(p, 999.0)),
         );
     } else {
         sandbox_inner = sandbox_inner.push(
-            button(text(if is_vi { "Mẫu" } else { "Sample" }).size(10.5))
+            button(text(tr(is_vi, "Mẫu", "Sample")).size(10.5))
                 .padding(Padding::from([3, 9]))
                 .on_press(Message::SandboxInsertSample("Tiếng Việt mượt mà"))
                 .style(secondary_button_style(p, 999.0)),
@@ -330,7 +310,6 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
         .padding(Padding::from([9, 14]))
         .style(focus_sandbox_container_style(p, t));
 
-    // Inline syllable breakdown / word preview chips + live typing stats
     let mut chips_row = row![].spacing(6).align_y(Alignment::Center);
     if !app.live_word.is_empty() {
         chips_row = chips_row.push(status_pill(p, PillTone::Accent, app.live_word.as_str()));
@@ -357,18 +336,20 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
         for word in app.sandbox_text.split_whitespace().take(4) {
             chips_row = chips_row.push(focus_syllable_chip(p, word, false));
         }
-    } else if is_vi {
-        chips_row = chips_row
-            .push(focus_syllable_chip(p, "Âm đầu", false))
-            .push(focus_syllable_chip(p, "Âm chính", false))
-            .push(focus_syllable_chip(p, "Âm cuối", false))
-            .push(focus_syllable_chip(p, "Thanh", false));
     } else {
         chips_row = chips_row
-            .push(focus_syllable_chip(p, "Initial", false))
-            .push(focus_syllable_chip(p, "Nucleus", false))
-            .push(focus_syllable_chip(p, "Coda", false))
-            .push(focus_syllable_chip(p, "Tone", false));
+            .push(focus_syllable_chip(
+                p,
+                tr(is_vi, "Âm đầu", "Initial"),
+                false,
+            ))
+            .push(focus_syllable_chip(
+                p,
+                tr(is_vi, "Âm chính", "Nucleus"),
+                false,
+            ))
+            .push(focus_syllable_chip(p, tr(is_vi, "Âm cuối", "Coda"), false))
+            .push(focus_syllable_chip(p, tr(is_vi, "Thanh", "Tone"), false));
     }
 
     let stats = &app.store.typing_stats;
@@ -405,12 +386,14 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
 
     hero_stack = hero_stack.push(sandbox_group);
 
-    // 2D. Quick AI Command Bar Trigger Capsule + Compact Smart Context Pills Row
-    let ai_hotkey = plat.ai_hotkey.display_label();
-    let ai_label = if ai_hotkey == "Đã tắt" {
+    // 2D. Quick AI Command Bar Trigger + Smart Context Pills Row
+    let ai_label = if !plat.ai_hotkey.is_enabled() {
         "AI Command Bar".to_string()
     } else {
-        format!("{} · AI", ai_hotkey.replace(" + ", "+"))
+        format!(
+            "{} · AI",
+            plat.ai_hotkey.display_label().replace(" + ", "+")
+        )
     };
 
     let ai_capsule = tip_top(
@@ -423,11 +406,11 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
             app.active_profile().ai.enabled,
             Message::OpenAiBar,
         ),
-        if is_vi {
-            "Mở nhanh AI Command Bar (Sửa dấu, dịch song ngữ, viết lại)"
-        } else {
-            "Launch Inline AI Command Bar (Restore accents, translate, rewrite)"
-        },
+        tr(
+            is_vi,
+            "Mở nhanh AI Command Bar (Sửa dấu, dịch song ngữ, viết lại)",
+            "Launch Inline AI Command Bar (Restore accents, translate, rewrite)",
+        ),
         p,
     );
 
@@ -441,30 +424,29 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
             eng.smart_english_restore,
             Message::SetSmartEnglish(!eng.smart_english_restore),
         ),
-        if is_vi {
-            "Smart English Restore: Tự giữ nguyên từ tiếng Anh, URL & tên biến code"
-        } else {
-            "Smart English Restore: Auto-preserve English words, URLs & code identifiers"
-        },
+        tr(
+            is_vi,
+            "Smart English Restore: Tự giữ nguyên từ tiếng Anh, URL & tên biến code",
+            "Smart English Restore: Auto-preserve English words, URLs & code identifiers",
+        ),
         p,
     );
 
-    let per_app_label = if is_vi { "Theo App" } else { "Per-App" };
     let per_app_capsule = tip_top(
         focus_quick_capsule(
             p,
             t,
             IconKind::Layers,
             p.feat_violet,
-            per_app_label,
+            tr(is_vi, "Theo App", "Per-App"),
             plat.smart_per_app_enabled,
             Message::SetSmartPerApp(!plat.smart_per_app_enabled),
         ),
-        if is_vi {
-            "Smart Per-App: Nhớ trạng thái VI/EN riêng cho từng ứng dụng"
-        } else {
-            "Smart Per-App: Remember VI/EN mode individually per application"
-        },
+        tr(
+            is_vi,
+            "Smart Per-App: Nhớ trạng thái VI/EN riêng cho từng ứng dụng",
+            "Smart Per-App: Remember VI/EN mode individually per application",
+        ),
         p,
     );
 
@@ -478,11 +460,11 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
             plat.show_floating_hud,
             Message::SetShowFloatingHud(!plat.show_floating_hud),
         ),
-        if is_vi {
-            "Floating Caret HUD: Hiện nhãn VI/EN siêu gọn ngay tại con trỏ"
-        } else {
-            "Floating Caret HUD: Show compact VI/EN indicator right at caret"
-        },
+        tr(
+            is_vi,
+            "Floating Caret HUD: Hiện nhãn VI/EN siêu gọn ngay tại con trỏ",
+            "Floating Caret HUD: Show compact VI/EN indicator right at caret",
+        ),
         p,
     );
 
@@ -496,11 +478,11 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
             plat.game_fullscreen_bypass,
             Message::SetGameBypass(!plat.game_fullscreen_bypass),
         ),
-        if is_vi {
-            "Chế độ Game: Tự bypass hook khi chơi Game toàn màn hình"
-        } else {
-            "Game Mode: Auto-bypass keyboard hook in fullscreen Direct3D/Vulkan games"
-        },
+        tr(
+            is_vi,
+            "Chế độ Game: Tự bypass hook khi chơi Game toàn màn hình",
+            "Game Mode: Auto-bypass keyboard hook in fullscreen Direct3D/Vulkan games",
+        ),
         p,
     );
 
@@ -518,26 +500,4 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
 
     let hero_stage = focus_stage_frame(t, 680.0, 24, hero_stack);
     focus_column_stage(t, island_row, hero_stage)
-}
-
-fn tone_label(tone: Tone, is_vi: bool) -> &'static str {
-    if is_vi {
-        match tone {
-            Tone::Ngang => "Ngang",
-            Tone::Sac => "Sắc",
-            Tone::Huyen => "Huyền",
-            Tone::Hoi => "Hỏi",
-            Tone::Nga => "Ngã",
-            Tone::Nang => "Nặng",
-        }
-    } else {
-        match tone {
-            Tone::Ngang => "Level",
-            Tone::Sac => "Acute",
-            Tone::Huyen => "Grave",
-            Tone::Hoi => "Hook",
-            Tone::Nga => "Tilde",
-            Tone::Nang => "Dot",
-        }
-    }
 }

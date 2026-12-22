@@ -50,23 +50,27 @@ fn test_vk_mapper_digits_and_oem_symbols() {
 #[test]
 fn test_browser_autocomplete_mode_resolution() {
     assert_eq!(
-        InjectionMode::Auto.resolve_for_process("chrome.exe"),
+        InjectionMode::Auto.resolve_for_context("chrome.exe", true),
         InjectionMode::AutocompleteSafe
     );
     assert_eq!(
-        InjectionMode::Auto.resolve_for_process("msedge.exe"),
+        InjectionMode::Auto.resolve_for_context("msedge.exe", true),
         InjectionMode::AutocompleteSafe
     );
     assert_eq!(
-        InjectionMode::Auto.resolve_for_process("excel.exe"),
+        InjectionMode::Auto.resolve_for_context("arc.exe", true),
         InjectionMode::AutocompleteSafe
     );
     assert_eq!(
-        InjectionMode::Auto.resolve_for_process("notepad.exe"),
+        InjectionMode::Auto.resolve_for_context("excel.exe", false),
+        InjectionMode::AutocompleteSafe
+    );
+    assert_eq!(
+        InjectionMode::Auto.resolve_for_context("notepad.exe", false),
         InjectionMode::FastAtomic
     );
     assert_eq!(
-        InjectionMode::Auto.resolve_for_process("code.exe"),
+        InjectionMode::Auto.resolve_for_context("code.exe", false),
         InjectionMode::FastAtomic
     );
 }
@@ -76,29 +80,23 @@ fn test_real_windows_exe_icon_extraction_and_hud_clamping() {
     let (cx, cy) = minkey_platform_win::clamp_hud_to_monitor(100, -20);
     assert!(cx >= -10000 && cy >= -10000);
 
-    // Extract icon of Windows Notepad (`C:\Windows\System32\notepad.exe`) and verify PNG base64 header
+    // Extract icon of Windows Notepad (`C:\Windows\System32\notepad.exe`) and verify raw PNG signature
     let notepad = r"C:\Windows\System32\notepad.exe";
     if std::path::Path::new(notepad).exists() {
-        let data_url = minkey_platform_win::get_app_icon_data_url(notepad)
+        let png = minkey_platform_win::get_app_icon_png_bytes(notepad)
             .expect("should extract notepad.exe icon");
         assert!(
-            data_url.starts_with("data:image/png;base64,iVBORw0KGgo"),
-            "Invalid PNG base64 data URI: {}",
-            &data_url[..40.min(data_url.len())]
+            png.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+            "Invalid PNG signature in extracted icon ({} bytes)",
+            png.len()
         );
     }
 
     // Verify 4x supersampled Spatial Glass HUD rendering for both VI and EN
-    let vi_hud = minkey_platform_win::render_spatial_glass_hud(
-        true,
-        minkey_core::InputMethod::Telex,
-        144,
-    );
-    let en_hud = minkey_platform_win::render_spatial_glass_hud(
-        false,
-        minkey_core::InputMethod::Telex,
-        144,
-    );
+    let vi_hud =
+        minkey_platform_win::render_spatial_glass_hud(true, minkey_core::InputMethod::Telex, 144);
+    let en_hud =
+        minkey_platform_win::render_spatial_glass_hud(false, minkey_core::InputMethod::Telex, 144);
     assert_eq!(vi_hud.pixels.len(), (vi_hud.width * vi_hud.height) as usize);
     assert_eq!(en_hud.pixels.len(), (en_hud.width * en_hud.height) as usize);
     assert!(vi_hud.pixels.iter().any(|&px| (px >> 24) > 200));
@@ -125,7 +123,10 @@ fn test_supersampled_tray_badge_rendering() {
     assert_eq!(vi_32.len(), 32 * 32);
     assert_eq!(en_32.len(), 32 * 32);
     assert!(vi_32.iter().any(|&px| (px >> 24) > 220));
-    assert_ne!(vi_32, en_32, "VI and EN tray badges must be visually distinct");
+    assert_ne!(
+        vi_32, en_32,
+        "VI and EN tray badges must be visually distinct"
+    );
 
     if let Ok(dump_path) = std::env::var("MINKEY_TRAY_DUMP") {
         let vi_64 = minkey_platform_win::render_tray_badge_bgra(true, 64);
@@ -165,8 +166,9 @@ fn test_scheduled_task_xml_and_run_registry_parser() {
     );
     assert!(!xml_vis.contains("--minimized"));
 
-    let (exe1, min1) =
-        minkey_platform_win::parse_run_registry_value("\"C:\\Program Files\\MinKey\\minkey-app.exe\" --minimized\0");
+    let (exe1, min1) = minkey_platform_win::parse_run_registry_value(
+        "\"C:\\Program Files\\MinKey\\minkey-app.exe\" --minimized\0",
+    );
     assert_eq!(exe1, r"C:\Program Files\MinKey\minkey-app.exe");
     assert!(min1);
 
@@ -371,7 +373,10 @@ fn test_phys_mod_mask_self_heals_stale_bits_after_missed_keyup() {
     ts[6] = 1000; // MOD_LWIN index = 6
     let (effective, cleared) =
         reconcile_modifier_mask(MOD_LWIN, 0, &ts, 5000, STALE_MODIFIER_GRACE_MS);
-    assert_eq!(effective, 0, "Stale Win bit must NOT block typing after Win+L");
+    assert_eq!(
+        effective, 0,
+        "Stale Win bit must NOT block typing after Win+L"
+    );
     assert_eq!(cleared, MOD_LWIN);
 
     // 2. Ctrl+Alt+Del: both `MOD_LCTRL` and `MOD_LALT` dropped keyups -> both self-healed!
@@ -389,8 +394,13 @@ fn test_phys_mod_mask_self_heals_stale_bits_after_missed_keyup() {
     assert_eq!(clr_cad, MOD_LCTRL | MOD_LALT);
 
     // 3. Stale `MOD_LWIN` cleared while physically held `MOD_LSHIFT` (OS=DOWN) is preserved!
-    let (eff_mix, clr_mix) =
-        reconcile_modifier_mask(MOD_LWIN | MOD_LSHIFT, MOD_LSHIFT, &ts, 5000, STALE_MODIFIER_GRACE_MS);
+    let (eff_mix, clr_mix) = reconcile_modifier_mask(
+        MOD_LWIN | MOD_LSHIFT,
+        MOD_LSHIFT,
+        &ts,
+        5000,
+        STALE_MODIFIER_GRACE_MS,
+    );
     assert_eq!(eff_mix, MOD_LSHIFT);
     assert_eq!(clr_mix, MOD_LWIN);
 }
@@ -495,10 +505,11 @@ fn test_fullscreen_productivity_apps_not_bypassed_and_bypass_reason_sync() {
     );
 
     let events: Vec<_> = rx.try_iter().collect();
-    assert!(events.iter().any(|e| matches!(
-        e,
-        PlatformEvent::BypassStateChanged { bypassed: true, .. }
-    )));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, PlatformEvent::BypassStateChanged { bypassed: true, .. }))
+    );
 
     // Switching to regular Notepad clears bypass_reason and emits BypassStateChanged(false)
     state.handle_foreground_app_change(ForegroundAppInfo {
@@ -549,8 +560,14 @@ fn test_hud_styled_light_and_lite_modes_and_hardware_probe() {
             lite_mode: true,
         },
     );
-    assert_eq!(dark_quality.pixels.len(), (dark_quality.width * dark_quality.height) as usize);
-    assert_eq!(light_lite.pixels.len(), (light_lite.width * light_lite.height) as usize);
+    assert_eq!(
+        dark_quality.pixels.len(),
+        (dark_quality.width * dark_quality.height) as usize
+    );
+    assert_eq!(
+        light_lite.pixels.len(),
+        (light_lite.width * light_lite.height) as usize
+    );
     assert_ne!(
         dark_quality.pixels, light_lite.pixels,
         "Light/Lite HUD must render distinct pixels from Dark/Quality HUD"
@@ -603,7 +620,9 @@ fn test_v060_security_vk_mapper_msaa_hotkeys_and_per_app_isolation() {
     assert!(classify_browser_omnibox_name("Address and search bar"));
     assert!(classify_browser_omnibox_name("Thanh Địa chỉ và tìm kiếm"));
     assert!(classify_browser_omnibox_name("Địa chỉ"));
-    assert!(classify_browser_omnibox_name("Search with Google or enter address"));
+    assert!(classify_browser_omnibox_name(
+        "Search with Google or enter address"
+    ));
     assert!(!classify_browser_omnibox_name("Email address"));
     assert!(!classify_browser_omnibox_name("Địa chỉ nhà"));
     assert!(!classify_browser_omnibox_name("Địa chỉ giao hàng"));
@@ -766,4 +785,212 @@ fn test_v062_click_seq_caret_barrier_and_focus_role_filter() {
     assert!(!is_focus_role_input_context_shift(0x0C)); // ROLE_SYSTEM_MENUITEM
     assert!(!is_focus_role_input_context_shift(0x0D)); // ROLE_SYSTEM_TOOLTIP
     assert!(!is_focus_role_input_context_shift(0x24)); // ROLE_SYSTEM_OUTLINEITEM
+}
+
+#[test]
+fn test_v073_tray_base_config_isolation_per_app_flags_and_hotkeys() {
+    use minkey_core::{Charset, EngineConfig, InputMethod};
+    use minkey_platform_win::{
+        AppInputRule, CustomHotkey, ForegroundAppInfo, PerAppOverride, PlatformEvent,
+        PlatformSettings, SharedState,
+    };
+    use std::collections::HashMap;
+    use std::sync::mpsc;
+
+    let mut plat = PlatformSettings::default();
+    plat.per_app_rules
+        .insert("legacy.exe".to_string(), AppInputRule::ForceEnglish);
+    plat.per_app_overrides.insert(
+        "legacy.exe".to_string(),
+        PerAppOverride {
+            charset: Some(Charset::VniWindows),
+            input_method: Some(InputMethod::Vni),
+            snippets_enabled: Some(false),
+        },
+    );
+    plat.per_app_rules
+        .insert("game.exe".to_string(), AppInputRule::BypassHook);
+
+    let state = SharedState::new(EngineConfig::default(), plat.clone());
+    let (tx, rx) = mpsc::channel();
+    state.subscribe(tx);
+
+    // Switching to ForceEnglish app emits `ModeChanged { from_per_app_rule: true }`
+    state.handle_foreground_app_change(ForegroundAppInfo {
+        hwnd: 3001,
+        pid: 60_001,
+        exe_name: "legacy.exe".to_string(),
+        ..Default::default()
+    });
+    assert!(!state.engine_config().vietnamese_enabled);
+    assert_eq!(state.engine_config().charset, Charset::VniWindows);
+    assert_eq!(state.base_engine_config().charset, Charset::Unicode);
+    let evs: Vec<_> = rx.try_iter().collect();
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        PlatformEvent::ModeChanged {
+            vietnamese_enabled: false,
+            from_per_app_rule: true,
+            ..
+        }
+    )));
+
+    // Mutating an unrelated setting from Tray (based on `base_engine_config`) must NOT leak VniWindows
+    // into global config and must NOT clobber `legacy.exe`'s active ForceEnglish mode!
+    let mut tray_cfg = state.base_engine_config();
+    tray_cfg.smart_english_restore = !tray_cfg.smart_english_restore;
+    state.update_engine_config_from_tray(tray_cfg);
+    assert_eq!(state.base_engine_config().charset, Charset::Unicode);
+    assert_eq!(state.engine_config().charset, Charset::VniWindows);
+    assert!(!state.engine_config().vietnamese_enabled);
+
+    // Manual toggle emits `from_per_app_rule: false`
+    let _ = rx.try_iter().count();
+    let toggled = state.toggle_vietnamese_mode();
+    assert!(toggled);
+    let evs2: Vec<_> = rx.try_iter().collect();
+    assert!(evs2.iter().any(|e| matches!(
+        e,
+        PlatformEvent::ModeChanged {
+            vietnamese_enabled: true,
+            from_per_app_rule: false,
+            ..
+        }
+    )));
+
+    // Disabling `smart_per_app_enabled` disables BypassHook and PerAppOverride
+    state.handle_foreground_app_change(ForegroundAppInfo {
+        hwnd: 3002,
+        pid: 60_002,
+        exe_name: "game.exe".to_string(),
+        ..Default::default()
+    });
+    assert!(state.is_bypassed_for_current_app());
+
+    let mut disabled_smart = plat.clone();
+    disabled_smart.smart_per_app_enabled = false;
+    state.update_platform_settings(disabled_smart);
+    assert!(!state.is_bypassed_for_current_app());
+
+    state.handle_foreground_app_change(ForegroundAppInfo {
+        hwnd: 3003,
+        pid: 60_003,
+        exe_name: "legacy.exe".to_string(),
+        ..Default::default()
+    });
+    assert_eq!(state.engine_config().charset, Charset::Unicode);
+
+    // Bounded persistence of `remembered_app_modes`
+    let mut bulk = HashMap::new();
+    for i in 0..250 {
+        bulk.insert(format!("APP{i}.EXE"), i % 2 == 0);
+    }
+    state.load_remembered_app_modes(bulk);
+    let snap = state.remembered_app_modes_snapshot();
+    assert!(snap.len() <= 200);
+    assert!(snap.keys().all(|k| k == &k.to_ascii_lowercase()));
+
+    // Hotkey conflict detection
+    let mut hk_plat = PlatformSettings::default();
+    assert!(hk_plat.find_hotkey_conflicts().is_empty());
+    hk_plat.vi_toggle_custom_hotkey = Some(CustomHotkey::default_ai_bar());
+    let conflicts = hk_plat.find_hotkey_conflicts();
+    assert!(conflicts.contains(&("vi_custom", "ai")));
+    hk_plat.ai_hotkey = CustomHotkey::default_vi_alt_z();
+    let conflicts2 = hk_plat.find_hotkey_conflicts();
+    assert!(conflicts2.contains(&("alt_z", "ai")));
+}
+
+#[test]
+fn test_v073_injector_chunks_vk_mapper_startup_and_violet_hud() {
+    use minkey_platform_win::{
+        HudVisualStyle, accent_name_to_id, build_injection_chunks, is_browser_app, is_chat_app,
+        parse_run_registry_value, render_hud_styled,
+    };
+
+    // 1. Expanded browser + chat app classifiers
+    assert!(is_browser_app("arc.exe"));
+    assert!(is_browser_app("zen.exe"));
+    assert!(is_chat_app("zalo.exe"));
+    assert!(is_chat_app("discord.exe"));
+    assert!(is_chat_app("slack.exe"));
+    assert!(!is_chat_app("notepad.exe"));
+
+    // 2. Injector chunk builder: CRLF stripped before cursor_move_left, Shift+Enter for chat newlines,
+    //    AutocompleteSafe adds NBSP + VK_BACK before replacement backspaces, and UTF-16 surrogate pairs stay intact
+    let chunks_plain = build_injection_chunks(0, "a\r\nb", 1, false, false, false, false);
+    assert_eq!(chunks_plain.len(), 1);
+    // 'a' (2 events) + '\n' (VK_RETURN = 2 events) + 'b' (2 events) + 1x VK_LEFT (2 events) = 8 events (NO '\r'!)
+    assert_eq!(chunks_plain[0].len(), 8);
+
+    let chunks_chat = build_injection_chunks(0, "a\r\nb", 0, false, true, false, false);
+    assert_eq!(chunks_chat.len(), 1);
+    // 'a' (2) + Shift down (1) + Enter down/up (2) + Shift up (1) + 'b' (2) = 8 events
+    assert_eq!(chunks_chat[0].len(), 8);
+
+    let chunks_safe = build_injection_chunks(2, "á", 0, true, false, false, false);
+    // AutocompleteSafe emits: NBSP (2) + VK_BACK (2) + 2x VK_BACK (4) + 'á' (2) = 10 events
+    assert_eq!(chunks_safe.len(), 1);
+    assert_eq!(chunks_safe[0].len(), 10);
+
+    // Long string splits into multiple chunks without ever bisecting a 4-event surrogate pair emoji
+    let long_emoji = "😀".repeat(60);
+    let chunks_emoji = build_injection_chunks(0, &long_emoji, 0, false, false, false, false);
+    assert!(chunks_emoji.len() > 1);
+    assert!(chunks_emoji.iter().all(|c| c.len() % 4 == 0));
+    let total_events: usize = chunks_emoji.iter().map(Vec::len).sum();
+    // Each emoji = 2 UTF-16 code units * 2 (down+up) = 4 events -> 240 total events
+    assert_eq!(total_events, 240);
+
+    // 3. vk_mapper: Numpad 0..9 and Browser navigation keys reset buffer
+    let normal = ModifierSnapshot::default();
+    for vk in 0x60..=0x69 {
+        assert_eq!(map_virtual_key(vk, normal), MappedKey::NavigationOrReset);
+    }
+    assert_eq!(map_virtual_key(0xA6, normal), MappedKey::NavigationOrReset); // VK_BROWSER_BACK
+    assert_eq!(map_virtual_key(0xA7, normal), MappedKey::NavigationOrReset); // VK_BROWSER_FORWARD
+
+    // 4. Unquoted Run registry value with spaces
+    let (exe_sp, min_sp) =
+        parse_run_registry_value(r"C:\Program Files\MinKey\minkey-app.exe --minimized");
+    assert_eq!(exe_sp, r"C:\Program Files\MinKey\minkey-app.exe");
+    assert!(min_sp);
+    let (exe_sp2, min_sp2) = parse_run_registry_value(r"C:\My Tools\MinKey.exe");
+    assert_eq!(exe_sp2, r"C:\My Tools\MinKey.exe");
+    assert!(!min_sp2);
+
+    // 5. Violet HUD accent (`accent_id = 5`) renders distinct pixels from Sapphire (0) & Indigo (1)
+    assert_eq!(accent_name_to_id("violet"), 5);
+    let hud_sapphire = render_hud_styled(
+        true,
+        minkey_core::InputMethod::Telex,
+        96,
+        HudVisualStyle {
+            light_theme: false,
+            accent_id: 0,
+            lite_mode: false,
+        },
+    );
+    let hud_indigo = render_hud_styled(
+        true,
+        minkey_core::InputMethod::Telex,
+        96,
+        HudVisualStyle {
+            light_theme: false,
+            accent_id: 1,
+            lite_mode: false,
+        },
+    );
+    let hud_violet = render_hud_styled(
+        true,
+        minkey_core::InputMethod::Telex,
+        96,
+        HudVisualStyle {
+            light_theme: false,
+            accent_id: 5,
+            lite_mode: false,
+        },
+    );
+    assert_ne!(hud_violet.pixels, hud_sapphire.pixels);
+    assert_ne!(hud_violet.pixels, hud_indigo.pixels);
 }

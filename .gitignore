@@ -1,4 +1,4 @@
-/target
+target/
 /dist
 /dist-release
 .env
@@ -6,7 +6,20 @@
 *.log
 *.exe
 *.msi
+*.pdb
 *.key
 *.sig
+*.pem
+*.pfx
+*.p12
+*.crt
+*.bak
+*.tmp
+*.old
+__pycache__/
+*.pyc
+.venv/
+.vscode/
+.idea/
 .DS_Store
 Thumbs.db

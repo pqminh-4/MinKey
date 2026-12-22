@@ -1,14 +1,15 @@
 use iced::gradient::Linear;
 use iced::widget::{container, text};
-use iced::{Alignment, Background, Border, Color, Element, Font, Gradient, Length, Radians, Shadow};
+use iced::{Alignment, Background, Border, Color, Element, Gradient, Length, Radians, Shadow};
 use minstudio_ui::StudioTheme;
+use minstudio_ui::fonts::DISPLAY_SEMIBOLD;
 
 use crate::theme::{PaletteTokens, best_contrast_ink};
 
 /* ============================================================================
-   MinDesign v3.2 Option 2 — Radiant Crystal "V / E" Focus Centerpiece Orb
-   Pure native Iced container + gradient + GPU SDF aura (zero Canvas overhead!)
-   ============================================================================ */
+MinDesign v3.2 Option 2 — Radiant Crystal "V / E" Focus Centerpiece Orb
+Pure native Iced container + gradient + GPU SDF aura (zero Canvas overhead!)
+============================================================================ */
 
 pub fn focus_v_e_orb<'a, Message: 'static>(
     vietnamese_enabled: bool,
@@ -79,10 +80,7 @@ pub fn focus_v_e_orb<'a, Message: 'static>(
     container(
         text(if vietnamese_enabled { "V" } else { "E" })
             .size(20.5)
-            .font(Font {
-                weight: iced::font::Weight::Bold,
-                ..Font::with_name("Segoe UI")
-            })
+            .font(DISPLAY_SEMIBOLD)
             .color(fg),
     )
     .width(Length::Fixed(orb_size))
@@ -97,52 +95,6 @@ pub fn focus_v_e_orb<'a, Message: 'static>(
             radius: 999.0.into(),
         },
         shadow: glow,
-        snap: true,
-        ..container::Style::default()
-    })
-    .into()
-}
-
-/* ============================================================================
-   Glowing Frosted Glass Brand Emblem (`M`) — Pure Native Container (Zero Canvas!)
-   ============================================================================ */
-
-pub fn brand_emblem<'a, Message: 'static>(
-    palette: PaletteTokens,
-    size: f32,
-) -> Element<'a, Message> {
-    let bg = if palette.is_lite {
-        Background::Color(palette.accent)
-    } else {
-        Background::Gradient(Gradient::Linear(
-            Linear::new(Radians(std::f32::consts::FRAC_PI_4 * 3.0))
-                .add_stop(0.0, palette.accent_light)
-                .add_stop(0.55, palette.accent)
-                .add_stop(1.0, palette.accent_deep),
-        ))
-    };
-
-    container(
-        text("M")
-            .size(size * 0.52)
-            .font(Font {
-                weight: iced::font::Weight::Bold,
-                ..Font::with_name("Segoe UI")
-            })
-            .color(palette.text_on_accent),
-    )
-    .width(Length::Fixed(size))
-    .height(Length::Fixed(size))
-    .align_x(Alignment::Center)
-    .align_y(Alignment::Center)
-    .style(move |_| container::Style {
-        background: Some(bg),
-        border: Border {
-            color: Color::from_rgba(1.0, 1.0, 1.0, 0.56),
-            width: 1.2,
-            radius: (size * 0.28).into(),
-        },
-        shadow: Shadow::default(),
         snap: true,
         ..container::Style::default()
     })

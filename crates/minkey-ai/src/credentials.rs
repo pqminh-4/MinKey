@@ -11,6 +11,8 @@ pub enum CredentialError {
     InvalidProvider(String),
     #[error("API Key vượt quá độ dài tối đa cho phép (2048 byte).")]
     SecretTooLong,
+    #[error("API Key chứa ký tự điều khiển không hợp lệ (xuống dòng hoặc NUL).")]
+    InvalidCharacters,
 }
 
 fn normalize_account(provider: &str) -> Result<String, CredentialError> {
@@ -21,16 +23,27 @@ fn normalize_account(provider: &str) -> Result<String, CredentialError> {
     }
 }
 
-/// Securely stores an API key inside Windows Credential Manager (`CredWriteW`).
-pub fn save_api_key(provider: &str, secret: &str) -> Result<(), CredentialError> {
-    let account = normalize_account(provider)?;
+/// Validates raw API key input before writing to Windows Credential Manager.
+pub(crate) fn validate_api_key_input(secret: &str) -> Result<Option<&str>, CredentialError> {
     let trimmed = secret.trim();
     if trimmed.is_empty() {
-        return delete_api_key(provider);
+        return Ok(None);
     }
     if trimmed.len() > MAX_API_KEY_BYTES {
         return Err(CredentialError::SecretTooLong);
     }
+    if trimmed.chars().any(char::is_control) {
+        return Err(CredentialError::InvalidCharacters);
+    }
+    Ok(Some(trimmed))
+}
+
+/// Securely stores an API key inside Windows Credential Manager (`CredWriteW`).
+pub fn save_api_key(provider: &str, secret: &str) -> Result<(), CredentialError> {
+    let account = normalize_account(provider)?;
+    let Some(trimmed) = validate_api_key_input(secret)? else {
+        return delete_api_key(provider);
+    };
     let entry = keyring::Entry::new(SERVICE_NAME, &account)
         .map_err(|e| CredentialError::Keyring(e.to_string()))?;
     entry
@@ -44,8 +57,14 @@ pub fn load_api_key(provider: &str) -> Result<Option<String>, CredentialError> {
     let entry = keyring::Entry::new(SERVICE_NAME, &account)
         .map_err(|e| CredentialError::Keyring(e.to_string()))?;
     match entry.get_password() {
-        Ok(pw) if !pw.trim().is_empty() => Ok(Some(pw)),
-        Ok(_) => Ok(None),
+        Ok(pw) => {
+            let trimmed = pw.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(e) => Err(CredentialError::Keyring(e.to_string())),
     }

@@ -38,14 +38,18 @@ pub fn vision_backdrop<'a, Message: 'a>(
     cursor_norm: [f32; 2],
 ) -> Element<'a, Message> {
     if theme.is_lite {
-        return container(iced::widget::Space::new().width(Length::Fill).height(Length::Fill))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(theme.canvas)),
-                ..Default::default()
-            })
-            .into();
+        return container(
+            iced::widget::Space::new()
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(theme.canvas)),
+            ..Default::default()
+        })
+        .into();
     }
 
     iced::widget::Shader::new(AuroraBackdropShader {

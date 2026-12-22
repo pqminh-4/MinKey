@@ -7,8 +7,8 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_REMOTESESSION, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SystemParametersInfoW,
+    GetSystemMetrics, SM_REMOTESESSION, SPI_GETCLIENTAREAANIMATION,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
 use windows::core::PCWSTR;
 
@@ -109,6 +109,7 @@ pub fn accent_name_to_id(accent: &str) -> u8 {
         "emerald" => 2,
         "amber" => 3,
         "rose" => 4,
+        "violet" => 5,
         _ => 0, // "sapphire" default
     }
 }
@@ -341,7 +342,10 @@ mod tests {
             recommendation_reason: "test".to_string(),
         };
         assert_eq!(resolve_effective_performance_mode("auto", &low_hw), "lite");
-        assert_eq!(resolve_effective_performance_mode("quality", &low_hw), "quality");
+        assert_eq!(
+            resolve_effective_performance_mode("quality", &low_hw),
+            "quality"
+        );
         assert_eq!(resolve_effective_performance_mode("lite", &low_hw), "lite");
     }
 }

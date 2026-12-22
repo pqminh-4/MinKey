@@ -1,0 +1,53 @@
+name: MinKey CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-test:
+    name: Format, Clippy & Test (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting (cargo fmt)
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (workspace + vendored UI)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy -p minkey-desktop --features dev-preview --all-targets --locked -- -D warnings
+          cargo clippy -p minstudio-ui --all-features --all-targets --locked -- -D warnings
+
+      - name: Run Tests (workspace + feature matrix)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo test --workspace --locked
+          cargo test -p minkey-desktop --features dev-preview --locked
+          cargo test -p minstudio-tokens --locked
+          cargo test -p minstudio-ui --all-features --locked

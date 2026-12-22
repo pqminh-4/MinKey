@@ -5,16 +5,18 @@ use iced::widget::{
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding, window};
 use minkey_ai::AiQuickAction;
 
-use crate::app::{Message, MinKeyApp, provider_display_name};
+use crate::app::{Message, MinKeyApp};
+use crate::i18n::{provider_display_name, tr};
 use crate::icons::{IconKind, icon};
 use crate::theme::{
     PaletteTokens, close_window_button_style, danger_button_style, primary_button_style,
     recessed_container_style, scrollable_style, secondary_button_style, text_editor_style,
     text_input_style,
 };
-use crate::widgets::bento::{PillTone, banner, bold_font, semibold_font, status_pill};
+use crate::widgets::bento::{
+    PillTone, banner, bold_font, regular_font, semibold_font, status_pill,
+};
 
-/// All 7 supported providers exposed directly in the floating AI Bar (`BUG-32`).
 const BAR_PROVIDERS: [(&str, &str); 7] = [
     ("gemini_web", "Gem Web"),
     ("chatgpt_web", "GPT Web"),
@@ -28,8 +30,9 @@ const BAR_PROVIDERS: [(&str, &str); 7] = [
 pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element<'a, Message> {
     let ai = &app.active_profile().ai;
     let active_prov = ai.provider.as_str();
+    let is_vi = app.ui_is_vi();
 
-    // 1. Draggable Floating Header (full-height drag zone — `BUG-17`)
+    // 1. Draggable Floating Header
     let mut prov_pills = row![].spacing(3).align_y(Alignment::Center);
     for (pid, label) in BAR_PROVIDERS {
         let active = active_prov == pid;
@@ -37,7 +40,7 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
             button(text(label).size(10.0).font(if active {
                 semibold_font()
             } else {
-                iced::Font::with_name("Segoe UI")
+                regular_font()
             }))
             .padding(Padding::from([3, 6]))
             .on_press(Message::SetAiProvider(pid.to_string()))
@@ -104,12 +107,16 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
         ..container::Style::default()
     });
 
-    // 2. Multi-line Source Text Editor (`BUG-05`) + Custom Prompt
+    // 2. Multi-line Source Text Editor + Custom Prompt
     let source_input = text_editor(&app.ai_bar_source_content)
         .placeholder(if app.ai_bar_has_selection {
-            "Văn bản đã bôi đen..."
+            tr(is_vi, "Văn bản đã bôi đen...", "Captured selection...")
         } else {
-            "Nhập hoặc dán văn bản cần xử lý (hỗ trợ nhiều dòng)..."
+            tr(
+                is_vi,
+                "Nhập hoặc dán văn bản cần xử lý (hỗ trợ nhiều dòng)...",
+                "Type or paste text to process (multi-line supported)...",
+            )
         })
         .on_action(Message::AiBarSourceAction)
         .height(Length::Fixed(72.0))
@@ -119,7 +126,11 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
 
     let custom_row = row![
         text_input(
-            "Yêu cầu tuỳ chỉnh (vd: viết email từ chối lịch sự)...",
+            tr(
+                is_vi,
+                "Yêu cầu tuỳ chỉnh (vd: viết email từ chối lịch sự)...",
+                "Custom instruction (e.g. write a polite decline email)...",
+            ),
             &app.ai_bar_custom_prompt,
         )
         .on_input(Message::AiBarCustomPromptChanged)
@@ -133,7 +144,9 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
                 button(
                     row![
                         icon(IconKind::Stop, 12.0, p.err),
-                        text("Huỷ").size(12.0).font(semibold_font()),
+                        text(tr(is_vi, "Huỷ", "Cancel"))
+                            .size(12.0)
+                            .font(semibold_font()),
                     ]
                     .spacing(5)
                     .align_y(Alignment::Center),
@@ -144,10 +157,14 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
             )
         } else {
             Element::from(
-                button(text("Gửi").size(12.0).font(semibold_font()))
-                    .padding(Padding::from([7, 14]))
-                    .on_press(Message::AiBarRunCustom)
-                    .style(primary_button_style(p, 9.0)),
+                button(
+                    text(tr(is_vi, "Gửi", "Send"))
+                        .size(12.0)
+                        .font(semibold_font()),
+                )
+                .padding(Padding::from([7, 14]))
+                .on_press(Message::AiBarRunCustom)
+                .style(primary_button_style(p, 9.0)),
             )
         },
     ]
@@ -160,14 +177,14 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
             quick_action_btn(
                 p,
                 "1",
-                "Sửa dấu & Chính tả",
+                tr(is_vi, "Sửa dấu & Chính tả", "Fix Accents & Spelling"),
                 app.ai_bar_busy,
                 AiQuickAction::RestoreAccentsAndFix,
             ),
             quick_action_btn(
                 p,
                 "2",
-                "Dịch Việt ↔ Anh",
+                tr(is_vi, "Dịch Việt ↔ Anh", "Translate VI ↔ EN"),
                 app.ai_bar_busy,
                 AiQuickAction::TranslateBilingual,
             ),
@@ -177,14 +194,14 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
             quick_action_btn(
                 p,
                 "3",
-                "Văn phong Chuyên nghiệp",
+                tr(is_vi, "Văn phong Chuyên nghiệp", "Professional Tone"),
                 app.ai_bar_busy,
                 AiQuickAction::RewriteProfessional,
             ),
             quick_action_btn(
                 p,
                 "4",
-                "Viết gọn súc tích",
+                tr(is_vi, "Viết gọn súc tích", "Make Concise"),
                 app.ai_bar_busy,
                 AiQuickAction::RewriteConcise,
             ),
@@ -198,12 +215,12 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
         .width(Length::Fill)
         .height(Length::Fill);
 
-    // Optional User Custom Presets Row (`FEAT-10`)
+    // Uncapped scrollable custom presets row
     if !ai.presets.is_empty() {
         let mut preset_row = row![text("Preset:").size(10.5).color(p.text_muted)]
             .spacing(5)
             .align_y(Alignment::Center);
-        for pr in ai.presets.iter().take(6) {
+        for pr in &ai.presets {
             preset_row = preset_row.push(
                 button(text(pr.name.as_str()).size(10.5))
                     .padding(Padding::from([3, 8]))
@@ -236,10 +253,14 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
         .align_y(Alignment::Center);
         if app.ai_bar_last_action.is_some() && !app.ai_bar_busy {
             err_row = err_row.push(
-                button(text("Thử lại").size(11.0).font(semibold_font()))
-                    .padding(Padding::from([4, 9]))
-                    .on_press(Message::AiBarRetry)
-                    .style(secondary_button_style(p, 6.0)),
+                button(
+                    text(tr(is_vi, "Thử lại", "Retry"))
+                        .size(11.0)
+                        .font(semibold_font()),
+                )
+                .padding(Padding::from([4, 9]))
+                .on_press(Message::AiBarRetry)
+                .style(secondary_button_style(p, 6.0)),
             );
         }
         body_col = body_col.push(banner(p, PillTone::Err, err_row));
@@ -247,19 +268,20 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
 
     // 4. Streaming / Result / Web Handoff / History Area
     if app.ai_bar_busy {
+        let prov_name = provider_display_name(active_prov, is_vi);
         let streaming_box = column![
             row![
                 icon(IconKind::Sparkles, 13.5, p.accent_text),
-                text(format!(
-                    "Đang nhận phản hồi từ {} ({})...",
-                    provider_display_name(active_prov),
-                    ai.model
-                ))
+                text(if is_vi {
+                    format!("Đang nhận phản hồi từ {prov_name} ({})...", ai.model)
+                } else {
+                    format!("Streaming response from {prov_name} ({})...", ai.model)
+                })
                 .size(11.5)
                 .font(semibold_font())
                 .color(p.accent_text),
                 space::horizontal(),
-                button(text("Huỷ").size(11.0))
+                button(text(tr(is_vi, "Huỷ", "Cancel")).size(11.0))
                     .padding(Padding::from([3, 9]))
                     .on_press(Message::AiBarCancel)
                     .style(danger_button_style(p, 6.0)),
@@ -278,9 +300,13 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
             } else {
                 Element::from(
                     container(
-                        text("Đang chờ những token đầu tiên...")
-                            .size(12.0)
-                            .color(p.text_muted),
+                        text(tr(
+                            is_vi,
+                            "Đang chờ những token đầu tiên...",
+                            "Waiting for first tokens...",
+                        ))
+                        .size(12.0)
+                        .color(p.text_muted),
                     )
                     .width(Length::Fill)
                     .height(Length::Fill)
@@ -304,28 +330,48 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
             container(
                 column![
                     row![
-                        status_pill(p, PillTone::Ok, format!("Đã mở {web_name}")),
-                        text("Prompt đã được copy sẵn vào Clipboard")
-                            .size(11.5)
-                            .color(p.text_secondary),
+                        status_pill(
+                            p,
+                            PillTone::Ok,
+                            if is_vi {
+                                format!("Đã mở {web_name}")
+                            } else {
+                                format!("Opened {web_name}")
+                            },
+                        ),
+                        text(tr(
+                            is_vi,
+                            "Prompt đã được copy sẵn vào Clipboard",
+                            "Prompt copied to Clipboard",
+                        ))
+                        .size(11.5)
+                        .color(p.text_secondary),
                         space::horizontal(),
-                        button(text("← Chọn lệnh khác").size(11.0))
+                        button(text(tr(is_vi, "← Chọn lệnh khác", "← Other action")).size(11.0))
                             .padding(Padding::from([3, 8]))
                             .on_press(Message::AiBarClearResult)
                             .style(secondary_button_style(p, 6.0)),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
-                    text("Dán (Ctrl+V) vào trình duyệt nếu cần, sao chép câu trả lời từ AI, rồi nhấn nút bên dưới để thay thế ngay vào ứng dụng gốc:")
-                        .size(11.5)
-                        .color(p.text_muted),
+                    text(tr(
+                        is_vi,
+                        "Dán (Ctrl+V) vào trình duyệt nếu cần, sao chép câu trả lời từ AI, rồi nhấn nút bên dưới để thay thế ngay vào ứng dụng gốc:",
+                        "Paste (Ctrl+V) in your browser if needed, copy the AI answer, then click below to replace your selection inline:",
+                    ))
+                    .size(11.5)
+                    .color(p.text_muted),
                     space::vertical(),
                     row![
                         space::horizontal(),
                         button(
-                            text("Dán kết quả vừa Copy vào ứng dụng gốc (Enter)")
-                                .size(12.0)
-                                .font(semibold_font()),
+                            text(tr(
+                                is_vi,
+                                "Dán kết quả vừa Copy vào ứng dụng gốc (Enter)",
+                                "Paste Copied Answer Inline (Enter)",
+                            ))
+                            .size(12.0)
+                            .font(semibold_font()),
                         )
                         .padding(Padding::from([7, 14]))
                         .on_press(Message::AiBarCommitClipboardWeb)
@@ -342,30 +388,32 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
         );
     } else if app.ai_bar_result.is_some() {
         let elapsed = app.ai_bar_elapsed_ms.unwrap_or(0);
-        let mut res_header = row![
-            status_pill(
-                p,
-                PillTone::Ok,
-                format!("{} · {elapsed} ms", ai.model),
-            ),
-        ]
+        let mut res_header = row![status_pill(
+            p,
+            PillTone::Ok,
+            format!("{} · {elapsed} ms", ai.model),
+        )]
         .spacing(5)
         .align_y(Alignment::Center);
 
         if app.ai_bar_copied_feedback {
-            res_header = res_header.push(status_pill(p, PillTone::Accent, "Đã copy!"));
+            res_header = res_header.push(status_pill(
+                p,
+                PillTone::Accent,
+                tr(is_vi, "Đã copy!", "Copied!"),
+            ));
         }
 
         res_header = res_header
             .push(space::horizontal())
             .push(
-                button(text("← Khác").size(11.0))
+                button(text(tr(is_vi, "← Khác", "← Back")).size(11.0))
                     .padding(Padding::from([4, 8]))
                     .on_press(Message::AiBarClearResult)
                     .style(secondary_button_style(p, 7.0)),
             )
             .push(
-                button(text("Thử lại").size(11.0))
+                button(text(tr(is_vi, "Thử lại", "Retry")).size(11.0))
                     .padding(Padding::from([4, 8]))
                     .on_press(Message::AiBarRetry)
                     .style(secondary_button_style(p, 7.0)),
@@ -385,7 +433,7 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
             )
             .push(
                 button(
-                    text("Thay thế (Enter)")
+                    text(tr(is_vi, "Thay thế (Enter)", "Replace (Enter)"))
                         .size(11.5)
                         .font(semibold_font()),
                 )
@@ -415,18 +463,26 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
         );
     } else {
         let mut idle_col = column![
-            text("Nhấn phím 1–4, chọn Preset hoặc nhập yêu cầu riêng · Nhấn Esc để đóng")
-                .size(11.5)
-                .color(p.text_muted),
+            text(tr(
+                is_vi,
+                "Nhấn phím 1–4, chọn Preset hoặc nhập yêu cầu riêng · Nhấn Esc để đóng",
+                "Press 1–4, pick a Preset, or type a custom prompt · Press Esc to close",
+            ))
+            .size(11.5)
+            .color(p.text_muted),
         ]
         .spacing(8)
         .align_x(Alignment::Center);
 
         if !app.ai_bar_history.is_empty() {
-            let mut hist_row = row![text("Gần đây:").size(10.5).color(p.text_muted)]
-                .spacing(5)
-                .align_y(Alignment::Center);
-            for (idx, (label, _)) in app.ai_bar_history.iter().take(5).enumerate() {
+            let mut hist_row = row![
+                text(tr(is_vi, "Gần đây:", "Recent:"))
+                    .size(10.5)
+                    .color(p.text_muted)
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center);
+            for (idx, (label, _)) in app.ai_bar_history.iter().enumerate() {
                 hist_row = hist_row.push(
                     button(text(label.as_str()).size(10.5))
                         .padding(Padding::from([3, 8]))
@@ -434,13 +490,21 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
                         .style(secondary_button_style(p, 999.0)),
                 );
             }
-            idle_col = idle_col.push(hist_row);
+            idle_col = idle_col.push(
+                scrollable(hist_row)
+                    .direction(scrollable::Direction::Horizontal(
+                        scrollable::Scrollbar::new().width(3).scroller_width(3),
+                    ))
+                    .width(Length::Fill)
+                    .style(scrollable_style(p)),
+            );
         }
 
         body_col = body_col.push(
             container(idle_col)
                 .width(Length::Fill)
                 .height(Length::Fill)
+                .padding(Padding::from([8, 12]))
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center)
                 .style(recessed_container_style(p, 10.0)),

@@ -1,3 +1,6 @@
+use std::thread;
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
@@ -23,19 +26,6 @@ pub enum InjectionMode {
 }
 
 impl InjectionMode {
-    pub fn resolve_for_process(self, exe_name_lower: &str) -> Self {
-        match self {
-            Self::Auto => {
-                if is_autocomplete_heavy_app(exe_name_lower) {
-                    Self::AutocompleteSafe
-                } else {
-                    Self::FastAtomic
-                }
-            }
-            explicit => explicit,
-        }
-    }
-
     /// Narrowed smart `Auto` resolution:
     /// - `excel.exe` always uses `AutocompleteSafe` (formula/cell suggestions).
     /// - Browsers (`chrome.exe`, `msedge.exe`, `brave.exe`, `firefox.exe`, etc.) use `AutocompleteSafe`
@@ -67,8 +57,10 @@ pub fn is_browser_app(exe_lower: &str) -> bool {
         "chrome.exe"
             | "chromium.exe"
             | "msedge.exe"
+            | "msedgewebview2.exe"
             | "brave.exe"
             | "firefox.exe"
+            | "firefoxdeveloperedition.exe"
             | "coccoc.exe"
             | "opera.exe"
             | "vivaldi.exe"
@@ -78,66 +70,61 @@ pub fn is_browser_app(exe_lower: &str) -> bool {
             | "waterfox.exe"
             | "librewolf.exe"
             | "thorium.exe"
+            | "yandex.exe"
+            | "browser.exe"
+            | "tor.exe"
     )
 }
 
-pub fn is_autocomplete_heavy_app(exe_lower: &str) -> bool {
-    exe_lower == "excel.exe" || is_browser_app(exe_lower)
+/// Returns `true` for desktop chat messengers where plain `Enter` sends a message prematurely
+/// and `Shift+Enter` inserts a soft line break inside multi-line snippets.
+pub fn is_chat_app(exe_lower: &str) -> bool {
+    matches!(
+        exe_lower,
+        "zalo.exe"
+            | "discord.exe"
+            | "slack.exe"
+            | "ms-teams.exe"
+            | "teams.exe"
+            | "telegram.exe"
+            | "messenger.exe"
+            | "whatsapp.exe"
+    )
 }
 
 const MAX_INJECT_CHARS: usize = 4096;
 const SEND_INPUT_CHUNK_SIZE: usize = 200;
 
-/// Injects `backspace_count` deletions followed by `insert_text` and `cursor_move_left` left-arrow steps
-/// via Win32 `SendInput`. Returns `true` if input events were accepted by Windows (or nothing needed sending).
-pub fn inject_replacement(
+/// Pure testable builder converting a replacement operation into atomic `SendInput` chunks.
+/// Never bisects a KEYDOWN/KEYUP pair, `Shift+Enter` chord, or UTF-16 surrogate pair across chunks,
+/// and strips `\r` BEFORE measuring `MAX_INJECT_CHARS` / `cursor_move_left`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_injection_chunks(
     backspace_count: usize,
     insert_text: &str,
     cursor_move_left: usize,
-    mode: InjectionMode,
-    foreground_exe_lower: &str,
-) -> bool {
-    inject_replacement_with_context(
-        backspace_count,
-        insert_text,
-        cursor_move_left,
-        mode,
-        foreground_exe_lower,
-        is_browser_app(foreground_exe_lower),
-    )
-}
-
-/// Context-aware injection supporting narrowed browser autocomplete detection, Shift anti-sticky guard,
-/// chunked `SendInput` batching, and UIPI failure reporting.
-pub fn inject_replacement_with_context(
-    backspace_count: usize,
-    insert_text: &str,
-    cursor_move_left: usize,
-    mode: InjectionMode,
-    foreground_exe_lower: &str,
-    browser_autocomplete_focused: bool,
-) -> bool {
-    let resolved_mode = mode.resolve_for_context(foreground_exe_lower, browser_autocomplete_focused);
-    let use_autocomplete_fix =
-        backspace_count > 0 && resolved_mode == InjectionMode::AutocompleteSafe;
-
-    // Cap overly huge expansions (e.g., giant `{{clipboard}}` snippets) to protect the OS input queue
-    let original_char_len = insert_text.chars().count();
-    let safe_insert: String;
-    let (text_to_emit, effective_cursor_left): (&str, usize) =
+    use_autocomplete_fix: bool,
+    use_shift_enter_for_newline: bool,
+    release_lshift: bool,
+    release_rshift: bool,
+) -> Vec<Vec<INPUT>> {
+    // Strip `\r` BEFORE measuring character counts so CRLF snippets never drift `cursor_move_left`!
+    let normalized_insert: String = insert_text.chars().filter(|&c| c != '\r').collect();
+    let original_char_len = normalized_insert.chars().count();
+    let (text_to_emit, effective_cursor_left): (String, usize) =
         if original_char_len > MAX_INJECT_CHARS {
-            safe_insert = insert_text.chars().take(MAX_INJECT_CHARS).collect();
+            let truncated: String = normalized_insert.chars().take(MAX_INJECT_CHARS).collect();
             let dropped = original_char_len - MAX_INJECT_CHARS;
             (
-                &safe_insert,
-                cursor_move_left.saturating_sub(dropped).min(MAX_INJECT_CHARS),
+                truncated,
+                cursor_move_left
+                    .saturating_sub(dropped)
+                    .min(MAX_INJECT_CHARS),
             )
         } else {
-            (insert_text, cursor_move_left)
+            (normalized_insert, cursor_move_left)
         };
 
-    // Build chunks of atomic key groups so `SendInput` NEVER bisects a KEYDOWN/KEYUP pair
-    // or a 4-event UTF-16 surrogate pair across chunk boundaries (`BUG-13`)!
     let mut chunks: Vec<Vec<INPUT>> = Vec::with_capacity(4);
     chunks.push(Vec::with_capacity(
         ((backspace_count + text_to_emit.len() + effective_cursor_left + 8) * 2)
@@ -156,31 +143,19 @@ pub fn inject_replacement_with_context(
         }
     };
 
-    // Release physically held Shift before `VK_BACK` / `VK_LEFT` / `VK_RETURN` / `VK_TAB`
-    // so apps/terminals don't interpret `Shift+Backspace`, `Shift+Left`, `Shift+Enter`, or `Shift+Tab`.
-    let needs_unshifted_nav = backspace_count > 0
-        || effective_cursor_left > 0
-        || text_to_emit.contains(['\n', '\t']);
-    let (phys_lshift, phys_rshift) = crate::hook::is_physical_shift_down();
-    let lshift_down = needs_unshifted_nav
-        && (phys_lshift || unsafe { GetAsyncKeyState(i32::from(VK_LSHIFT.0)) } < 0);
-    let rshift_down = needs_unshifted_nav
-        && (phys_rshift || unsafe { GetAsyncKeyState(i32::from(VK_RSHIFT.0)) } < 0);
-    if lshift_down {
+    if release_lshift {
         let mut g = Vec::with_capacity(1);
         push_vk_event(&mut g, VK_LSHIFT, KEYEVENTF_KEYUP);
         push_group(&mut chunks, &g);
     }
-    if rshift_down {
+    if release_rshift {
         let mut g = Vec::with_capacity(1);
         push_vk_event(&mut g, VK_RSHIFT, KEYEVENTF_KEYUP);
         push_group(&mut chunks, &g);
     }
 
-    // 1. Browser Omnibox / Excel inline autocomplete fix:
-    // Inject a harmless non-breaking space `\u{00A0}` to dismiss highlighted suggestion suffix,
-    // then immediately delete that `\u{00A0}` before deleting the target characters!
-    if use_autocomplete_fix {
+    // 1. Browser Omnibox / Excel inline autocomplete fix
+    if use_autocomplete_fix && backspace_count > 0 {
         let mut g = Vec::with_capacity(4);
         push_unicode_unit(&mut g, 0x00A0);
         push_vk_tap(&mut g, VK_BACK, false);
@@ -196,12 +171,19 @@ pub fn inject_replacement_with_context(
         }
     }
 
-    // 3. Emit replacement text (`\n` -> VK_RETURN, `\t` -> VK_TAB, everything else -> UTF-16 Unicode)
+    // 3. Emit replacement text (`\n` -> `Shift+Enter` in chat apps when enabled or `VK_RETURN`, `\t` -> `VK_TAB`)
     for ch in text_to_emit.chars() {
         let mut g = Vec::with_capacity(4);
         match ch {
-            '\n' => push_vk_tap(&mut g, VK_RETURN, false),
-            '\r' => continue,
+            '\n' => {
+                if use_shift_enter_for_newline {
+                    push_vk_event(&mut g, VK_LSHIFT, KEYBD_EVENT_FLAGS(0));
+                    push_vk_tap(&mut g, VK_RETURN, false);
+                    push_vk_event(&mut g, VK_LSHIFT, KEYEVENTF_KEYUP);
+                } else {
+                    push_vk_tap(&mut g, VK_RETURN, false);
+                }
+            }
             '\t' => push_vk_tap(&mut g, VK_TAB, false),
             _ => {
                 let mut utf16_buf = [0u16; 2];
@@ -214,7 +196,6 @@ pub fn inject_replacement_with_context(
     }
 
     // 4. Reposition caret if a Dynamic Snippet used `{{cursor}}`
-    // `VK_LEFT` MUST include `KEYEVENTF_EXTENDEDKEY` so it is never confused with Numpad 4 when NumLock is ON!
     if effective_cursor_left > 0 {
         let mut tap = Vec::with_capacity(2);
         push_vk_tap(&mut tap, VK_LEFT, true);
@@ -223,14 +204,80 @@ pub fn inject_replacement_with_context(
         }
     }
 
+    chunks
+}
+
+/// Context-aware injection supporting narrowed browser autocomplete detection, Shift anti-sticky guard,
+/// optional `Shift+Enter` multi-line snippet injection for chat apps, paced chunking (safe against
+/// Windows' 10,000 `USERPostMessageLimit`), and UIPI failure reporting.
+pub fn inject_replacement_with_context(
+    backspace_count: usize,
+    insert_text: &str,
+    cursor_move_left: usize,
+    mode: InjectionMode,
+    foreground_exe_lower: &str,
+    browser_autocomplete_focused: bool,
+) -> bool {
+    inject_replacement_full(
+        backspace_count,
+        insert_text,
+        cursor_move_left,
+        mode,
+        foreground_exe_lower,
+        browser_autocomplete_focused,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn inject_replacement_full(
+    backspace_count: usize,
+    insert_text: &str,
+    cursor_move_left: usize,
+    mode: InjectionMode,
+    foreground_exe_lower: &str,
+    browser_autocomplete_focused: bool,
+    snippet_multiline_shift_enter: bool,
+) -> bool {
+    let resolved_mode =
+        mode.resolve_for_context(foreground_exe_lower, browser_autocomplete_focused);
+    let use_autocomplete_fix =
+        backspace_count > 0 && resolved_mode == InjectionMode::AutocompleteSafe;
+    // Use Shift+Enter for embedded newlines (not single trailing '\n' Enter key) inside chat apps
+    let use_shift_enter = snippet_multiline_shift_enter
+        && is_chat_app(foreground_exe_lower)
+        && insert_text.chars().count() > 1;
+
+    let needs_unshifted_nav =
+        backspace_count > 0 || cursor_move_left > 0 || insert_text.contains(['\n', '\t']);
+    let (phys_lshift, phys_rshift) = crate::hook::is_physical_shift_down();
+    let lshift_down = needs_unshifted_nav
+        && (phys_lshift || unsafe { GetAsyncKeyState(i32::from(VK_LSHIFT.0)) } < 0);
+    let rshift_down = needs_unshifted_nav
+        && (phys_rshift || unsafe { GetAsyncKeyState(i32::from(VK_RSHIFT.0)) } < 0);
+
+    let chunks = build_injection_chunks(
+        backspace_count,
+        insert_text,
+        cursor_move_left,
+        use_autocomplete_fix,
+        use_shift_enter,
+        lshift_down,
+        rshift_down,
+    );
+
     if chunks.iter().all(Vec::is_empty) {
         return true;
     }
 
     let mut all_sent = true;
-    for chunk in &chunks {
+    for (idx, chunk) in chunks.iter().enumerate() {
         if chunk.is_empty() {
             continue;
+        }
+        // Pace very large injections (>2400 events) so the target app's 10,000-message queue never overflows
+        if idx > 0 && idx % 12 == 0 {
+            thread::sleep(Duration::from_millis(2));
         }
         let sent = unsafe { SendInput(chunk, std::mem::size_of::<INPUT>() as i32) };
         if sent as usize != chunk.len() {
@@ -239,20 +286,14 @@ pub fn inject_replacement_with_context(
         }
     }
 
-    // 5. Anti-Sticky-Shift restore: only re-press Shift when our physical hook mask confirms
-    // Shift is genuinely still held AND the OS doesn't already consider it down (avoids double-down race!).
+    // Anti-Sticky-Shift restore: only re-press Shift when physical hook mask confirms
+    // Shift is genuinely still held AND the OS doesn't already consider it down.
     let (still_phys_l, still_phys_r) = crate::hook::is_physical_shift_down();
     let mut restore_shift: Vec<INPUT> = Vec::with_capacity(2);
-    if lshift_down
-        && still_phys_l
-        && unsafe { GetAsyncKeyState(i32::from(VK_LSHIFT.0)) } >= 0
-    {
+    if lshift_down && still_phys_l && unsafe { GetAsyncKeyState(i32::from(VK_LSHIFT.0)) } >= 0 {
         push_vk_event(&mut restore_shift, VK_LSHIFT, KEYBD_EVENT_FLAGS(0));
     }
-    if rshift_down
-        && still_phys_r
-        && unsafe { GetAsyncKeyState(i32::from(VK_RSHIFT.0)) } >= 0
-    {
+    if rshift_down && still_phys_r && unsafe { GetAsyncKeyState(i32::from(VK_RSHIFT.0)) } >= 0 {
         push_vk_event(&mut restore_shift, VK_RSHIFT, KEYBD_EVENT_FLAGS(0));
     }
     if !restore_shift.is_empty() {

@@ -65,8 +65,9 @@ impl Compositor {
         #[cfg(not(target_os = "windows"))]
         let backend_options = wgpu::BackendOptions::from_env_or_default();
 
-        // On Windows, prefer DX12 DirectComposition (`DxgiFromVisual`) when no explicit
-        // `WGPU_BACKEND` is set, falling back to `settings.backends` if no DX12 adapter exists.
+        // On Windows, prefer DX12 DirectComposition (`DxgiFromVisual`) when a real hardware
+        // (non-CPU/WARP) DX12 GPU adapter exists and no explicit `WGPU_BACKEND` is set;
+        // otherwise preserve `settings.backends` so Vulkan/fallback selection still works!
         #[cfg(target_os = "windows")]
         let effective_backends = if wgpu::Backends::from_env().is_none()
             && settings.backends.contains(wgpu::Backends::DX12)
@@ -77,10 +78,14 @@ impl Compositor {
                 backend_options: backend_options.clone(),
                 ..wgpu::InstanceDescriptor::default()
             });
-            if probe.enumerate_adapters(wgpu::Backends::DX12).is_empty() {
-                settings.backends
-            } else {
+            let has_hw_dx12 = probe
+                .enumerate_adapters(wgpu::Backends::DX12)
+                .iter()
+                .any(|a| a.get_info().device_type != wgpu::DeviceType::Cpu);
+            if has_hw_dx12 {
                 wgpu::Backends::DX12
+            } else {
+                settings.backends
             }
         } else {
             settings.backends
@@ -108,11 +113,11 @@ impl Compositor {
         #[cfg(not(target_arch = "wasm32"))]
         if log::max_level() >= log::LevelFilter::Info {
             let available_adapters: Vec<_> = instance
-                .enumerate_adapters(settings.backends)
+                .enumerate_adapters(effective_backends)
                 .iter()
                 .map(wgpu::Adapter::get_info)
                 .collect();
-            log::info!("Available adapters: {available_adapters:#?}");
+            log::info!("Available adapters ({effective_backends:?}): {available_adapters:#?}");
         }
 
         #[allow(unsafe_code)]

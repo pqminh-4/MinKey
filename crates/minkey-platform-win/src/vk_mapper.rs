@@ -1,12 +1,18 @@
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, VIRTUAL_KEY, VK_ADD, VK_APPS, VK_BACK, VK_CAPITAL, VK_CLEAR,
-    VK_CONTROL, VK_DECIMAL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT,
-    VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_NUMLOCK,
-    VK_NUMPAD0, VK_NUMPAD9, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7,
-    VK_OEM_102, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PACKET, VK_PRIOR,
-    VK_PROCESSKEY, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
-    VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
+    GetKeyboardLayout, HKL, ToUnicodeEx, VIRTUAL_KEY, VK_ADD, VK_APPS, VK_BACK, VK_BROWSER_BACK,
+    VK_BROWSER_FAVORITES, VK_BROWSER_FORWARD, VK_BROWSER_HOME, VK_BROWSER_REFRESH,
+    VK_BROWSER_SEARCH, VK_BROWSER_STOP, VK_CAPITAL, VK_CLEAR, VK_CONTROL, VK_DECIMAL, VK_DELETE,
+    VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU,
+    VK_LSHIFT, VK_LWIN, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_NUMLOCK, VK_NUMPAD0, VK_NUMPAD9,
+    VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_8, VK_OEM_102,
+    VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PACKET, VK_PRIOR, VK_PROCESSKEY,
+    VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE,
+    VK_SUBTRACT, VK_TAB, VK_UP,
 };
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+
+/// Windows 10 1607+ flag for `ToUnicodeEx`: do NOT mutate kernel dead-key state!
+const TOUNICODEEX_NO_MUTATE_DEAD_KEY: u32 = 0x0000_0004;
 
 /// Decoded action from a Win32 virtual key code and active keyboard modifiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,44 +39,115 @@ pub struct ModifierSnapshot {
 }
 
 impl ModifierSnapshot {
-    pub fn query_current() -> Self {
-        unsafe {
-            let shift = is_down(VK_SHIFT) || is_down(VK_LSHIFT) || is_down(VK_RSHIFT);
-            let ctrl = is_down(VK_CONTROL) || is_down(VK_LCONTROL) || is_down(VK_RCONTROL);
-            let alt = is_down(VK_MENU) || is_down(VK_LMENU) || is_down(VK_RMENU);
-            let win = is_down(VK_LWIN) || is_down(VK_RWIN);
-            let caps_lock = (GetKeyState(i32::from(VK_CAPITAL.0)) & 1) != 0;
-            let num_lock = (GetKeyState(i32::from(VK_NUMLOCK.0)) & 1) != 0;
-            Self {
-                shift,
-                ctrl,
-                alt,
-                win,
-                caps_lock,
-                num_lock,
-            }
-        }
-    }
-
     pub const fn has_command_modifier(self) -> bool {
         self.ctrl || self.alt || self.win
     }
 }
 
-#[inline]
-unsafe fn is_down(vk: VIRTUAL_KEY) -> bool {
-    (unsafe { GetAsyncKeyState(i32::from(vk.0)) } as u16 & 0x8000) != 0
-}
-
 pub fn is_ctrl_vk(vk: u32) -> bool {
-    vk == u32::from(VK_CONTROL.0) || vk == u32::from(VK_LCONTROL.0) || vk == u32::from(VK_RCONTROL.0)
+    vk == u32::from(VK_CONTROL.0)
+        || vk == u32::from(VK_LCONTROL.0)
+        || vk == u32::from(VK_RCONTROL.0)
 }
 
 pub fn is_shift_vk(vk: u32) -> bool {
     vk == u32::from(VK_SHIFT.0) || vk == u32::from(VK_LSHIFT.0) || vk == u32::from(VK_RSHIFT.0)
 }
 
-/// Maps a Win32 `vkCode` into a `MappedKey` without mutating OS dead-key state.
+/// Maps a Win32 `vkCode` + `scanCode` respecting the active foreground window's keyboard layout
+/// (`UK`, `AZERTY`, `QWERTZ`, `Dvorak`, `Colemak`, ISO `VK_OEM_102`) via Win10+ `ToUnicodeEx`
+/// with flag `0x04` (never mutating OS dead-key state!), falling back to US-ANSI `map_virtual_key`.
+pub fn map_virtual_key_for_foreground(
+    vk_code: u32,
+    scan_code: u32,
+    mods: ModifierSnapshot,
+) -> MappedKey {
+    // Fast-path non-character keys, space, enter, tab, numpad & browser keys directly
+    let vk = VIRTUAL_KEY(vk_code as u16);
+    if !is_layout_sensitive_vk(vk_code, vk) {
+        return map_virtual_key(vk_code, mods);
+    }
+
+    let hkl = unsafe {
+        let fg = GetForegroundWindow();
+        let tid = if fg.0.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(fg, None)
+        };
+        GetKeyboardLayout(tid)
+    };
+
+    // Fast path for US English QWERTY (`0x0409`) avoids `ToUnicodeEx` overhead altogether
+    let lang_id = (hkl.0 as usize) & 0xFFFF;
+    let layout_id = ((hkl.0 as usize) >> 16) & 0xFFFF;
+    if lang_id == 0x0409 && (layout_id == 0x0409 || layout_id == 0x0000) && vk != VK_OEM_102 {
+        return map_virtual_key(vk_code, mods);
+    }
+
+    if let Some(ch) = translate_vk_with_layout(vk_code, scan_code, mods, hkl) {
+        return MappedKey::Char(ch);
+    }
+
+    map_virtual_key(vk_code, mods)
+}
+
+fn is_layout_sensitive_vk(vk_code: u32, vk: VIRTUAL_KEY) -> bool {
+    (0x30..=0x39).contains(&vk_code)
+        || (0x41..=0x5A).contains(&vk_code)
+        || matches!(
+            vk,
+            VK_OEM_1
+                | VK_OEM_PLUS
+                | VK_OEM_COMMA
+                | VK_OEM_MINUS
+                | VK_OEM_PERIOD
+                | VK_OEM_2
+                | VK_OEM_3
+                | VK_OEM_4
+                | VK_OEM_5
+                | VK_OEM_6
+                | VK_OEM_7
+                | VK_OEM_8
+                | VK_OEM_102
+        )
+}
+
+fn translate_vk_with_layout(
+    vk_code: u32,
+    scan_code: u32,
+    mods: ModifierSnapshot,
+    hkl: HKL,
+) -> Option<char> {
+    let mut kb_state = [0u8; 256];
+    if mods.shift {
+        kb_state[usize::from(VK_SHIFT.0)] = 0x80;
+        kb_state[usize::from(VK_LSHIFT.0)] = 0x80;
+    }
+    if mods.caps_lock {
+        kb_state[usize::from(VK_CAPITAL.0)] = 0x01;
+    }
+    let mut buf = [0u16; 8];
+    let n = unsafe {
+        ToUnicodeEx(
+            vk_code,
+            scan_code,
+            &kb_state,
+            &mut buf,
+            TOUNICODEEX_NO_MUTATE_DEAD_KEY,
+            hkl,
+        )
+    };
+    if n == 1 {
+        let ch = char::from_u32(u32::from(buf[0]))?;
+        if !ch.is_control() {
+            return Some(ch);
+        }
+    }
+    None
+}
+
+/// Deterministic US-ANSI `vkCode` mapper (zero OS calls, safe for unit tests and US layout fast-path).
 pub fn map_virtual_key(vk_code: u32, mods: ModifierSnapshot) -> MappedKey {
     let vk = VIRTUAL_KEY(vk_code as u16);
 
@@ -102,7 +179,7 @@ pub fn map_virtual_key(vk_code: u32, mods: ModifierSnapshot) -> MappedKey {
         return MappedKey::Escape;
     }
 
-    // 3. Navigation, editing & function keys that move the caret or break typing flow
+    // 3. Navigation, editing, browser & function keys that move the caret or break typing flow
     if matches!(
         vk,
         VK_LEFT
@@ -120,6 +197,13 @@ pub fn map_virtual_key(vk_code: u32, mods: ModifierSnapshot) -> MappedKey {
             | VK_PACKET
             | VK_PROCESSKEY
             | VK_OEM_102
+            | VK_BROWSER_BACK
+            | VK_BROWSER_FORWARD
+            | VK_BROWSER_REFRESH
+            | VK_BROWSER_STOP
+            | VK_BROWSER_SEARCH
+            | VK_BROWSER_FAVORITES
+            | VK_BROWSER_HOME
     ) || (0x70..=0x87).contains(&vk_code)
     {
         return MappedKey::NavigationOrReset;
@@ -154,12 +238,9 @@ pub fn map_virtual_key(vk_code: u32, mods: ModifierSnapshot) -> MappedKey {
         return MappedKey::Char(ch);
     }
 
-    // 6. Numpad digits & operators
+    // 6. Numpad digits & operators: NEVER trigger VNI tones (`1..9, 0`) or VIQR diacritics (`+`/`*`/`.`)!
+    // Resetting the word buffer & passing straight through guarantees clean numeric keypad input.
     if vk_code >= u32::from(VK_NUMPAD0.0) && vk_code <= u32::from(VK_NUMPAD9.0) {
-        if mods.num_lock && !mods.shift {
-            let digit = ((vk_code - u32::from(VK_NUMPAD0.0)) as u8 + b'0') as char;
-            return MappedKey::Char(digit);
-        }
         return MappedKey::NavigationOrReset;
     }
 
@@ -180,7 +261,6 @@ pub fn map_virtual_key(vk_code: u32, mods: ModifierSnapshot) -> MappedKey {
                 MappedKey::Char('\t')
             }
         }
-        // Numpad math operators should never trigger VIQR diacritics (`+`/`*`/`.`) or snippet expansions!
         VK_MULTIPLY | VK_ADD | VK_SUBTRACT | VK_DECIMAL | VK_DIVIDE => MappedKey::NavigationOrReset,
         VK_OEM_1 => MappedKey::Char(if mods.shift { ':' } else { ';' }),
         VK_OEM_PLUS => MappedKey::Char(if mods.shift { '+' } else { '=' }),

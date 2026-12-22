@@ -4,9 +4,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, LPARAM, WPARAM,
 };
-use windows::Win32::System::Threading::{
-    CreateMutexW, OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS,
-};
+use windows::Win32::System::Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, PostMessageW, WM_APP,
 };
@@ -46,15 +44,14 @@ impl SingleInstanceGuard {
     }
 
     /// Attempts to acquire the single-instance lock.
-    /// If `wait_for_relaunch` is `true` (e.g. after UAC elevation restart), polls up to 3s for the
+    /// If `wait_for_relaunch` is `true` (e.g. after UAC elevation restart), polls up to 3.5s for the
     /// previous instance to finish exiting.
     /// Returns `None` if another instance is already active (and signals it to show its Dashboard
     /// unless `signal_dashboard` is `false`, e.g. duplicate `--minimized` launch).
-    pub fn try_acquire(wait_for_relaunch: bool) -> Option<Self> {
-        Self::try_acquire_with_signal(wait_for_relaunch, true)
-    }
-
-    pub fn try_acquire_with_signal(wait_for_relaunch: bool, signal_dashboard: bool) -> Option<Self> {
+    pub fn try_acquire_with_signal(
+        wait_for_relaunch: bool,
+        signal_dashboard: bool,
+    ) -> Option<Self> {
         let name_w: Vec<u16> = SINGLE_INSTANCE_MUTEX_NAME.encode_utf16().collect();
         let deadline =
             Instant::now() + Duration::from_millis(if wait_for_relaunch { 3500 } else { 0 });
@@ -113,13 +110,7 @@ pub fn signal_existing_instance_open_dashboard() {
                 if pid != 0 {
                     let _ = AllowSetForegroundWindow(pid);
                 }
-                if PostMessageW(
-                    hwnd,
-                    WM_TRAY_OPEN_DASHBOARD_EXTERNAL,
-                    WPARAM(0),
-                    LPARAM(0),
-                )
-                .is_ok()
+                if PostMessageW(hwnd, WM_TRAY_OPEN_DASHBOARD_EXTERNAL, WPARAM(0), LPARAM(0)).is_ok()
                 {
                     return;
                 }

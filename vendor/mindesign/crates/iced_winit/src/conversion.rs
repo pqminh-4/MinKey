@@ -108,7 +108,19 @@ pub fn window_attributes(
 
         let using_tiny_skia = std::env::var("ICED_BACKEND")
             .is_ok_and(|v| v.eq_ignore_ascii_case("tiny-skia"));
-        if settings.transparent && !using_tiny_skia {
+        let forced_non_dx12 = std::env::var("WGPU_BACKEND").ok().is_some_and(|v| {
+            let trimmed = v.trim();
+            !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("dx12")
+                && !trimmed.eq_ignore_ascii_case("primary")
+        });
+        let disable_no_redir = std::env::var("MINKEY_DISABLE_DIRECT_COMPOSITION")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        if settings.transparent
+            && !using_tiny_skia
+            && !forced_non_dx12
+            && !disable_no_redir
+        {
             attributes = attributes.with_no_redirection_bitmap(true);
         }
 

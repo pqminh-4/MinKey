@@ -7,6 +7,7 @@ use iced::{Alignment, Element, Length, Padding};
 use minkey_core::{SnippetContext, SnippetEntry, SnippetStore};
 
 use crate::app::{Message, MinKeyApp, editor_text_trimmed_end_nl};
+use crate::i18n::tr;
 use crate::icons::{IconKind, icon};
 use crate::theme::{
     PaletteTokens, danger_button_style, ghost_button_style, primary_button_style,
@@ -14,39 +15,56 @@ use crate::theme::{
     text_input_style, toggler_style,
 };
 use crate::widgets::bento::{
-    PillTone, bento_card, mono_font, semibold_font, status_pill, switch_row,
+    PillTone, bento_card, mono_font, regular_font, semibold_font, status_pill, switch_row,
 };
 
-const DYNAMIC_VARS: [(&str, &str); 6] = [
+const DYNAMIC_VARS_VI: [(&str, &str); 7] = [
     ("{{date}}", "Ngày"),
     ("{{date:YYYY-MM-DD}}", "Ngày ISO"),
+    ("{{datetime}}", "Ngày+Giờ"),
     ("{{weekday}}", "Thứ"),
     ("{{time}}", "Giờ"),
     ("{{clipboard}}", "Clipboard"),
     ("{{cursor}}", "Con trỏ"),
 ];
 
+const DYNAMIC_VARS_EN: [(&str, &str); 7] = [
+    ("{{date}}", "Date"),
+    ("{{date:YYYY-MM-DD}}", "ISO Date"),
+    ("{{datetime}}", "Date+Time"),
+    ("{{weekday}}", "Weekday"),
+    ("{{time}}", "Time"),
+    ("{{clipboard}}", "Clipboard"),
+    ("{{cursor}}", "Cursor"),
+];
+
 pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
     let eng = app.engine();
+    let plat = app.platform();
     let snippets = &app.active_profile().snippets;
+    let is_vi = app.ui_is_vi();
 
-    // 1. Top Toolbar Card (Enable + UniKey Import/Export + Drag-Drop hint)
+    // 1. Top Toolbar Card
     let mut top_col = column![
         row![
-            text("Gõ tắt & Biến động (Dynamic Snippets)")
-                .size(13.5)
-                .font(semibold_font())
-                .color(p.text_primary),
+            text(tr(
+                is_vi,
+                "Gõ tắt & Biến động (Dynamic Snippets)",
+                "Dynamic Snippets & Text Expansion",
+            ))
+            .size(13.5)
+            .font(semibold_font())
+            .color(p.text_primary),
             space::horizontal(),
-            button(text("Nhập .txt UniKey").size(11.5))
+            button(text(tr(is_vi, "Nhập .txt UniKey", "Import UniKey .txt")).size(11.5))
                 .padding(Padding::from([5, 10]))
                 .on_press(Message::SnippetImportFileRequested)
                 .style(secondary_button_style(p, 7.0)),
-            button(text("Dán nhiều dòng").size(11.5))
+            button(text(tr(is_vi, "Dán nhiều dòng", "Batch Paste")).size(11.5))
                 .padding(Padding::from([5, 10]))
                 .on_press(Message::SnippetTogglePastePanel)
                 .style(secondary_button_style(p, 7.0)),
-            button(text("Xuất .txt").size(11.5))
+            button(text(tr(is_vi, "Xuất .txt", "Export .txt")).size(11.5))
                 .padding(Padding::from([5, 10]))
                 .on_press(Message::SnippetExportFileRequested)
                 .style(secondary_button_style(p, 7.0)),
@@ -56,20 +74,47 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
         row![
             switch_row(
                 p,
-                "Bật gõ tắt toàn hệ thống",
-                "Tự bung khi nhấn Space/Enter/dấu câu · Nhấn Backspace ngay để hoàn tác",
+                tr(is_vi, "Bật gõ tắt toàn hệ thống", "Enable System-Wide Macros"),
+                tr(
+                    is_vi,
+                    "Tự bung khi nhấn Space/Enter/dấu câu · Nhấn Backspace ngay để hoàn tác",
+                    "Expands on Space/Enter/punctuation · Press Backspace right after to undo",
+                ),
                 eng.snippets_enabled,
                 Message::SetSnippetsEnabled,
             ),
             switch_row(
                 p,
-                "Cho phép bung khi ở chế độ EN",
-                "Vẫn dùng được gõ tắt khi đang tắt tiếng Việt · Hỗ trợ kéo-thả tệp .txt vào cửa sổ",
+                tr(
+                    is_vi,
+                    "Cho phép bung khi ở chế độ EN",
+                    "Expand in English Mode Too",
+                ),
+                tr(
+                    is_vi,
+                    "Vẫn dùng được gõ tắt khi đang tắt tiếng Việt · Hỗ trợ kéo-thả tệp .txt vào cửa sổ",
+                    "Keep macros active in EN mode · Supports drag-and-drop `.txt` import",
+                ),
                 eng.snippets_in_english_mode,
                 Message::SetSnippetsInEnglish,
             ),
         ]
         .spacing(8),
+        switch_row(
+            p,
+            tr(
+                is_vi,
+                "Dùng Shift+Enter cho gõ tắt nhiều dòng trong ứng dụng Chat",
+                "Use Shift+Enter for Multi-line Macros in Chat Apps",
+            ),
+            tr(
+                is_vi,
+                "Tránh tự gửi tin nhắn giữa chừng khi bung mẫu chữ ký nhiều dòng trên Discord, Slack, Zalo, Teams, Telegram...",
+                "Prevents premature message send when expanding multi-line templates in Discord, Slack, Zalo, Teams, Telegram...",
+            ),
+            plat.snippet_multiline_shift_enter,
+            Message::SetSnippetMultilineShiftEnter,
+        ),
     ]
     .spacing(10);
 
@@ -78,18 +123,30 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
             container(
                 column![
                     row![
-                        text("Dán nhiều dòng macro UniKey / EVKey (mỗi dòng dạng `từ_tắt:nội dung`)")
-                            .size(11.5)
-                            .color(p.text_secondary),
+                        text(tr(
+                            is_vi,
+                            "Dán nhiều dòng macro UniKey / EVKey (mỗi dòng dạng `từ_tắt:nội dung`)",
+                            "Paste UniKey / EVKey macros (one `trigger:expansion` per line)",
+                        ))
+                        .size(11.5)
+                        .color(p.text_secondary),
                         space::horizontal(),
-                        button(text("Nhập ngay").size(11.5).font(semibold_font()))
-                            .padding(Padding::from([5, 12]))
-                            .on_press(Message::SnippetImportPasted)
-                            .style(primary_button_style(p, 8.0)),
+                        button(
+                            text(tr(is_vi, "Nhập ngay", "Import Now"))
+                                .size(11.5)
+                                .font(semibold_font()),
+                        )
+                        .padding(Padding::from([5, 12]))
+                        .on_press(Message::SnippetImportPasted)
+                        .style(primary_button_style(p, 8.0)),
                     ]
                     .align_y(Alignment::Center),
                     text_editor(&app.snippet_paste_content)
-                        .placeholder("vd:\nko:không\ndc:được\nvn:Việt Nam")
+                        .placeholder(tr(
+                            is_vi,
+                            "vd:\nko:không\ndc:được\nvn:Việt Nam",
+                            "e.g.:\nko:không\ndc:được\nvn:Việt Nam",
+                        ))
                         .on_action(Message::SnippetPasteAction)
                         .height(Length::Fixed(96.0))
                         .size(12.0)
@@ -104,12 +161,21 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
         );
     }
 
-    // 2. Add / Edit Snippet Form (Multi-line `text_editor` + Live Preview — `BUG-05`, `FEAT-13`)
+    // 2. Add / Edit Snippet Form
     let is_editing = app.snippet_editing_trigger.is_some();
-    let mut vars_row = row![text("Biến:").size(11.0).color(p.text_muted)]
-        .spacing(5)
-        .align_y(Alignment::Center);
-    for (token, label) in DYNAMIC_VARS {
+    let vars = if is_vi {
+        &DYNAMIC_VARS_VI
+    } else {
+        &DYNAMIC_VARS_EN
+    };
+    let mut vars_row = row![
+        text(tr(is_vi, "Biến:", "Vars:"))
+            .size(11.0)
+            .color(p.text_muted)
+    ]
+    .spacing(5)
+    .align_y(Alignment::Center);
+    for &(token, label) in vars {
         vars_row = vars_row.push(
             button(text(label).size(10.5).font(mono_font()))
                 .padding(Padding::from([3, 7]))
@@ -130,7 +196,7 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
         });
         let ctx = SnippetContext {
             timestamp: chrono::Local::now(),
-            clipboard_text: "[Nội dung Clipboard]".to_string(),
+            clipboard_text: tr(is_vi, "[Nội dung Clipboard]", "[Clipboard Text]").to_string(),
         };
         store
             .expand("__preview__", &ctx)
@@ -141,7 +207,7 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
 
     let mut form_actions = row![
         toggler(app.snippet_case_sensitive)
-            .label("Phân biệt HOA/thường")
+            .label(tr(is_vi, "Phân biệt HOA/thường", "Case-sensitive"))
             .size(17.0)
             .text_size(11.5)
             .on_toggle(Message::SnippetCaseSensitiveChanged)
@@ -153,7 +219,7 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
 
     if is_editing {
         form_actions = form_actions.push(
-            button(text("Huỷ sửa").size(12.0))
+            button(text(tr(is_vi, "Huỷ sửa", "Cancel Edit")).size(12.0))
                 .padding(Padding::from([6, 12]))
                 .on_press(Message::SnippetCancelEdit)
                 .style(secondary_button_style(p, 8.0)),
@@ -162,9 +228,9 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
     form_actions = form_actions.push(
         button(
             text(if is_editing {
-                "Cập nhật gõ tắt"
+                tr(is_vi, "Cập nhật gõ tắt", "Update Macro")
             } else {
-                "Lưu gõ tắt mới"
+                tr(is_vi, "Lưu gõ tắt mới", "Save New Macro")
             })
             .size(12.0)
             .font(semibold_font()),
@@ -176,36 +242,59 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
 
     let mut form_col = column![
         text(if is_editing {
-            "Đang chỉnh sửa gõ tắt"
+            tr(is_vi, "Đang chỉnh sửa gõ tắt", "Editing Macro")
         } else {
-            "Thêm mục gõ tắt mới (hỗ trợ nhiều dòng & ký tự đặc biệt như /sig, ;mail)"
+            tr(
+                is_vi,
+                "Thêm mục gõ tắt mới (hỗ trợ nhiều dòng & ký tự đặc biệt như /sig, ;mail)",
+                "Add New Macro (supports multi-line text & symbols like /sig, ;mail)",
+            )
         })
         .size(12.5)
         .font(semibold_font())
         .color(p.text_secondary),
         row![
-            text_input("Từ tắt (vd: hnay, /sig)", &app.snippet_trigger)
-                .on_input(Message::SnippetTriggerChanged)
-                .size(12.5)
-                .padding(Padding::from([7, 10]))
-                .width(Length::FillPortion(35))
-                .style(text_input_style(p, 8.0)),
-            text_input("Nhóm (vd: Công việc, Email)", &app.snippet_category)
-                .on_input(Message::SnippetCategoryChanged)
-                .size(12.5)
-                .padding(Padding::from([7, 10]))
-                .width(Length::FillPortion(65))
-                .style(text_input_style(p, 8.0)),
+            text_input(
+                tr(is_vi, "Từ tắt (vd: hnay, /sig)", "Trigger (e.g. hnay, /sig)"),
+                &app.snippet_trigger,
+            )
+            .on_input(Message::SnippetTriggerChanged)
+            .size(12.5)
+            .padding(Padding::from([7, 10]))
+            .width(Length::FillPortion(35))
+            .style(text_input_style(p, 8.0)),
+            text_input(
+                tr(
+                    is_vi,
+                    "Nhóm (vd: Công việc, Email)",
+                    "Category (e.g. Work, Email)",
+                ),
+                &app.snippet_category,
+            )
+            .on_input(Message::SnippetCategoryChanged)
+            .size(12.5)
+            .padding(Padding::from([7, 10]))
+            .width(Length::FillPortion(65))
+            .style(text_input_style(p, 8.0)),
         ]
         .spacing(8),
         text_editor(&app.snippet_expansion_content)
-            .placeholder("Nội dung thay thế (hỗ trợ xuống dòng, {{date}}, {{weekday}}, {{clipboard}}, {{cursor}})...")
+            .placeholder(tr(
+                is_vi,
+                "Nội dung thay thế (hỗ trợ xuống dòng, {{date}}, {{datetime}}, {{weekday}}, {{clipboard}}, {{cursor}})...",
+                "Replacement text (supports multi-line, {{date}}, {{datetime}}, {{weekday}}, {{clipboard}}, {{cursor}})...",
+            ))
             .on_action(Message::SnippetExpansionAction)
             .height(Length::Fixed(72.0))
             .size(12.5)
             .padding(Padding::from([7, 10]))
             .style(text_editor_style(p, 8.0)),
-        vars_row,
+        scrollable(vars_row)
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().width(4).scroller_width(4),
+            ))
+            .width(Length::Fill)
+            .style(scrollable_style(p)),
     ]
     .spacing(8);
 
@@ -213,7 +302,7 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
         form_col = form_col.push(
             container(
                 row![
-                    status_pill(p, PillTone::Ok, "Xem trước"),
+                    status_pill(p, PillTone::Ok, tr(is_vi, "Xem trước", "Preview")),
                     text(preview).size(11.5).color(p.text_primary),
                 ]
                 .spacing(8)
@@ -229,24 +318,23 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
     let form_card = bento_card(p, form_col).width(Length::Fill);
 
     // 3. Category Filter Bar + Searchable Snippet List
+    let default_cat = tr(is_vi, "Chung", "General");
     let mut categories: BTreeSet<String> = BTreeSet::new();
     for s in snippets {
         let c = if s.category.trim().is_empty() {
-            "Chung".to_string()
+            default_cat.to_string()
         } else {
             s.category.trim().to_string()
         };
         categories.insert(c);
     }
 
-    let mut cat_row = row![
-        category_chip(
-            p,
-            "Tất cả",
-            app.snippet_category_filter.is_none(),
-            Message::SnippetCategoryFilterChanged(None),
-        ),
-    ]
+    let mut cat_row = row![category_chip(
+        p,
+        tr(is_vi, "Tất cả", "All"),
+        app.snippet_category_filter.is_none(),
+        Message::SnippetCategoryFilterChanged(None),
+    )]
     .spacing(5)
     .align_y(Alignment::Center);
     for cat in categories {
@@ -268,7 +356,7 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
 
     for entry in snippets {
         let entry_cat = if entry.category.trim().is_empty() {
-            "Chung"
+            default_cat
         } else {
             entry.category.trim()
         };
@@ -304,7 +392,7 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
                         "{}{}",
                         entry_cat,
                         if entry.case_sensitive {
-                            " · Phân biệt hoa/thường"
+                            tr(is_vi, " · Phân biệt hoa/thường", " · Case-sensitive")
                         } else {
                             ""
                         }
@@ -314,7 +402,7 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
                 ]
                 .spacing(1)
                 .width(Length::Fill),
-                button(text("Sửa").size(11.5))
+                button(text(tr(is_vi, "Sửa", "Edit")).size(11.5))
                     .padding(Padding::from([4, 9]))
                     .on_press(Message::SnippetStartEdit(trig_edit))
                     .style(ghost_button_style(p, 6.0)),
@@ -336,9 +424,13 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
     if count == 0 {
         rows_col = rows_col.push(
             container(
-                text("Không tìm thấy mục gõ tắt nào phù hợp.")
-                    .size(12.0)
-                    .color(p.text_muted),
+                text(tr(
+                    is_vi,
+                    "Không tìm thấy mục gõ tắt nào phù hợp.",
+                    "No matching macros found.",
+                ))
+                .size(12.0)
+                .color(p.text_muted),
             )
             .width(Length::Fill)
             .padding(18)
@@ -351,21 +443,32 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
         p,
         column![
             row![
-                text(format!("Danh sách gõ tắt ({count})"))
-                    .size(12.5)
-                    .font(semibold_font())
-                    .color(p.text_secondary),
+                text(if is_vi {
+                    format!("Danh sách gõ tắt ({count})")
+                } else {
+                    format!("Macros ({count})")
+                })
+                .size(12.5)
+                .font(semibold_font())
+                .color(p.text_secondary),
                 space::horizontal(),
-                button(text("Khôi phục mặc định").size(11.0))
+                button(text(tr(is_vi, "Khôi phục mặc định", "Restore Defaults")).size(11.0))
                     .padding(Padding::from([4, 9]))
                     .on_press(Message::SnippetResetDefaults)
                     .style(secondary_button_style(p, 7.0)),
-                text_input("Tìm từ tắt hoặc nội dung...", &app.snippet_search)
-                    .on_input(Message::SnippetSearchChanged)
-                    .size(12.0)
-                    .padding(Padding::from([5, 10]))
-                    .width(Length::Fixed(210.0))
-                    .style(text_input_style(p, 8.0)),
+                text_input(
+                    tr(
+                        is_vi,
+                        "Tìm từ tắt hoặc nội dung...",
+                        "Search triggers or text...",
+                    ),
+                    &app.snippet_search,
+                )
+                .on_input(Message::SnippetSearchChanged)
+                .size(12.0)
+                .padding(Padding::from([5, 10]))
+                .width(Length::Fixed(210.0))
+                .style(text_input_style(p, 8.0)),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -407,15 +510,11 @@ fn category_chip<'a>(
     active: bool,
     on_press: Message,
 ) -> Element<'a, Message> {
-    button(
-        text(label.into())
-            .size(11.0)
-            .font(if active {
-                semibold_font()
-            } else {
-                iced::Font::with_name("Segoe UI")
-            }),
-    )
+    button(text(label.into()).size(11.0).font(if active {
+        semibold_font()
+    } else {
+        regular_font()
+    }))
     .padding(Padding::from([4, 10]))
     .on_press(on_press)
     .style(if active {

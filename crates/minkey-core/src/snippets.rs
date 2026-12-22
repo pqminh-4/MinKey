@@ -167,15 +167,14 @@ impl SnippetStore {
         })
     }
 
-    pub fn clear(&mut self) {
-        self.entries.clear();
-    }
-
     /// Attempts to expand `typed_word` if it matches an enabled snippet trigger.
     pub fn expand(&self, typed_word: &str, ctx: &SnippetContext) -> Option<ExpandedSnippet> {
         let (before, after_opt) = self.expand_parts(typed_word, ctx)?;
         if let Some(after) = after_opt {
-            let cursor_move_left = after.chars().filter(|&c| c != '\r').count();
+            let cursor_move_left = after
+                .chars()
+                .filter(|&c| c != '\r' && !('\u{0300}'..='\u{036F}').contains(&c))
+                .count();
             let mut text = String::with_capacity(before.len() + after.len());
             text.push_str(&before);
             text.push_str(&after);
@@ -241,7 +240,9 @@ impl SnippetStore {
         let mut count = 0usize;
         let clean_content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
         for raw_line in clean_content.lines() {
-            let line = raw_line.trim_start_matches('\u{FEFF}').trim_end_matches('\r');
+            let line = raw_line
+                .trim_start_matches('\u{FEFF}')
+                .trim_end_matches('\r');
             let trimmed = line.trim();
             if trimmed.is_empty()
                 || trimmed.starts_with(";DO NOT DELETE")
@@ -252,9 +253,18 @@ impl SnippetStore {
             }
             if let Some((left, right)) = line.split_once(':') {
                 let trigger = left.trim();
+                // Skip comment lines containing `:` such as `; Author: Minh` or `# Date: 2026-01-01`
+                // while preserving valid single-token macro triggers like `;sig` and `#sig`.
+                if trigger.is_empty()
+                    || trigger.chars().any(char::is_whitespace)
+                    || ((trigger.starts_with(';') || trigger.starts_with('#'))
+                        && trigger.len() == 1)
+                {
+                    continue;
+                }
                 // Preserve intentional leading/trailing spaces in the expansion (only unescape `\n`/`\\`)
                 let expansion = unescape_unikey_expansion(right);
-                if !trigger.is_empty() && !expansion.is_empty() {
+                if !expansion.is_empty() {
                     self.upsert(SnippetEntry {
                         trigger: trigger.to_string(),
                         expansion,
@@ -273,12 +283,22 @@ impl SnippetStore {
     pub fn export_unikey_format(&self) -> String {
         let mut out = String::from(";DO NOT DELETE THIS LINE*** version=1 ***\n");
         for entry in &self.entries {
-            if entry.enabled {
-                out.push_str(&entry.trigger);
-                out.push(':');
-                out.push_str(&escape_unikey_expansion(&entry.expansion));
-                out.push('\n');
+            if !entry.enabled {
+                continue;
             }
+            // UniKey line format (`trigger:expansion`) cannot contain `:` or newlines in `trigger`
+            let clean_trigger = entry.trigger.trim();
+            if clean_trigger.is_empty()
+                || clean_trigger.contains(':')
+                || clean_trigger.contains('\n')
+                || clean_trigger.contains('\r')
+            {
+                continue;
+            }
+            out.push_str(clean_trigger);
+            out.push(':');
+            out.push_str(&escape_unikey_expansion(&entry.expansion));
+            out.push('\n');
         }
         out
     }
@@ -383,8 +403,9 @@ fn vietnamese_weekday(wd: Weekday) -> &'static str {
     }
 }
 
-/// Single-pass tokenizer converting human date patterns (`YYYY`, `YY`, `MM`, `DD`, `HH`, `mm`, `ss`)
-/// into `chrono` strftime items without corrupting literal English words such as `Summer` or `Pass`.
+/// Single-pass tokenizer converting human date patterns (`YYYY`/`yyyy`, `YY`/`yy`, `MM`/`M`,
+/// `DD`/`dd`/`D`, `HH`/`H`, `mm`, `ss`) into `chrono` strftime items without corrupting literal
+/// English words such as `Summer`, `Pass`, `May`, or `Day`.
 fn human_date_fmt_to_chrono(fmt: &str) -> String {
     let bytes = fmt.as_bytes();
     let mut out = String::with_capacity(fmt.len() + 8);
@@ -394,12 +415,21 @@ fn human_date_fmt_to_chrono(fmt: &str) -> String {
     while i < bytes.len() {
         let rest = &fmt[i..];
         let prev_is_lower = i > 0 && !prev_was_token && bytes[i - 1].is_ascii_lowercase();
+        let prev_is_alpha = i > 0 && !prev_was_token && bytes[i - 1].is_ascii_alphabetic();
 
-        if rest.starts_with("YYYY") {
+        if rest.starts_with("YYYY")
+            || (rest.starts_with("yyyy")
+                && !prev_is_alpha
+                && bytes.get(i + 4).is_none_or(|b| !b.is_ascii_alphabetic()))
+        {
             out.push_str("%Y");
             i += 4;
             prev_was_token = true;
-        } else if rest.starts_with("YY") {
+        } else if rest.starts_with("YY")
+            || (rest.starts_with("yy")
+                && !prev_is_alpha
+                && bytes.get(i + 2).is_none_or(|b| !b.is_ascii_alphabetic()))
+        {
             out.push_str("%y");
             i += 2;
             prev_was_token = true;
@@ -407,13 +437,38 @@ fn human_date_fmt_to_chrono(fmt: &str) -> String {
             out.push_str("%m");
             i += 2;
             prev_was_token = true;
-        } else if rest.starts_with("DD") {
+        } else if rest.starts_with("DD")
+            || (rest.starts_with("dd")
+                && !prev_is_alpha
+                && bytes.get(i + 2).is_none_or(|b| !b.is_ascii_alphabetic()))
+        {
             out.push_str("%d");
             i += 2;
             prev_was_token = true;
         } else if rest.starts_with("HH") {
             out.push_str("%H");
             i += 2;
+            prev_was_token = true;
+        } else if rest.starts_with('M')
+            && !prev_is_alpha
+            && bytes.get(i + 1).is_none_or(|b| !b.is_ascii_alphabetic())
+        {
+            out.push_str("%-m");
+            i += 1;
+            prev_was_token = true;
+        } else if rest.starts_with('D')
+            && !prev_is_alpha
+            && bytes.get(i + 1).is_none_or(|b| !b.is_ascii_alphabetic())
+        {
+            out.push_str("%-d");
+            i += 1;
+            prev_was_token = true;
+        } else if rest.starts_with('H')
+            && !prev_is_alpha
+            && bytes.get(i + 1).is_none_or(|b| !b.is_ascii_alphabetic())
+        {
+            out.push_str("%-H");
+            i += 1;
             prev_was_token = true;
         } else if rest.starts_with("mm")
             && !prev_is_lower

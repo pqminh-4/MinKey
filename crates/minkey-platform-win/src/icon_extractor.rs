@@ -13,32 +13,32 @@ use windows::core::PCWSTR;
 
 const MAX_ICON_CACHE_ENTRIES: usize = 128;
 
-static ICON_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+static ICON_CACHE: OnceLock<Mutex<HashMap<String, Vec<u8>>>> = OnceLock::new();
 
 /// Extracts the real 32x32 ARGB icon of an executable path (`exe_path`) on Windows
 /// (properly scaled on 125%–200% High-DPI displays via `DrawIconEx` and COM-safe)
-/// and returns a cached `data:image/png;base64,...` data URI for display in the UI.
-pub fn get_app_icon_data_url(exe_path: &str) -> Option<String> {
+/// and returns cached raw PNG bytes directly (no legacy WebView base64 round-trip!).
+pub fn get_app_icon_png_bytes(exe_path: &str) -> Option<Vec<u8>> {
     if exe_path.is_empty() {
         return None;
     }
     let cache = ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock()
-        && let Some(cached) = guard.get(exe_path)
     {
-        return Some(cached.clone());
+        let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(cached) = guard.get(exe_path) {
+            return Some(cached.clone());
+        }
     }
 
-    let extracted = unsafe { extract_exe_icon_png_data_url(exe_path) };
+    let extracted = unsafe { extract_exe_icon_png_bytes(exe_path) };
 
     // Only cache successful extractions so transient I/O / AV lock failures can recover cleanly!
-    if let Some(ref uri) = extracted
-        && let Ok(mut guard) = cache.lock()
-    {
+    if let Some(ref png) = extracted {
+        let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
         if guard.len() >= MAX_ICON_CACHE_ENTRIES {
             guard.clear();
         }
-        guard.insert(exe_path.to_string(), uri.clone());
+        guard.insert(exe_path.to_string(), png.clone());
     }
     extracted
 }
@@ -60,7 +60,7 @@ impl Drop for ScopedComInit {
     }
 }
 
-unsafe fn extract_exe_icon_png_data_url(exe_path: &str) -> Option<String> {
+unsafe fn extract_exe_icon_png_bytes(exe_path: &str) -> Option<Vec<u8>> {
     // MSDN requires COM initialization before calling `SHGetFileInfoW`
     let _com = ScopedComInit::enter();
 
@@ -96,7 +96,20 @@ unsafe fn extract_exe_icon_png_data_url(exe_path: &str) -> Option<String> {
     };
 
     let screen_dc = unsafe { GetDC(None) };
+    if screen_dc.is_invalid() {
+        unsafe {
+            let _ = DestroyIcon(shfi.hIcon);
+        }
+        return None;
+    }
     let mem_dc = unsafe { CreateCompatibleDC(screen_dc) };
+    if mem_dc.is_invalid() {
+        unsafe {
+            let _ = ReleaseDC(None, screen_dc);
+            let _ = DestroyIcon(shfi.hIcon);
+        }
+        return None;
+    }
     let mut bits_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
 
     // Render `HICON` through `DrawIconEx` into a 32x32 top-down DIBSection so 40/48/64px High-DPI
@@ -106,12 +119,13 @@ unsafe fn extract_exe_icon_png_data_url(exe_path: &str) -> Option<String> {
     } {
         Ok(dib) if !bits_ptr.is_null() => {
             let px_count = (W * H) as usize;
-            let raw_bytes = unsafe { std::slice::from_raw_parts_mut(bits_ptr as *mut u8, px_count * 4) };
+            let raw_bytes =
+                unsafe { std::slice::from_raw_parts_mut(bits_ptr as *mut u8, px_count * 4) };
             raw_bytes.fill(0);
 
             let old_obj = unsafe { SelectObject(mem_dc, dib) };
-            let drew = unsafe { DrawIconEx(mem_dc, 0, 0, shfi.hIcon, W, H, 0, None, DI_NORMAL) }
-                .is_ok();
+            let drew =
+                unsafe { DrawIconEx(mem_dc, 0, 0, shfi.hIcon, W, H, 0, None, DI_NORMAL) }.is_ok();
 
             let out = if drew {
                 let (chunks, _) = raw_bytes.as_chunks::<4>();
@@ -214,20 +228,23 @@ unsafe fn extract_exe_icon_png_data_url(exe_path: &str) -> Option<String> {
     }
 
     let rgba = rgba_opt?;
-    let png_bytes = encode_uncompressed_png(W as u32, H as u32, &rgba);
-    Some(format!("data:image/png;base64,{}", base64_encode(&png_bytes)))
+    encode_uncompressed_png(W as u32, H as u32, &rgba)
 }
 
 /// Minimal zero-dependency valid PNG encoder (uncompressed store block + Adler32 + CRC32) for 32x32 RGBA icons (~4.1 KB).
-fn encode_uncompressed_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
-    let stride = (width as usize) * 4;
-    let mut raw = Vec::with_capacity((stride + 1) * (height as usize));
+fn encode_uncompressed_png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    let stride = (width as usize).checked_mul(4)?;
+    let expected = stride.checked_mul(height as usize)?;
+    if rgba.len() < expected {
+        return None;
+    }
+    let mut raw = Vec::with_capacity((stride + 1).checked_mul(height as usize)?);
     for y in 0..(height as usize) {
         raw.push(0); // Filter type 0 (None)
         raw.extend_from_slice(&rgba[y * stride..(y + 1) * stride]);
     }
 
-    let len = raw.len() as u16;
+    let len = u16::try_from(raw.len()).ok()?;
     let nlen = !len;
     let mut zlib_data = Vec::with_capacity(raw.len() + 11);
     zlib_data.extend_from_slice(&[0x78, 0x01]);
@@ -247,7 +264,7 @@ fn encode_uncompressed_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     write_png_chunk(&mut png, b"IHDR", &ihdr);
     write_png_chunk(&mut png, b"IDAT", &zlib_data);
     write_png_chunk(&mut png, b"IEND", &[]);
-    png
+    Some(png)
 }
 
 fn write_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
@@ -276,29 +293,4 @@ fn adler32(data: &[u8]) -> u32 {
         b = (b + a) % 65_521;
     }
     (b << 16) | a
-}
-
-fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
-        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-
-        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((triple >> 6) & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(triple & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
 }

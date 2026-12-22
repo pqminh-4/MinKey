@@ -2,9 +2,14 @@
 name = "minkey-desktop"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "MinKey — 100% Native Rust Vietnamese IME (Iced Bento Control Center, Zero WebView)"
+description = "MinKey — 100% Native Rust Vietnamese IME (MinDesign v3.2 VisionOS Focus, Zero WebView)"
+
+[features]
+default = []
+dev-preview = []
 
 [[bin]]
 name = "minkey-app"
@@ -15,7 +20,7 @@ minkey-core = { path = "../minkey-core" }
 minkey-platform-win = { path = "../minkey-platform-win" }
 minkey-ai = { path = "../minkey-ai" }
 minstudio-ui = { path = "../../vendor/mindesign/crates/minstudio-ui" }
-iced = { version = "0.14.0", default-features = false, features = [
+iced = { workspace = true, features = [
     "wgpu",
     "tiny-skia",
     "crisp",
@@ -23,14 +28,14 @@ iced = { version = "0.14.0", default-features = false, features = [
     "advanced-shaping",
     "tokio",
     "svg",
-    "canvas",
-    "image",
+    "image-without-codecs",
 ] }
-tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync"] }
+reqwest = { workspace = true, features = ["json", "rustls-tls", "stream"] }
 minisign-verify = "0.3"
 semver = "1.0"
-url = "2.5"
+url.workspace = true
 rfd = "0.18"
 dirs = "6.0"
 serde.workspace = true
@@ -38,7 +43,7 @@ serde_json.workspace = true
 chrono.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.58", features = [
+windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_Threading",
     "Win32_UI_Shell",

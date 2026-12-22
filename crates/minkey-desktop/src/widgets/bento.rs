@@ -1,6 +1,7 @@
 use iced::widget::{button, column, container, row, space, text, toggler, tooltip};
 use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding, Shadow};
 use minstudio_ui::StudioTheme;
+use minstudio_ui::fonts::{DISPLAY_SEMIBOLD, MONO_MEDIUM, UI_REGULAR, UI_SEMIBOLD};
 
 use crate::icons::{IconKind, icon};
 use crate::theme::{
@@ -8,22 +9,20 @@ use crate::theme::{
     toggler_style,
 };
 
-pub fn semibold_font() -> Font {
-    Font {
-        weight: iced::font::Weight::Semibold,
-        ..Font::with_name("Segoe UI")
-    }
+pub const fn regular_font() -> Font {
+    UI_REGULAR
 }
 
-pub fn bold_font() -> Font {
-    Font {
-        weight: iced::font::Weight::Bold,
-        ..Font::with_name("Segoe UI")
-    }
+pub const fn semibold_font() -> Font {
+    UI_SEMIBOLD
 }
 
-pub fn mono_font() -> Font {
-    Font::with_name("Consolas")
+pub const fn bold_font() -> Font {
+    DISPLAY_SEMIBOLD
+}
+
+pub const fn mono_font() -> Font {
+    MONO_MEDIUM
 }
 
 /// Core Frosted Glass card wrapper used across secondary settings & detail views,
@@ -80,13 +79,11 @@ pub fn focus_quick_capsule<'a, Message: Clone + 'static>(
     button(
         row![
             icon(kind, 13.5, icon_color),
-            text(label.into())
-                .size(11.5)
-                .font(if active {
-                    semibold_font()
-                } else {
-                    Font::with_name("Segoe UI")
-                }),
+            text(label.into()).size(11.5).font(if active {
+                semibold_font()
+            } else {
+                regular_font()
+            }),
         ]
         .spacing(6)
         .align_y(Alignment::Center),
@@ -129,18 +126,23 @@ pub fn focus_syllable_chip<'a, Message: 'static>(
         )
     };
 
-    container(text(label.into()).size(11.0).font(semibold_font()).color(fg))
-        .padding(Padding::from([3, 9]))
-        .style(move |_| container::Style {
-            background: Some(Background::Color(bg)),
-            border: Border {
-                color: border_c,
-                width: 1.0,
-                radius: 999.0.into(),
-            },
-            ..container::Style::default()
-        })
-        .into()
+    container(
+        text(label.into())
+            .size(11.0)
+            .font(semibold_font())
+            .color(fg),
+    )
+    .padding(Padding::from([3, 9]))
+    .style(move |_| container::Style {
+        background: Some(Background::Color(bg)),
+        border: Border {
+            color: border_c,
+            width: 1.0,
+            radius: 999.0.into(),
+        },
+        ..container::Style::default()
+    })
+    .into()
 }
 
 /// Frosted Liquid Glass pill segmented bar (Telex | VNI | Simple Telex | VIQR | Custom).
@@ -155,15 +157,11 @@ pub fn segmented_bar<'a, T: Copy + PartialEq + 'static, Message: Clone + 'static
     for &(id, label) in items {
         let is_active = id == active;
         let mut btn = button(
-            container(
-                text(label)
-                    .size(11.5)
-                    .font(if is_active {
-                        semibold_font()
-                    } else {
-                        Font::with_name("Segoe UI")
-                    }),
-            )
+            container(text(label).size(11.5).font(if is_active {
+                semibold_font()
+            } else {
+                regular_font()
+            }))
             .width(if fill_width {
                 Length::Fill
             } else {
@@ -279,18 +277,23 @@ pub fn status_pill<'a, Message: 'static>(
         PillTone::Err => (p.err_bg, p.err_border, p.err),
         PillTone::Neutral => (p.bg_recessed, p.border_subtle, p.text_secondary),
     };
-    container(text(label.into()).size(11.0).font(semibold_font()).color(fg))
-        .padding(Padding::from([3, 9]))
-        .style(move |_| container::Style {
-            background: Some(Background::Color(bg)),
-            border: Border {
-                color: border_c,
-                width: 1.0,
-                radius: 999.0.into(),
-            },
-            ..container::Style::default()
-        })
-        .into()
+    container(
+        text(label.into())
+            .size(11.0)
+            .font(semibold_font())
+            .color(fg),
+    )
+    .padding(Padding::from([3, 9]))
+    .style(move |_| container::Style {
+        background: Some(Background::Color(bg)),
+        border: Border {
+            color: border_c,
+            width: 1.0,
+            radius: 999.0.into(),
+        },
+        ..container::Style::default()
+    })
+    .into()
 }
 
 pub fn tip_top<'a, Message: 'static>(

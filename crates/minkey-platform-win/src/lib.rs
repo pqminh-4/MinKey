@@ -21,25 +21,25 @@ pub use app_watcher::{
     is_focus_role_input_context_shift, is_non_game_productivity_app, query_caret_or_cursor_point,
     query_foreground_app, recheck_foreground_app,
 };
-pub use dwm_window::{
-    apply_window_backdrop_hwnd, set_window_position_physical, style_native_frameless_window,
-};
 pub use clipboard::{
     ClipboardCacheRunner, clear_clipboard, clipboard_sequence_number,
-    has_irreplaceable_clipboard_content, has_non_text_clipboard_content,
-    is_clipboard_excluded_from_monitoring, read_cached_clipboard_text, read_clipboard_text,
-    write_clipboard_text, write_clipboard_text_transient,
+    has_irreplaceable_clipboard_content, is_clipboard_excluded_from_monitoring,
+    read_cached_clipboard_text, read_clipboard_text, request_clipboard_cache_refresh,
+    write_clipboard_text, write_clipboard_text_restored, write_clipboard_text_transient,
 };
+pub use dwm_window::{set_window_position_physical, style_native_frameless_window};
 pub use hook::{
     HookRunner, MOD_LALT, MOD_LCTRL, MOD_LSHIFT, MOD_LWIN, MOD_RALT, MOD_RCTRL, MOD_RSHIFT,
     MOD_RWIN, STALE_MODIFIER_GRACE_MS, current_mouse_click_seq, reconcile_modifier_mask,
     reconcile_modifier_state_from_os,
 };
-pub use hud_overlay::{FloatingHudRunner, HudVisualStyle, render_hud_styled, render_spatial_glass_hud};
-pub use icon_extractor::get_app_icon_data_url;
+pub use hud_overlay::{
+    FloatingHudRunner, HudVisualStyle, render_hud_styled, render_spatial_glass_hud,
+};
+pub use icon_extractor::get_app_icon_png_bytes;
 pub use injector::{
-    InjectionMode, MINKEY_EXTRA_INFO, inject_replacement, inject_replacement_with_context,
-    inject_unicode_text_direct, is_autocomplete_heavy_app, is_browser_app,
+    InjectionMode, MINKEY_EXTRA_INFO, build_injection_chunks, inject_replacement_full,
+    inject_replacement_with_context, inject_unicode_text_direct, is_browser_app, is_chat_app,
 };
 pub use inline_capture::{
     CapturedSelection, capture_inline_selection, commit_inline_replacement, refocus_window,
@@ -47,13 +47,13 @@ pub use inline_capture::{
 pub use single_instance::{SingleInstanceGuard, signal_existing_instance_open_dashboard};
 pub use startup::{
     AutoStartStatus, build_scheduled_task_xml, can_use_elevated_auto_start,
-    current_windows_user_sid, disable_windows_restart_manager, is_auto_start_enabled,
-    is_exe_in_admin_protected_dir, is_running_as_admin, migrate_run_registry_if_pointing_to,
-    open_url_unelevated, parse_run_registry_value, query_auto_start_status, quote_windows_arg,
-    reconcile_auto_start_silent, request_relaunch_as_admin, request_relaunch_as_admin_with_args,
-    set_auto_start_configured, set_auto_start_enabled, spawn_unelevated_command_captured,
+    current_windows_user_sid, disable_windows_restart_manager, is_exe_in_admin_protected_dir,
+    is_running_as_admin, migrate_run_registry_if_pointing_to, open_url_unelevated,
+    parse_run_registry_value, query_auto_start_status, query_explorer_user_profile_dir,
+    quote_windows_arg, reconcile_auto_start_silent, request_relaunch_as_admin,
+    request_relaunch_as_admin_with_args, set_auto_start_configured,
+    spawn_unelevated_command_captured, spawn_unelevated_command_captured_cancellable,
     spawn_unelevated_process, system32_binary, task_name_for_sid, try_handle_autostart_helper_cli,
-    update_run_registry_minimized_only,
 };
 pub use state::{
     CustomHotkey, InputWindowContext, PerAppOverride, PlatformEvent, PlatformSettings,
@@ -69,7 +69,6 @@ pub use vk_mapper::vk_to_label;
 /// All-in-one Windows IME background service combining `WH_KEYBOARD_LL`, `AppWatcherRunner`,
 /// non-blocking `ClipboardCacheRunner`, non-activating `FloatingHudRunner`, and optional native `SystemTrayRunner`.
 pub struct PlatformService {
-    state: Arc<SharedState>,
     hook: HookRunner,
     watcher: AppWatcherRunner,
     clipboard_cache: ClipboardCacheRunner,
@@ -83,20 +82,15 @@ impl PlatformService {
         let watcher = AppWatcherRunner::start(Arc::clone(&state));
         let hud = FloatingHudRunner::start(Arc::clone(&state));
         let hook = HookRunner::start(Arc::clone(&state));
-        let tray = enable_native_tray.then(|| SystemTrayRunner::start(Arc::clone(&state)));
+        let tray = enable_native_tray.then(|| SystemTrayRunner::start(state));
 
         Self {
-            state,
             hook,
             watcher,
             clipboard_cache,
             hud,
             tray,
         }
-    }
-
-    pub fn state(&self) -> &Arc<SharedState> {
-        &self.state
     }
 
     pub fn reinstall_hook(&self) {

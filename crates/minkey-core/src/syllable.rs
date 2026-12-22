@@ -168,7 +168,11 @@ fn split_medial_and_nucleus(initial: &str, vowels: &[char]) -> (String, String) 
 
 /// Computes the exact index in `letters` where the tone mark belongs,
 /// and applies `tone` exclusively to that vowel (clearing tones on all other vowels).
-pub fn apply_tone_to_letters(letters: &mut [VnLetter], tone: Tone, style: ToneStyle) -> Option<usize> {
+pub fn apply_tone_to_letters(
+    letters: &mut [VnLetter],
+    tone: Tone,
+    style: ToneStyle,
+) -> Option<usize> {
     let target_idx = find_tone_target_index(letters, style)?;
     for (idx, letter) in letters.iter_mut().enumerate() {
         if letter.is_vowel() {

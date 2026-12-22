@@ -21,6 +21,9 @@ pub struct TitlebarProps<'a, Message> {
     pub subtitle: &'a str,
     pub version: &'a str,
     pub is_vi: bool,
+    pub is_maximized: bool,
+    pub brand_icon: Option<Element<'a, Message>>,
+    pub palette_placeholder: Option<&'a str>,
     pub on_toggle_mode: Option<Message>,
     pub on_toggle_lang: Message,
     pub on_open_palette: Option<Message>,
@@ -46,12 +49,15 @@ pub fn spatial_header<'a, Message: Clone + 'a>(
 ) -> Element<'a, Message> {
     let t = props.theme;
     let app = t.palette.app;
-    let height = DOCK_METRICS.header_height.max(props.theme.palette.titlebar_height);
+    let height = DOCK_METRICS
+        .header_height
+        .max(props.theme.palette.titlebar_height);
 
     // Cluster 1 (Left): Floating Brand Pill
+    let brand_icon = props.brand_icon.unwrap_or_else(|| minstudio_logo(20.0));
     let brand_pill = container(
         row![
-            minstudio_logo(20.0),
+            brand_icon,
             text(app.name())
                 .font(DISPLAY_SEMIBOLD)
                 .size(13.0)
@@ -87,15 +93,18 @@ pub fn spatial_header<'a, Message: Clone + 'a>(
 
     // Cluster 2 (Center): Optional Floating Command Palette Pill
     let center_slot: Element<'a, Message> = if let Some(pal_msg) = props.on_open_palette {
-        let label = if props.is_vi {
-            "Tìm nhanh lệnh, chuyển app..."
+        let label = props.palette_placeholder.unwrap_or(if props.is_vi {
+            "Tìm nhanh lệnh, chuyển mục..."
         } else {
-            "Quick command, switch app..."
-        };
+            "Quick command, jump to tab..."
+        });
         container(
             button(
                 row![
-                    text(label).font(UI_MEDIUM).size(11.0).color(t.text_secondary),
+                    text(label)
+                        .font(UI_MEDIUM)
+                        .size(11.0)
+                        .color(t.text_secondary),
                     Space::new().width(14),
                     container(
                         text("Ctrl+K")
@@ -159,8 +168,9 @@ pub fn spatial_header<'a, Message: Clone + 'a>(
         );
     }
     if let Some(m) = props.on_maximize {
+        let glyph = if props.is_maximized { "❐" } else { "□" };
         right_row = right_row.push(
-            button(text("□").font(UI_MEDIUM).size(10.5))
+            button(text(glyph).font(UI_MEDIUM).size(10.5))
                 .padding(Padding::from([4, 9]))
                 .style(ghost_btn_style(t, false, 999.0))
                 .on_press(m),
@@ -219,7 +229,12 @@ pub fn crafted_by_badge<'a, Message: 'a>(t: StudioTheme, is_vi: bool) -> Element
     container(
         row![
             minstudio_logo(18.0),
-            column![text(label).font(UI_MEDIUM).size(11.0).color(t.text_secondary)],
+            column![
+                text(label)
+                    .font(UI_MEDIUM)
+                    .size(11.0)
+                    .color(t.text_secondary)
+            ],
         ]
         .spacing(8)
         .align_y(Alignment::Center),

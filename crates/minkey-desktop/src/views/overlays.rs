@@ -1,25 +1,28 @@
 use iced::widget::{
-    button, column, container, mouse_area, opaque, row, scrollable, slider, space, text, text_input,
+    button, column, container, mouse_area, opaque, row, scrollable, space, text, text_input,
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 use minkey_core::InputMethod;
-use minstudio_ui::theme::{ghost_btn_style, glass_elevated_style, glass_slider_style};
-use minstudio_ui::{BackdropBlurMode, GlassSettings, StudioTheme};
+use minstudio_ui::theme::glass_elevated_style;
 
 use crate::app::{
-    COMMAND_PALETTE_INPUT_ID, Message, MinKeyApp, NavTab, SystemSubTab, ToastTone,
+    COMMAND_PALETTE_INPUT_ID, COMMAND_PALETTE_SCROLL_ID, Message, MinKeyApp, NavTab, SystemSubTab,
+    ToastTone,
 };
+use crate::i18n::tr;
 use crate::icons::{IconKind, icon};
 use crate::theme::{
-    PaletteTokens, ghost_button_style, primary_button_style, recessed_container_style,
-    scrollable_style, secondary_button_style, text_input_style,
+    PaletteTokens, danger_button_style, ghost_button_style, primary_button_style,
+    recessed_container_style, scrollable_style, secondary_button_style, text_input_style,
 };
 use crate::updater::GITHUB_RELEASES_URL;
-use crate::widgets::bento::{PillTone, banner, bold_font, semibold_font, status_pill};
+use crate::widgets::bento::{
+    PillTone, banner, bold_font, regular_font, semibold_font, status_pill,
+};
 
 /* ============================================================================
-   Shared Command Palette Item Catalog (used by both view & keyboard Up/Down/Enter)
-   ============================================================================ */
+Shared Command Palette Item Catalog (used by both view & keyboard Up/Down/Enter)
+============================================================================ */
 
 pub fn filtered_palette_commands(
     query: &str,
@@ -241,8 +244,8 @@ pub fn filtered_palette_commands(
 }
 
 /* ============================================================================
-   Command Palette Overlay (`Ctrl + K`)
-   ============================================================================ */
+Command Palette Overlay (`Ctrl + K`, with Arrow Up/Down auto-scroll!)
+============================================================================ */
 
 pub fn command_palette_modal<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
     let is_vi = app.ui_is_vi();
@@ -264,7 +267,7 @@ pub fn command_palette_modal<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Elemen
                 .font(if is_selected {
                     semibold_font()
                 } else {
-                    iced::Font::with_name("Segoe UI")
+                    regular_font()
                 })
                 .color(if is_selected {
                     p.accent_text
@@ -313,11 +316,11 @@ pub fn command_palette_modal<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Elemen
     if commands.is_empty() {
         items_col = items_col.push(
             container(
-                text(if is_vi {
-                    "Không tìm thấy lệnh phù hợp."
-                } else {
-                    "No matching commands found."
-                })
+                text(tr(
+                    is_vi,
+                    "Không tìm thấy lệnh phù hợp.",
+                    "No matching commands found.",
+                ))
                 .size(12.0)
                 .color(p.text_muted),
             )
@@ -332,11 +335,11 @@ pub fn command_palette_modal<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Elemen
             row![
                 icon(IconKind::Search, 15.0, p.accent_text),
                 text_input(
-                    if is_vi {
-                        "Gõ lệnh nhanh (↑↓ chọn, Enter chạy, Esc đóng)..."
-                    } else {
-                        "Type a command (↑↓ navigate, Enter run, Esc close)..."
-                    },
+                    tr(
+                        is_vi,
+                        "Gõ lệnh nhanh (↑↓ chọn, Enter chạy, Esc đóng)...",
+                        "Type a command (↑↓ navigate, Enter run, Esc close)...",
+                    ),
                     &app.command_query,
                 )
                 .id(iced::widget::Id::new(COMMAND_PALETTE_INPUT_ID))
@@ -354,6 +357,7 @@ pub fn command_palette_modal<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Elemen
             .spacing(8)
             .align_y(Alignment::Center),
             scrollable(items_col)
+                .id(iced::widget::Id::new(COMMAND_PALETTE_SCROLL_ID))
                 .width(Length::Fill)
                 .height(Length::Fixed(270.0))
                 .style(scrollable_style(p)),
@@ -384,21 +388,26 @@ pub fn command_palette_modal<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Elemen
 }
 
 /* ============================================================================
-   Signed OTA Update Modal
-   ============================================================================ */
+Signed OTA Update Modal (with real Cancel Download support!)
+============================================================================ */
 
 pub fn update_modal<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
     let Some(info) = &app.available_update else {
         return space::horizontal().into();
     };
+    let is_vi = app.ui_is_vi();
 
     let mut content = column![
         row![
             icon(IconKind::Update, 18.0, p.ok),
-            text(format!("Có bản cập nhật mới MinKey v{}", info.latest_version))
-                .size(15.0)
-                .font(bold_font())
-                .color(p.text_primary),
+            text(if is_vi {
+                format!("Có bản cập nhật mới MinKey v{}", info.latest_version)
+            } else {
+                format!("New MinKey Update Available: v{}", info.latest_version)
+            })
+            .size(15.0)
+            .font(bold_font())
+            .color(p.text_primary),
             space::horizontal(),
             status_pill(
                 p,
@@ -412,10 +421,17 @@ pub fn update_modal<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Mes
         ]
         .spacing(8)
         .align_y(Alignment::Center),
-        text(format!(
-            "Phiên bản hiện tại: v{}  →  Mới: v{}",
-            info.current_version, info.latest_version
-        ))
+        text(if is_vi {
+            format!(
+                "Phiên bản hiện tại: v{}  →  Mới: v{}",
+                info.current_version, info.latest_version
+            )
+        } else {
+            format!(
+                "Current version: v{}  →  Latest: v{}",
+                info.current_version, info.latest_version
+            )
+        })
         .size(12.0)
         .color(p.text_secondary),
         container(
@@ -440,18 +456,30 @@ pub fn update_modal<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Mes
             if let Some(total) = prog.total_bytes {
                 let dl_mb = prog.downloaded_bytes as f64 / (1024.0 * 1024.0);
                 let tot_mb = total as f64 / (1024.0 * 1024.0);
-                format!("Đang tải: {dl_mb:.1} / {tot_mb:.1} MB ({pct:.0}%)")
+                if is_vi {
+                    format!("Đang tải: {dl_mb:.1} / {tot_mb:.1} MB ({pct:.0}%)")
+                } else {
+                    format!("Downloading: {dl_mb:.1} / {tot_mb:.1} MB ({pct:.0}%)")
+                }
             } else {
                 let dl_mb = prog.downloaded_bytes as f64 / (1024.0 * 1024.0);
                 if dl_mb > 0.05 {
-                    format!("Đang tải: {dl_mb:.1} MB...")
+                    if is_vi {
+                        format!("Đang tải: {dl_mb:.1} MB...")
+                    } else {
+                        format!("Downloading: {dl_mb:.1} MB...")
+                    }
                 } else {
-                    "Đang xử lý gói cập nhật...".to_string()
+                    tr(
+                        is_vi,
+                        "Đang xử lý gói cập nhật...",
+                        "Processing update package...",
+                    )
+                    .to_string()
                 }
             }
         });
 
-        // Proportional progress bar (never overflows modal padding — `BUG-28`).
         let fill_portion = if prog.total_bytes.is_none() && pct < 1.0 {
             100u16
         } else {
@@ -516,43 +544,64 @@ pub fn update_modal<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Mes
                     .size(11.5)
                     .color(p.err)
                     .width(Length::Fill),
-                button(text("Tải thủ công trên GitHub").size(11.0).font(semibold_font()))
-                    .padding(Padding::from([5, 9]))
-                    .on_press(Message::OpenExternalUrl(GITHUB_RELEASES_URL.to_string()))
-                    .style(secondary_button_style(p, 7.0)),
+                button(
+                    text(tr(is_vi, "Tải thủ công trên GitHub", "Download on GitHub",))
+                        .size(11.0)
+                        .font(semibold_font()),
+                )
+                .padding(Padding::from([5, 9]))
+                .on_press(Message::OpenExternalUrl(GITHUB_RELEASES_URL.to_string()))
+                .style(secondary_button_style(p, 7.0)),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
         ));
     }
 
-    content = content.push(
+    let action_row = if app.update_installing {
         row![
-            button(text("Bỏ qua bản này").size(11.5))
-                .padding(Padding::from([7, 11]))
-                .on_press_maybe((!app.update_installing).then_some(Message::SkipUpdateVersion))
-                .style(ghost_button_style(p, 8.0)),
             space::horizontal(),
-            button(text("Để sau").size(12.0))
-                .padding(Padding::from([7, 12]))
-                .on_press_maybe((!app.update_installing).then_some(Message::CloseOverlays))
-                .style(secondary_button_style(p, 8.0)),
             button(
-                text(if app.update_installing {
-                    "Đang cập nhật..."
-                } else {
-                    "Cập nhật ngay"
-                })
-                .size(12.0)
-                .font(semibold_font()),
+                row![
+                    icon(IconKind::Stop, 12.0, p.err),
+                    text(tr(is_vi, "Huỷ tải xuống", "Cancel Download"))
+                        .size(12.0)
+                        .font(semibold_font()),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
             )
             .padding(Padding::from([7, 14]))
-            .on_press_maybe((!app.update_installing).then_some(Message::StartUpdateInstall))
+            .on_press(Message::CancelUpdateDownload)
+            .style(danger_button_style(p, 8.0)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+    } else {
+        row![
+            button(text(tr(is_vi, "Bỏ qua bản này", "Skip Version")).size(11.5))
+                .padding(Padding::from([7, 11]))
+                .on_press(Message::SkipUpdateVersion)
+                .style(ghost_button_style(p, 8.0)),
+            space::horizontal(),
+            button(text(tr(is_vi, "Để sau", "Later")).size(12.0))
+                .padding(Padding::from([7, 12]))
+                .on_press(Message::CloseOverlays)
+                .style(secondary_button_style(p, 8.0)),
+            button(
+                text(tr(is_vi, "Cập nhật ngay", "Update Now"))
+                    .size(12.0)
+                    .font(semibold_font()),
+            )
+            .padding(Padding::from([7, 14]))
+            .on_press(Message::StartUpdateInstall)
             .style(primary_button_style(p, 8.0)),
         ]
         .spacing(8)
-        .align_y(Alignment::Center),
-    );
+        .align_y(Alignment::Center)
+    };
+
+    content = content.push(action_row);
 
     let modal_card = container(content)
         .width(Length::Fixed(480.0))
@@ -573,13 +622,14 @@ pub fn update_modal<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Mes
 }
 
 /* ============================================================================
-   Floating Bottom Toast Banner (never pushes window controls off-screen — `BUG-19`)
-   ============================================================================ */
+Floating Bottom Toast Banner (clears bottom update dock automatically!)
+============================================================================ */
 
 pub fn floating_toast_overlay<'a>(
     tone: ToastTone,
     msg: &'a str,
     p: PaletteTokens,
+    has_bottom_dock: bool,
 ) -> Element<'a, Message> {
     let (accent_c, border_c) = match tone {
         ToastTone::Ok => (p.ok, p.ok_border),
@@ -637,193 +687,10 @@ pub fn floating_toast_overlay<'a>(
         .padding(Padding {
             top: 0.0,
             right: 24.0,
-            bottom: 82.0,
+            bottom: if has_bottom_dock { 104.0 } else { 32.0 },
             left: 24.0,
         })
         .into()
-}
-
-/* ============================================================================
-   VisionOS Floating Glass Clarity & Expanded Menu Frost Popover
-   ============================================================================ */
-
-#[allow(dead_code)]
-pub fn glass_settings_popover<'a>(
-    app: &'a MinKeyApp,
-    t: StudioTheme,
-    p: PaletteTokens,
-) -> Element<'a, Message> {
-    let is_vi = app.ui_is_vi();
-    let frost_pct = (app.glass.backdrop_frost * 100.0).round() as u32;
-    let menu_pct = (app.glass.menu_expanded_frost * 100.0).round() as u32;
-
-    let clear_preset = GlassSettings::clear();
-    let balanced_preset = GlassSettings::balanced();
-    let frosted_preset = GlassSettings::frosted();
-
-    let is_clear = (app.glass.backdrop_frost - clear_preset.backdrop_frost).abs() < 0.03
-        && app.glass.blur_mode == clear_preset.blur_mode;
-    let is_balanced = (app.glass.backdrop_frost - balanced_preset.backdrop_frost).abs() < 0.03
-        && app.glass.blur_mode == balanced_preset.blur_mode;
-    let is_frosted = (app.glass.backdrop_frost - frosted_preset.backdrop_frost).abs() < 0.03
-        && app.glass.blur_mode == frosted_preset.blur_mode;
-
-    let card = opaque(
-        mouse_area(
-            container(
-                column![
-                    row![
-                        text(if is_vi {
-                            "Cài đặt Kính mờ & Độ xuyên thấu"
-                        } else {
-                            "Glass Clarity & Menu Frost Settings"
-                        })
-                        .size(14.5)
-                        .font(bold_font())
-                        .color(t.text_primary),
-                        space::horizontal(),
-                        status_pill(p, PillTone::Accent, app.backdrop_status.label()),
-                        button(text("✕").size(11.0))
-                            .padding(Padding::from([4, 9]))
-                            .style(ghost_btn_style(t, false, 999.0))
-                            .on_press(Message::CloseOverlays),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                    row![
-                        button(
-                            text(if is_vi { "Siêu trong" } else { "Ultra Clear" })
-                                .size(11.5)
-                                .font(semibold_font())
-                        )
-                        .padding(Padding::from([6, 12]))
-                        .style(ghost_btn_style(t, is_clear, 999.0))
-                        .on_press(Message::SetGlassPreset(clear_preset)),
-                        button(
-                            text(if is_vi { "Cân bằng" } else { "Balanced" })
-                                .size(11.5)
-                                .font(semibold_font())
-                        )
-                        .padding(Padding::from([6, 12]))
-                        .style(ghost_btn_style(t, is_balanced, 999.0))
-                        .on_press(Message::SetGlassPreset(balanced_preset)),
-                        button(
-                            text(if is_vi { "Mờ sâu" } else { "Deep Frost" })
-                                .size(11.5)
-                                .font(semibold_font())
-                        )
-                        .padding(Padding::from([6, 12]))
-                        .style(ghost_btn_style(t, is_frosted, 999.0))
-                        .on_press(Message::SetGlassPreset(frosted_preset)),
-                    ]
-                    .spacing(8),
-                    row![
-                        button(
-                            text(if is_vi {
-                                BackdropBlurMode::Win11Acrylic.label_vi()
-                            } else {
-                                BackdropBlurMode::Win11Acrylic.label_en()
-                            })
-                            .size(11.5)
-                        )
-                        .padding(Padding::from([6, 12]))
-                        .style(ghost_btn_style(
-                            t,
-                            app.glass.blur_mode == BackdropBlurMode::Win11Acrylic,
-                            999.0,
-                        ))
-                        .on_press(Message::SetBlurMode(BackdropBlurMode::Win11Acrylic)),
-                        button(
-                            text(if is_vi {
-                                BackdropBlurMode::ClearGlass.label_vi()
-                            } else {
-                                BackdropBlurMode::ClearGlass.label_en()
-                            })
-                            .size(11.5)
-                        )
-                        .padding(Padding::from([6, 12]))
-                        .style(ghost_btn_style(
-                            t,
-                            app.glass.blur_mode == BackdropBlurMode::ClearGlass,
-                            999.0,
-                        ))
-                        .on_press(Message::SetBlurMode(BackdropBlurMode::ClearGlass)),
-                    ]
-                    .spacing(8),
-                    column![
-                        row![
-                            text(if is_vi {
-                                "Độ mờ nền (thấp = nhìn rõ desktop & app sau)"
-                            } else {
-                                "Backdrop Frost (lower = clearer desktop & apps behind)"
-                            })
-                            .size(11.5)
-                            .color(t.text_primary),
-                            space::horizontal(),
-                            text(format!("{frost_pct}%"))
-                                .size(11.5)
-                                .font(semibold_font())
-                                .color(t.accent_text),
-                        ],
-                        slider(
-                            0.0..=1.0,
-                            app.glass.backdrop_frost,
-                            Message::SetBackdropFrost,
-                        )
-                        .step(0.01_f32)
-                        .style(glass_slider_style(t)),
-                    ]
-                    .spacing(5),
-                    column![
-                        row![
-                            text(if is_vi {
-                                "Độ đục Menu mở rộng (cao = chữ sắc nét)"
-                            } else {
-                                "Expanded Dock Frost (higher = crisper menu legibility)"
-                            })
-                            .size(11.5)
-                            .color(t.text_primary),
-                            space::horizontal(),
-                            text(format!("{menu_pct}%"))
-                                .size(11.5)
-                                .font(semibold_font())
-                                .color(t.accent_text),
-                        ],
-                        slider(
-                            0.65..=0.98,
-                            app.glass.menu_expanded_frost,
-                            Message::SetMenuExpandedFrost,
-                        )
-                        .step(0.01_f32)
-                        .style(glass_slider_style(t)),
-                    ]
-                    .spacing(5),
-                ]
-                .spacing(11),
-            )
-            .width(Length::Fixed(500.0))
-            .padding(18)
-            .style(glass_elevated_style(t)),
-        )
-        .on_press(Message::NoOp),
-    );
-
-    opaque(
-        mouse_area(
-            container(card)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::End)
-                .padding(Padding {
-                    top: 0.0,
-                    right: 16.0,
-                    bottom: 84.0,
-                    left: 16.0,
-                }),
-        )
-        .on_press(Message::CloseOverlays),
-    )
 }
 
 fn backdrop_wrap<'a>(
@@ -853,6 +720,5 @@ fn backdrop_wrap<'a>(
         mouse_area(inner).on_press(Message::NoOp)
     };
 
-    // `opaque(...)` blocks hover, scroll, and clicks from leaking to the background page (`BUG-17`).
     opaque(area)
 }

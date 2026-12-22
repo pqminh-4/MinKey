@@ -24,17 +24,22 @@ jobs:
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy, rustfmt
 
       - name: Rust cache
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "."
 
-      - name: Verify version parity with git tag
+      - name: Verify branch, version parity & prerelease flags
         id: ver
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          if ($env:GITHUB_EVENT_NAME -eq "workflow_dispatch" -and $env:GITHUB_REF_NAME -ne "main") {
+            throw "Manual workflow_dispatch release is only permitted on 'main' (ref: '$($env:GITHUB_REF_NAME)')."
+          }
           $cargoRaw = Get-Content "Cargo.toml" -Raw -Encoding UTF8
           $cargoMatch = [regex]::Match($cargoRaw, '(?m)^version\s*=\s*"([^"]+)"')
           if (-not $cargoMatch.Success) { throw "Cannot parse workspace version in Cargo.toml" }
@@ -43,32 +48,71 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -ne "v$ver") {
             throw "Git tag '$($env:GITHUB_REF_NAME)' does not match Cargo.toml version 'v$ver'"
           }
+          $baseVer = ($ver -split '-')[0]
+          $viVer = "${baseVer}.0"
+          $isPrerelease = if ($ver -match '-') { "true" } else { "false" }
+
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          Write-Host "Version parity verified: v$ver" -ForegroundColor Green
+          "vi_version=$viVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "is_prerelease=$isPrerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Version verified: v$ver (VI=$viVer, prerelease=$isPrerelease)" -ForegroundColor Green
 
-      - name: Rust Clippy (all workspace targets)
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Rust automated tests (all workspace crates)
-        run: cargo test --workspace
+      - name: Rust formatting, Clippy & automated tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --workspace --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy -p minkey-desktop --features dev-preview --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p minstudio-tokens
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p minstudio-ui
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build 100% Native Rust Release Binary
         run: cargo build --release -p minkey-desktop
 
-      # Isolated packaging step with ZERO signing secrets exposed to Chocolatey/NSIS (`BUG-10`).
+      # Optional Windows Authenticode signing BEFORE NSIS packaging & Ed25519 signing
+      - name: Optional Windows Authenticode Sign (minkey-app.exe)
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_B64: ${{ secrets.WINDOWS_CERT_PFX_B64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not $env:WINDOWS_CERT_PFX_B64) {
+            Write-Host "No Authenticode certificate configured; skipping signtool for minkey-app.exe." -ForegroundColor Yellow
+            return
+          }
+          $signTool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signTool) { throw "signtool.exe not found on runner" }
+          $pfxPath = Join-Path $env:RUNNER_TEMP "minkey_codesign.pfx"
+          try {
+            [System.IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_B64))
+            & $signTool sign /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr "http://timestamp.digicert.com" /td SHA256 "target\release\minkey-app.exe"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -Path $pfxPath -Force -ErrorAction SilentlyContinue
+          }
+
+      # Isolated packaging step with ZERO signing secrets exposed to Chocolatey/NSIS.
       - name: Package 64-bit NSIS Installer & Portable .exe
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $ver = "${{ steps.ver.outputs.version }}"
+          $viVer = "${{ steps.ver.outputs.vi_version }}"
           $outDir = Join-Path (Get-Location) "dist-release"
           New-Item -ItemType Directory -Path $outDir -Force | Out-Null
 
-          # 1. Portable single-file binary
           $portable = Join-Path $outDir "MinKey_${ver}_x64_portable.exe"
           Copy-Item "target/release/minkey-app.exe" $portable -Force
 
-          # 2. Locate or install NSIS, then build 64-bit perMachine installer
           $nsisExe = (Get-Command makensis -ErrorAction SilentlyContinue)?.Source
           if (-not $nsisExe -and (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
             $nsisExe = "C:\Program Files (x86)\NSIS\makensis.exe"
@@ -84,16 +128,38 @@ jobs:
           }
           $setup = Join-Path $outDir "MinKey_${ver}_x64-setup.exe"
           $binPath = Join-Path (Get-Location) "target/release/minkey-app.exe"
-          & $nsisExe "/DAPP_VERSION=$ver" "/DBIN_PATH=$binPath" "/DOUT_FILE=$setup" "packaging/installer.nsi"
+          & $nsisExe "/DAPP_VERSION=$ver" "/DAPP_VI_VERSION=$viVer" "/DBIN_PATH=$binPath" "/DOUT_FILE=$setup" "packaging/installer.nsi"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      # End-to-end 64-bit NSIS silent install & uninstall smoke test (ZERO secrets in env).
-      - name: Smoke-Test 64-bit NSIS Silent Install & Uninstall
+      - name: Optional Windows Authenticode Sign (NSIS Installer)
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_B64: ${{ secrets.WINDOWS_CERT_PFX_B64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not $env:WINDOWS_CERT_PFX_B64) { return }
+          $ver = "${{ steps.ver.outputs.version }}"
+          $setup = Join-Path (Get-Location) "dist-release\MinKey_${ver}_x64-setup.exe"
+          $signTool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signTool) { throw "signtool.exe not found on runner" }
+          $pfxPath = Join-Path $env:RUNNER_TEMP "minkey_codesign.pfx"
+          try {
+            [System.IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_B64))
+            & $signTool sign /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr "http://timestamp.digicert.com" /td SHA256 $setup
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -Path $pfxPath -Force -ErrorAction SilentlyContinue
+          }
+
+      # End-to-end 64-bit NSIS silent install & synchronous uninstall smoke test (ZERO secrets in env).
+      - name: Smoke-Test 64-bit NSIS Silent Install & Uninstall + Portable
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $ver = "${{ steps.ver.outputs.version }}"
           $setup = Join-Path (Get-Location) "dist-release\MinKey_${ver}_x64-setup.exe"
+          $portable = Join-Path (Get-Location) "dist-release\MinKey_${ver}_x64_portable.exe"
           $installDir = "C:\Program Files\MinKey"
           $uninstKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MinKey"
 
@@ -105,23 +171,42 @@ jobs:
           if (-not (Test-Path $uninstKey)) {
             throw "Expected native 64-bit Uninstall registry key missing at $uninstKey"
           }
+          $estSize = (Get-ItemProperty -Path $uninstKey -Name "EstimatedSize" -ErrorAction SilentlyContinue).EstimatedSize
+          if (-not $estSize -or $estSize -le 0) {
+            throw "Expected positive EstimatedSize in Uninstall registry key"
+          }
           $running = Get-Process -Name "minkey-app" -ErrorAction SilentlyContinue
           if ($running) {
             throw "Silent install without /UPDATE must not launch minkey-app.exe"
           }
 
-          $uproc = Start-Process -FilePath (Join-Path $installDir "uninstall.exe") -ArgumentList "/S" -Wait -PassThru
+          # Pass `_?=$installDir` so NSIS uninstaller runs synchronously without temp self-copy race!
+          $uproc = Start-Process -FilePath (Join-Path $installDir "uninstall.exe") -ArgumentList "/S", "_?=$installDir" -Wait -PassThru
           if ($uproc.ExitCode -ne 0) { throw "Silent NSIS uninstall failed with code $($uproc.ExitCode)" }
-          Start-Sleep -Seconds 2
+          Remove-Item -Path (Join-Path $installDir "uninstall.exe") -Force -ErrorAction SilentlyContinue
+          Remove-Item -Path $installDir -Force -ErrorAction SilentlyContinue
           if (Test-Path (Join-Path $installDir "minkey-app.exe")) {
             throw "Installed binary was not removed by uninstaller"
           }
           if (Test-Path $uninstKey) {
             throw "64-bit Uninstall registry key was not removed by uninstaller"
           }
-          Write-Host "64-bit NSIS silent install/uninstall smoke test PASSED!" -ForegroundColor Green
+          if (-not (Test-Path $portable) -or (Get-Item $portable).Length -lt 1000000) {
+            throw "Portable artifact missing or unexpectedly small"
+          }
+          Write-Host "64-bit NSIS & Portable smoke test PASSED!" -ForegroundColor Green
 
-      # Dedicated signing step with pinned CLI version — ONLY step receiving signing private key (`BUG-10`, `FEAT-14`).
+      # Isolate npm install of signing CLI in a secret-free step (`--ignore-scripts`) BEFORE signing!
+      - name: Install Pinned Ed25519 Signer CLI (Secret-Free)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $signerDir = Join-Path $env:RUNNER_TEMP "minkey-signer"
+          New-Item -ItemType Directory -Path $signerDir -Force | Out-Null
+          npm --prefix $signerDir install --no-save --ignore-scripts @tauri-apps/cli@2.13.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Dedicated signing step — ONLY step receiving TAURI_SIGNING_PRIVATE_KEY (no npm network installs here!)
       - name: Sign Artifacts (Ed25519) & Generate latest.json + SHA256SUMS.txt
         shell: pwsh
         env:
@@ -133,10 +218,12 @@ jobs:
           $outDir = Join-Path (Get-Location) "dist-release"
           $setup = Join-Path $outDir "MinKey_${ver}_x64-setup.exe"
           $portable = Join-Path $outDir "MinKey_${ver}_x64_portable.exe"
+          $tauriBin = Join-Path $env:RUNNER_TEMP "minkey-signer\node_modules\.bin\tauri.cmd"
+          if (-not (Test-Path $tauriBin)) { throw "Pinned signer binary missing at $tauriBin" }
 
-          npx --yes @tauri-apps/cli@2.13.0 signer sign $setup --app-version $ver
+          & $tauriBin signer sign $setup --app-version $ver
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npx --yes @tauri-apps/cli@2.13.0 signer sign $portable --app-version $ver
+          & $tauriBin signer sign $portable --app-version $ver
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $setupSigPath = "${setup}.sig"
@@ -147,19 +234,16 @@ jobs:
           $setupSigContent = (Get-Content $setupSigPath -Raw -Encoding UTF8).Trim()
           $portableSigContent = (Get-Content $portableSigPath -Raw -Encoding UTF8).Trim()
 
-          $notesTemplate = @'
-          ## MinKey v__VERSION__ (by Quốc Minh)
-
-          - **Sửa triệt để hiệu ứng kính mờ xuyên thấu Windows 11 thực sự (`v0.7.2` — DirectComposition + `WS_EX_NOREDIRECTIONBITMAP`)**:
-            - **Nhìn xuyên thấu hình nền và ứng dụng phía sau thật 100%**: Chuyển pipeline đồ họa Windows của Iced 0.14 / `wgpu` sang **DX12 DirectComposition (`DxgiFromVisual` + `PreMultiplied` alpha)** kết hợp cờ cửa sổ **`WS_EX_NOREDIRECTIONBITMAP`** (loại bỏ lớp bitmap GDI trắng/đục chặn phía sau swapchain).
-            - **Thanh trượt "Độ mờ nền" hoạt động chuẩn quang học**: Kéo giảm độ mờ sẽ thực sự làm trong suốt dần để nhìn rõ hình nền & cửa sổ phía sau ở cả chế độ **Win11 Acrylic (Mờ mịn)** lẫn **Xuyên rõ (0-Blur)**, không còn hiện tượng chỉ làm nền sáng/tối giả lập.
-            - **Xóa sạch bóng nút hệ thống thừa góc trên phải**: Tự động gỡ `WS_SYSMENU` trên cửa sổ không viền khi mở rộng khung DWM Acrylic mà vẫn giữ nguyên góc bo tròn Windows 11, đổ bóng tự nhiên và nhánh CPU siêu nhẹ `tiny-skia` (`0 MB VRAM`).
-          - **Sửa lỗi kẹt nút `"Khởi động lại ngay"` không chuyển được sang GPU `wgpu` (`v0.7.1`)**:
-            - Chấm dứt tạo nhầm `wgpu_fallback.flag` khi khởi chạy ẩn vào khay hệ thống (`--minimized`) và xóa cờ dự phòng GPU ngay khi chuyển về `Tự động` hoặc `Đẹp đầy đủ (GPU)`.
-          - **Giao diện MinDesign v3.2 — VisionOS Ultra-Minimal Focus (`v0.7.0`+)**:
-            - Đủ 5 chế độ giao diện (`VisionGlass`, `VisionGlassLight`, `ObsidianAurora`, `LuminousPearl`, `OpticalLite`), 6 Shared Moods, Left Hover-Expand Floating Pill Dock, màn hình chính tinh gọn (toàn bộ tùy chỉnh giao diện & kính nằm trong tab **Hệ thống**) và bảo toàn 100% lõi gõ Tiếng Việt + tự động cập nhật ký số **Ed25519**.
-          '@
-          $notes = $notesTemplate.Replace('__VERSION__', $ver)
+          # Extract release notes for v$ver from CHANGELOG.md dynamically (zero hardcoded notes!)
+          $notes = "## MinKey v$ver (by Quốc Minh)`n`n- Cải thiện hiệu năng, giao diện Native Rust và độ ổn định gõ Tiếng Việt."
+          if (Test-Path "CHANGELOG.md") {
+            $cl = Get-Content "CHANGELOG.md" -Raw -Encoding UTF8
+            $secPattern = "(?ms)^##\s+\[?v?$([regex]::Escape($ver))\]?[^\r\n]*\r?\n(.*?)(?=^##\s+|\z)"
+            $m = [regex]::Match($cl, $secPattern)
+            if ($m.Success -and $m.Groups[1].Value.Trim().Length -gt 0) {
+              $notes = "## MinKey v$ver (by Quốc Minh)`n`n" + $m.Groups[1].Value.Trim()
+            }
+          }
 
           $repo = $env:GITHUB_REPOSITORY
           $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
@@ -188,7 +272,7 @@ jobs:
           $latestJsonPath = Join-Path $outDir "latest.json"
           [System.IO.File]::WriteAllText($latestJsonPath, ($manifestObj | ConvertTo-Json -Depth 6), $utf8NoBom)
 
-          $hashTargets = @($setup, $setupSigPath, $portable, $portableSigPath)
+          $hashTargets = @($setup, $setupSigPath, $portable, $portableSigPath, $latestJsonPath)
           $lines = New-Object System.Collections.Generic.List[string]
           foreach ($item in $hashTargets) {
             $h = (Get-FileHash -Path $item -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -204,10 +288,35 @@ jobs:
           ### Tải xuống thủ công (Windows 10 / 11 x64)
           - **`MinKey___VERSION___x64-setup.exe`** — Bộ cài đặt NSIS 64-bit (`perMachine`, **Khuyên dùng nhất**)
           - **`MinKey___VERSION___x64_portable.exe`** — Bản chạy độc lập 1 file (hỗ trợ lưu cấu hình cạnh `.exe` & tự cập nhật Ed25519)
-          - **`SHA256SUMS.txt`** — Mã băm SHA-256 kiểm chứng toàn vẹn tệp tải về
+          - **`SHA256SUMS.txt`** — Mã băm SHA-256 kiểm chứng toàn vẹn tệp tải về (gồm cả `latest.json`)
           '@
           $fullNotes = $notes + "`n" + $footerTemplate.Replace('__VERSION__', $ver)
           [System.IO.File]::WriteAllText($notesFile, $fullNotes, $utf8NoBom)
+
+      # Secret-free cryptographic self-verification using the built binary's own embedded Ed25519 pubkey!
+      - name: Verify Ed25519 Signatures Against Embedded Public Key
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ steps.ver.outputs.version }}"
+          $outDir = Join-Path (Get-Location) "dist-release"
+          $setup = Join-Path $outDir "MinKey_${ver}_x64-setup.exe"
+          $portable = Join-Path $outDir "MinKey_${ver}_x64_portable.exe"
+          $bin = Join-Path (Get-Location) "target\release\minkey-app.exe"
+
+          # `minkey-app.exe` uses `windows_subsystem = "windows"`, so PowerShell `& $bin` does not wait
+          # or update `$LASTEXITCODE` reliably — MUST use `Start-Process -Wait -PassThru`!
+          $pSetup = Start-Process -FilePath $bin -ArgumentList "--verify-update-sig", $setup, "${setup}.sig", $ver, "MinKey_${ver}_x64-setup.exe" -Wait -PassThru
+          if ($pSetup.ExitCode -ne 0) {
+            throw "Ed25519 self-verification FAILED for NSIS setup (exit code $($pSetup.ExitCode))!"
+          }
+
+          $pPortable = Start-Process -FilePath $bin -ArgumentList "--verify-update-sig", $portable, "${portable}.sig", $ver, "MinKey_${ver}_x64_portable.exe" -Wait -PassThru
+          if ($pPortable.ExitCode -ne 0) {
+            throw "Ed25519 self-verification FAILED for Portable binary (exit code $($pPortable.ExitCode))!"
+          }
+
+          Write-Host "Ed25519 signature + version/filename binding self-verification PASSED!" -ForegroundColor Green
 
       - name: Create & Publish GitHub Release Atomically
         shell: pwsh
@@ -216,6 +325,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $ver = "${{ steps.ver.outputs.version }}"
+          $isPre = "${{ steps.ver.outputs.is_prerelease }}" -eq "true"
           $tag = "v$ver"
           $outDir = Join-Path (Get-Location) "dist-release"
           $notesFile = Join-Path $outDir "RELEASE_NOTES.md"
@@ -229,7 +339,8 @@ jobs:
             (Join-Path $outDir "SHA256SUMS.txt")
           )
 
-          # Idempotent handling for `workflow_dispatch` re-runs (`BUG-38`)
+          $publishFlags = if ($isPre) { @("--draft=false", "--prerelease", "--latest=false") } else { @("--draft=false", "--latest") }
+
           $ErrorActionPreference = "Continue"
           gh release view $tag *> $null
           $releaseExists = ($LASTEXITCODE -eq 0)
@@ -238,7 +349,7 @@ jobs:
           if ($releaseExists) {
             gh release upload $tag $assets --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            gh release edit $tag --title $title --notes-file $notesFile --draft=false --latest
+            gh release edit $tag --title $title --notes-file $notesFile @publishFlags
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
             gh release create $tag $assets `
@@ -247,6 +358,6 @@ jobs:
               --notes-file $notesFile
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-            gh release edit $tag --draft=false --latest
+            gh release edit $tag @publishFlags
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

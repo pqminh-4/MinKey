@@ -2,26 +2,27 @@
 name = "minkey-ai"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Multi-provider AI Inline Assistant (Google Gemini, OpenAI-compatible, Local Ollama) with Windows Credential Manager secret storage for MinKey."
+description = "Multi-provider AI Inline Assistant (Google Gemini, OpenAI-compatible, Local Ollama, CLI bridges) with Windows Credential Manager secret storage for MinKey."
 
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-keyring = { version = "3.6", features = ["windows-native"] }
-tokio = { version = "1", features = ["process", "time", "fs", "io-util", "macros"] }
-url = "2.5"
+reqwest = { workspace = true, features = ["json", "rustls-tls"] }
+tokio = { workspace = true, features = ["process", "time", "fs", "io-util", "macros", "sync"] }
+url.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 minkey-platform-win = { path = "../minkey-platform-win" }
-windows = { version = "0.58", features = [
+keyring = { version = "3.6", features = ["windows-native"] }
+windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_JobObjects",
     "Win32_System_Threading",
 ] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }

@@ -3,12 +3,14 @@
 mod app;
 mod config_store;
 mod diagnostics;
+mod i18n;
 mod icons;
 mod theme;
 mod updater;
 mod views;
 mod widgets;
 
+#[cfg(feature = "dev-preview")]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -41,6 +43,11 @@ fn main() {
         std::process::exit(exit_code);
     }
 
+    // 0b. Headless Ed25519 release signature self-verification CLI (`--verify-update-sig ...`)
+    if let Some(exit_code) = updater::try_handle_verify_update_sig_cli(&args) {
+        std::process::exit(exit_code);
+    }
+
     let wait_relaunch = args.iter().any(|a| a == "--relaunch");
     let cli_minimized = args.iter().any(|a| a == "--minimized");
     let no_elevate = args.iter().any(|a| a == "--no-elevate");
@@ -49,13 +56,15 @@ fn main() {
     let portable_cleanup_old = extract_arg_value(&args, "--portable-cleanup-old");
     let portable_old_pid =
         extract_arg_value(&args, "--portable-old-pid").and_then(|s| s.parse::<u32>().ok());
+    #[cfg(feature = "dev-preview")]
     let capture_preview_dir = extract_arg_value(&args, "--capture-preview").map(PathBuf::from);
+    #[cfg(feature = "dev-preview")]
+    let is_preview = capture_preview_dir.is_some();
+    #[cfg(not(feature = "dev-preview"))]
+    let is_preview = false;
 
     // 1. Fast-path single-instance check BEFORE triggering any UAC prompt
-    if capture_preview_dir.is_none()
-        && !wait_relaunch
-        && SingleInstanceGuard::is_another_instance_running()
-    {
+    if !is_preview && !wait_relaunch && SingleInstanceGuard::is_another_instance_running() {
         if !cli_minimized {
             signal_existing_instance_open_dashboard();
         }
@@ -71,7 +80,7 @@ fn main() {
     }
 
     // 2. Auto-elevate on cold manual launch when installed in Program Files and `auto_elevate_admin` is enabled
-    if capture_preview_dir.is_none()
+    if !is_preview
         && store.auto_elevate_admin
         && can_use_elevated_auto_start()
         && !is_running_as_admin()
@@ -81,7 +90,6 @@ fn main() {
         if cli_minimized {
             extra.push("--minimized");
         }
-        // Forward explicit renderer flags across UAC elevation (`BUG-35`)
         if force_lite_cli {
             extra.push("--lite");
         } else if force_quality_cli {
@@ -92,7 +100,7 @@ fn main() {
         }
     }
 
-    let single_instance_guard = if capture_preview_dir.is_some() {
+    let single_instance_guard = if is_preview {
         None
     } else {
         let Some(guard) =
@@ -103,22 +111,22 @@ fn main() {
         Some(guard)
     };
 
-    // Clean up replaced old Portable `.exe` and stale staged NSIS installers in the background
-    if let Some(old_path) = portable_cleanup_old {
+    // 3. Serialize portable old-exe cleanup BEFORE Windows auto-start reconciliation so `HKCU\Run`
+    //    migration completes before `reconcile_auto_start_silent` inspects startup entries!
+    //    Both run off the UI startup critical path so the dashboard opens instantaneously.
+    let desired_elevated = store.auto_elevate_admin && can_use_elevated_auto_start();
+    let start_minimized_cfg = store.start_minimized_to_tray;
+    if !is_preview {
         thread::spawn(move || {
-            cleanup_old_portable_exe(&old_path, portable_old_pid);
+            if let Some(old_path) = portable_cleanup_old {
+                cleanup_old_portable_exe(&old_path, portable_old_pid);
+            }
+            cleanup_stale_update_installers();
+            let auto_start = reconcile_auto_start_silent(desired_elevated, start_minimized_cfg);
+            if auto_start.enabled {
+                disable_windows_restart_manager();
+            }
         });
-    }
-    thread::spawn(cleanup_stale_update_installers);
-
-    // 3. Reconcile Windows auto-start state quietly (unless running in capture preview mode)
-    if capture_preview_dir.is_none() {
-        let desired_elevated = store.auto_elevate_admin && can_use_elevated_auto_start();
-        let auto_start =
-            reconcile_auto_start_silent(desired_elevated, store.start_minimized_to_tray);
-        if auto_start.enabled {
-            disable_windows_restart_manager();
-        }
     }
 
     // 4. Detect hardware profile & select optimal native renderer (`wgpu` GPU vs `tiny-skia` CPU 0 MB VRAM)
@@ -143,10 +151,6 @@ fn main() {
     );
 
     // SAFETY: called strictly on the main thread BEFORE launching any Iced worker threads or tokio runtimes.
-    // Explicitly remove inherited `ICED_BACKEND=tiny-skia` when switching Lite -> Quality (`BUG-03`)!
-    // Note: `wgpu_booting.flag` is intentionally written ONLY right before the first GPU window opens
-    // (inside `MinKeyApp`), NEVER during headless `--minimized` tray startup, so Windows shutdown/reboot
-    // or installer updates never record a false-positive GPU crash fallback!
     if is_lite {
         unsafe {
             std::env::set_var("ICED_BACKEND", "tiny-skia");
@@ -165,6 +169,8 @@ fn main() {
     ));
     shared.set_snippets(initial_profile.snippets);
     shared.set_ai_hotkey_enabled(initial_profile.ai.enabled);
+    shared.load_remembered_app_modes(store.remembered_app_modes.clone());
+
     let win_uses_light = query_windows_apps_use_light_theme();
     let is_dark = resolve_is_dark_theme(&store.ui_theme, win_uses_light);
     let hud_accent = AccentId::from_str_name(&store.ui_accent).hud_accent_name();
@@ -173,8 +179,7 @@ fn main() {
     let (tx, rx) = mpsc::channel();
     shared.subscribe(tx);
 
-    // In `--capture-preview` mode, skip installing global hooks/tray so verification is 100% non-intrusive
-    let service = if capture_preview_dir.is_some() {
+    let service = if is_preview {
         Arc::new(Mutex::new(None))
     } else {
         Arc::new(Mutex::new(Some(PlatformService::start(
@@ -196,12 +201,13 @@ fn main() {
             launch_renderer_is_lite: is_lite,
             gpu_fallback_active,
             start_minimized: cli_minimized,
+            #[cfg(feature = "dev-preview")]
             capture_preview_dir,
         },
         rx,
     );
 
-    // 6. Launch 100% Native Rust Iced Multi-Window Daemon (Zero WebView! MinDesign v3.1 VisionOS)
+    // 6. Launch 100% Native Rust Iced Multi-Window Daemon (Zero WebView! MinDesign v3.2 VisionOS)
     let mut daemon_builder = iced::daemon(MinKeyApp::boot, MinKeyApp::update, MinKeyApp::view)
         .title(MinKeyApp::title)
         .theme(MinKeyApp::theme)
@@ -228,7 +234,10 @@ fn main() {
             "MinKey gặp lỗi khởi tạo giao diện đồ hoạ ({err}).\n\nNếu sự cố xảy ra do driver GPU, hãy mở lại MinKey — ứng dụng sẽ tự chuyển sang chế độ Siêu nhẹ (tiny-skia CPU) an toàn.\nNhật ký lỗi: {}",
             diagnostics::log_file_path().display()
         );
-        diagnostics::log_line("ERROR", &format!("Native UI daemon exited with error: {err}"));
+        diagnostics::log_line(
+            "ERROR",
+            &format!("Native UI daemon exited with error: {err}"),
+        );
         eprintln!("[MinKey] {msg}");
         diagnostics::show_fatal_error_dialog("MinKey — Lỗi giao diện", &msg);
     } else {

@@ -1,8 +1,9 @@
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
@@ -11,8 +12,8 @@ use windows::Win32::Graphics::Gdi::{
     MONITORINFO, MonitorFromPoint, MonitorFromWindow, ReleaseDC,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-    CoUninitialize,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance,
+    CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::System::Ole::{
     SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
@@ -24,8 +25,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Accessibility::{
     AccessibleObjectFromEvent, AccessibleObjectFromWindow, CUIAutomation, HWINEVENTHOOK,
-    IAccessible, IUIAutomation, IUIAutomationTextPattern2, SetWinEventHook, UIA_TextPattern2Id,
-    UnhookWinEvent,
+    IAccessible, IUIAutomation, IUIAutomationTextPattern2, SetWinEventHook, TextUnit_Character,
+    UIA_TextPattern2Id, UnhookWinEvent,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
@@ -44,12 +45,23 @@ use crate::state::{InputWindowContext, SharedState};
 
 const ROLE_SYSTEM_WINDOW: i32 = 0x09;
 const ROLE_SYSTEM_CLIENT: i32 = 0x0A;
+const ROLE_SYSTEM_MENUITEM: i32 = 0x0C;
 const ROLE_SYSTEM_DOCUMENT: i32 = 0x0F;
 const ROLE_SYSTEM_PANE: i32 = 0x10;
 const ROLE_SYSTEM_TOOLBAR: i32 = 0x16;
+const ROLE_SYSTEM_LIST: i32 = 0x21;
+const ROLE_SYSTEM_LISTITEM: i32 = 0x22;
 const ROLE_SYSTEM_PAGETAB: i32 = 0x25;
 const ROLE_SYSTEM_TEXT: i32 = 0x2A;
 const ROLE_SYSTEM_COMBOBOX: i32 = 0x2E;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BrowserAutocompleteProbe {
+    Omnibox,
+    /// Autocomplete dropdown suggestion item (`LISTITEM`/`MENUITEM`/`LIST`): preserve existing Omnibox flag!
+    PopupSuggestion,
+    Other,
+}
 
 /// Returns `true` when an MSAA `EVENT_OBJECT_FOCUS` role represents a real input/document/tab
 /// context shift inside a single-HWND host (Chromium, Electron, WinUI 3), while returning `false`
@@ -188,8 +200,7 @@ unsafe fn query_process_image_path(pid: u32) -> Option<(String, String)> {
     if pid == 0 {
         return None;
     }
-    let proc_handle =
-        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
     let mut buf = [0u16; 1024];
     let mut len = buf.len() as u32;
     let ok = unsafe {
@@ -462,13 +473,13 @@ pub fn query_caret_or_cursor_point() -> (i32, i32) {
                     .accLocation(&mut px, &mut py, &mut pw, &mut ph, &var_self)
                     .is_ok()
                     && (px != 0 || py != 0)
+                    && (pw > 0 || ph > 0)
                 {
                     return anchor_hud_near_caret(px + pw, py);
                 }
             }
-            // Tier 2.5: Windows UI Automation (`IUIAutomationTextPattern2::GetCaretRange`)
-            // Gives pixel-accurate caret tracking in VS Code, Windows 11 Notepad, Discord, Slack & WinUI 3 (`FEAT-12`)!
-            if let Some((cx, cy)) = query_uia_caret_point() {
+            // Tier 2.5: Windows UI Automation (`IUIAutomationTextPattern2::GetCaretRange`) on dedicated MTA thread
+            if let Some((cx, cy)) = query_uia_caret_point_mta() {
                 return anchor_hud_near_caret(cx, cy);
             }
         }
@@ -480,20 +491,50 @@ pub fn query_caret_or_cursor_point() -> (i32, i32) {
     }
 }
 
-/// Queries the active text caret bounding rectangle via UI Automation `IUIAutomationTextPattern2` (`FEAT-12`).
-unsafe fn query_uia_caret_point() -> Option<(i32, i32)> {
+type UiaCaretReplyTx = mpsc::SyncSender<Option<(i32, i32)>>;
+static UIA_MTA_TX: OnceLock<mpsc::SyncSender<UiaCaretReplyTx>> = OnceLock::new();
+
+/// Queries the UI Automation caret on a dedicated **MTA** (`COINIT_MULTITHREADED`) worker thread with
+/// a cached `CUIAutomation` instance (honoring MSDN's MTA requirement for UIA clients and preventing
+/// cross-apartment deadlocks when MinKey's own STA window is focused).
+fn query_uia_caret_point_mta() -> Option<(i32, i32)> {
+    let tx = UIA_MTA_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<mpsc::SyncSender<Option<(i32, i32)>>>(2);
+        let _ = thread::Builder::new()
+            .name("minkey-uia-mta".to_string())
+            .spawn(move || unsafe {
+                let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+                let uia: Option<IUIAutomation> =
+                    CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
+                while let Ok(reply) = rx.recv() {
+                    let pt = uia.as_ref().and_then(|u| query_uia_caret_point_with(u));
+                    let _ = reply.send(pt);
+                }
+                drop(uia);
+                if com_ok {
+                    CoUninitialize();
+                }
+            });
+        tx
+    });
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    if tx.try_send(reply_tx).is_err() {
+        return None;
+    }
+    reply_rx
+        .recv_timeout(Duration::from_millis(80))
+        .ok()
+        .flatten()
+}
+
+unsafe fn extract_first_uia_rect(
+    range: &windows::Win32::UI::Accessibility::IUIAutomationTextRange,
+) -> Option<(i32, i32)> {
     unsafe {
-        let uia: IUIAutomation =
-            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
-        let elem = uia.GetFocusedElement().ok()?;
-        let pat2: IUIAutomationTextPattern2 = elem.GetCurrentPatternAs(UIA_TextPattern2Id).ok()?;
-        let mut is_active = BOOL(0);
-        let range = pat2.GetCaretRange(&mut is_active).ok()?;
         let sa = range.GetBoundingRectangles().ok()?;
         if sa.is_null() {
             return None;
         }
-
         let mut result = None;
         if let (Ok(lb), Ok(ub)) = (SafeArrayGetLBound(sa, 1), SafeArrayGetUBound(sa, 1))
             && ub - lb + 1 >= 4
@@ -504,7 +545,8 @@ unsafe fn query_uia_caret_point() -> Option<(i32, i32)> {
                 let left = coords[0].round() as i32;
                 let top = coords[1].round() as i32;
                 let width = coords[2].round() as i32;
-                if left != 0 || top != 0 {
+                let height = coords[3].round() as i32;
+                if (left != 0 || top != 0) && (width > 0 || height > 0) {
                     result = Some((left + width.max(0), top));
                 }
                 let _ = SafeArrayUnaccessData(sa);
@@ -512,6 +554,28 @@ unsafe fn query_uia_caret_point() -> Option<(i32, i32)> {
         }
         let _ = SafeArrayDestroy(sa);
         result
+    }
+}
+
+/// Queries the active text caret bounding rectangle via UI Automation `IUIAutomationTextPattern2`,
+/// falling back to `ExpandToEnclosingUnit(TextUnit_Character)` for degenerate carets on empty lines / EOL.
+unsafe fn query_uia_caret_point_with(uia: &IUIAutomation) -> Option<(i32, i32)> {
+    unsafe {
+        let elem = uia.GetFocusedElement().ok()?;
+        let pat2: IUIAutomationTextPattern2 = elem.GetCurrentPatternAs(UIA_TextPattern2Id).ok()?;
+        let mut is_active = BOOL(0);
+        let range = pat2.GetCaretRange(&mut is_active).ok()?;
+        if !is_active.as_bool() {
+            return None;
+        }
+        if let Some(pt) = extract_first_uia_rect(&range) {
+            return Some(pt);
+        }
+        // Degenerate caret at empty line / end-of-line: expand by 1 character unit and re-query
+        if range.ExpandToEnclosingUnit(TextUnit_Character).is_ok() {
+            return extract_first_uia_rect(&range);
+        }
+        None
     }
 }
 
@@ -555,8 +619,7 @@ pub fn get_monitor_dpi_at_point(x: i32, y: i32) -> i32 {
         let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
         let mut dpi_x = 0u32;
         let mut dpi_y = 0u32;
-        if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
-            && dpi_x >= 96
+        if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok() && dpi_x >= 96
         {
             return dpi_x as i32;
         }
@@ -642,9 +705,10 @@ unsafe fn probe_focused_element_msaa(
     id_object: i32,
     id_child: i32,
     check_browser_autocomplete: bool,
-) -> (bool, bool) {
+) -> (BrowserAutocompleteProbe, bool) {
     let (acc, var_child) = if id_object == OBJID_CLIENT.0 && id_child == 0 {
-        // Active foreground probe (e.g. after Alt+Tab into an already-focused browser Omnibox!)
+        // Active foreground probe (e.g. after Alt+Tab into an already-focused browser Omnibox!):
+        // walk `accFocus()` recursively up to 6 hops to reach the leaf focused element!
         let mut acc_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
         if unsafe {
             AccessibleObjectFromWindow(
@@ -657,19 +721,28 @@ unsafe fn probe_focused_element_msaa(
         .is_err()
             || acc_ptr.is_null()
         {
-            return (false, false);
+            return (BrowserAutocompleteProbe::Other, false);
         }
-        let root_acc: IAccessible = unsafe { Interface::from_raw(acc_ptr) };
-        let Ok(focus_var) = (unsafe { root_acc.accFocus() }) else {
-            return (false, false);
-        };
-        if let Ok(focused_disp) = windows::Win32::System::Com::IDispatch::try_from(&focus_var)
-            && let Ok(focused_acc) = focused_disp.cast::<IAccessible>()
-        {
-            (focused_acc, VARIANT::from(0i32))
-        } else {
-            (root_acc, focus_var)
+        let mut cur_acc: IAccessible = unsafe { Interface::from_raw(acc_ptr) };
+        let mut cur_var = VARIANT::from(0i32);
+        for _ in 0..6 {
+            let Ok(focus_var) = (unsafe { cur_acc.accFocus() }) else {
+                break;
+            };
+            if let Ok(focused_disp) = windows::Win32::System::Com::IDispatch::try_from(&focus_var)
+                && let Ok(next_acc) = focused_disp.cast::<IAccessible>()
+            {
+                if next_acc == cur_acc {
+                    break;
+                }
+                cur_acc = next_acc;
+                cur_var = VARIANT::from(0i32);
+            } else {
+                cur_var = focus_var;
+                break;
+            }
         }
+        (cur_acc, cur_var)
     } else {
         let mut acc_opt: Option<IAccessible> = None;
         let mut var_child = VARIANT::default();
@@ -684,10 +757,10 @@ unsafe fn probe_focused_element_msaa(
         }
         .is_err()
         {
-            return (false, false);
+            return (BrowserAutocompleteProbe::Other, false);
         }
         let Some(acc) = acc_opt else {
-            return (false, false);
+            return (BrowserAutocompleteProbe::Other, false);
         };
         (acc, var_child)
     };
@@ -698,14 +771,20 @@ unsafe fn probe_focused_element_msaa(
         .unwrap_or(0);
 
     let is_context_shift = is_focus_role_input_context_shift(role);
-    if !check_browser_autocomplete || (role != ROLE_SYSTEM_TEXT && role != ROLE_SYSTEM_COMBOBOX) {
-        return (false, is_context_shift);
+    if !check_browser_autocomplete {
+        return (BrowserAutocompleteProbe::Other, is_context_shift);
+    }
+    // Autocomplete popup items (`LISTITEM`/`MENUITEM`/`LIST`) must NOT turn off `AutocompleteSafe`!
+    if matches!(
+        role,
+        ROLE_SYSTEM_LISTITEM | ROLE_SYSTEM_MENUITEM | ROLE_SYSTEM_LIST
+    ) {
+        return (BrowserAutocompleteProbe::PopupSuggestion, is_context_shift);
+    }
+    if role != ROLE_SYSTEM_TEXT && role != ROLE_SYSTEM_COMBOBOX {
+        return (BrowserAutocompleteProbe::Other, is_context_shift);
     }
 
-    // Walk up up to 6 `accParent` hops:
-    // - If ANY ancestor is `ROLE_SYSTEM_DOCUMENT`, this control lives inside web page content
-    //   (Google Search, Notion, Slack, MUI ARIA combobox, web form) -> ALWAYS return `false` for autocomplete!
-    // - Record if an ancestor within 4 hops is a browser chrome `ROLE_SYSTEM_TOOLBAR`.
     let mut in_browser_toolbar = false;
     let mut cursor_acc = acc.clone();
     let var_self = VARIANT::from(0i32);
@@ -721,7 +800,7 @@ unsafe fn probe_focused_element_msaa(
             .and_then(|v| i32::try_from(&v).ok())
             .unwrap_or(0);
         if parent_role == ROLE_SYSTEM_DOCUMENT {
-            return (false, is_context_shift);
+            return (BrowserAutocompleteProbe::Other, is_context_shift);
         }
         if depth < 4 && parent_role == ROLE_SYSTEM_TOOLBAR {
             in_browser_toolbar = true;
@@ -730,19 +809,40 @@ unsafe fn probe_focused_element_msaa(
     }
 
     if in_browser_toolbar {
-        return (true, is_context_shift);
+        return (BrowserAutocompleteProbe::Omnibox, is_context_shift);
     }
 
     if let Ok(name_bstr) = unsafe { acc.get_accName(&var_child) }
         && classify_browser_omnibox_name(&name_bstr.to_string())
     {
-        return (true, is_context_shift);
+        return (BrowserAutocompleteProbe::Omnibox, is_context_shift);
     }
 
-    (false, is_context_shift)
+    (BrowserAutocompleteProbe::Other, is_context_shift)
 }
 
-/// Background listener for `EVENT_SYSTEM_FOREGROUND`, `EVENT_OBJECT_LOCATIONCHANGE`, and `EVENT_OBJECT_FOCUS`.
+/// Lightweight periodic check invoked from Watchdog timer to detect programmatic fullscreen transitions
+/// (`Alt+Enter`, DXGI `SetFullscreenState`, `SetWindowPos`) that do not emit `EVENT_SYSTEM_MOVESIZEEND`.
+pub(crate) fn recheck_fullscreen_if_changed(state: &SharedState) {
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() {
+        return;
+    }
+    let fg_raw = fg.0 as isize;
+    if fg_raw != LAST_FG_HWND.load(Ordering::Relaxed) {
+        return;
+    }
+    let cur = state.current_external_app();
+    let is_fs = unsafe { check_is_fullscreen(fg, cur.pid, &cur.exe_name) };
+    let prev_fs = LAST_FG_IS_FULLSCREEN.load(Ordering::Relaxed);
+    if prev_fs != is_fs {
+        let info = unsafe { inspect_hwnd(fg) };
+        LAST_FG_IS_FULLSCREEN.store(info.is_fullscreen, Ordering::Relaxed);
+        state.handle_foreground_app_change(info);
+    }
+}
+
+/// Background listener for `EVENT_SYSTEM_FOREGROUND`, `EVENT_SYSTEM_MOVESIZEEND`, and `EVENT_OBJECT_FOCUS`.
 pub struct AppWatcherRunner {
     thread_id: Arc<AtomicU32>,
     focus_queue: Arc<FocusProbeQueue>,
@@ -772,15 +872,9 @@ impl AppWatcherRunner {
                 let _com = ScopedComInit::enter();
                 loop {
                     let req = {
-                        let mut guard = fq_worker
-                            .latest
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner());
+                        let mut guard = fq_worker.latest.lock().unwrap_or_else(|p| p.into_inner());
                         while guard.is_none() && !fq_worker.stopped.load(Ordering::Relaxed) {
-                            guard = fq_worker
-                                .cv
-                                .wait(guard)
-                                .unwrap_or_else(|p| p.into_inner());
+                            guard = fq_worker.cv.wait(guard).unwrap_or_else(|p| p.into_inner());
                         }
                         if fq_worker.stopped.load(Ordering::Relaxed) {
                             break;
@@ -791,10 +885,11 @@ impl AppWatcherRunner {
                         && state_for_focus.current_fg_hwnd() == req.expected_fg
                     {
                         let is_browser = state_for_focus.is_current_app_browser();
-                        if is_browser || (req.same_hwnd_shift && state_for_focus.has_pending_buffer())
+                        if is_browser
+                            || (req.same_hwnd_shift && state_for_focus.has_pending_buffer())
                         {
                             let hwnd = HWND(req.target_hwnd as *mut core::ffi::c_void);
-                            let (is_auto, is_context_shift) = unsafe {
+                            let (probe_kind, is_context_shift) = unsafe {
                                 probe_focused_element_msaa(
                                     hwnd,
                                     req.id_object,
@@ -802,21 +897,31 @@ impl AppWatcherRunner {
                                     is_browser,
                                 )
                             };
-                            // Re-verify foreground window did not switch while COM call was in flight (`BUG-14`)!
                             if state_for_focus.current_fg_hwnd() == req.expected_fg {
                                 if is_browser && state_for_focus.is_current_app_browser() {
-                                    state_for_focus.set_browser_autocomplete_focused(is_auto);
+                                    match probe_kind {
+                                        BrowserAutocompleteProbe::Omnibox => {
+                                            state_for_focus.set_browser_autocomplete_focused(true);
+                                        }
+                                        BrowserAutocompleteProbe::PopupSuggestion => {
+                                            // Keep Omnibox AutocompleteSafe active while autocomplete dropdown is highlighted!
+                                        }
+                                        BrowserAutocompleteProbe::Other => {
+                                            state_for_focus.set_browser_autocomplete_focused(false);
+                                        }
+                                    }
                                 }
                                 if req.same_hwnd_shift && is_context_shift {
-                                    let _ = state_for_focus
-                                        .reset_word_buffer_if_key_seq_unchanged(req.snapshot_key_seq);
+                                    let _ = state_for_focus.reset_word_buffer_if_key_seq_unchanged(
+                                        req.snapshot_key_seq,
+                                    );
                                 }
                             }
                         }
                     }
                 }
             })
-            .expect("failed to spawn minkey-msaa-focus thread");
+            .ok();
 
         let thread_id = Arc::new(AtomicU32::new(0));
         let tid_clone = Arc::clone(&thread_id);
@@ -829,8 +934,6 @@ impl AppWatcherRunner {
                 let mut init_msg = MSG::default();
                 let _ = PeekMessageW(&mut init_msg, None, 0, 0, PM_NOREMOVE);
 
-                // Do NOT pass `WINEVENT_SKIPOWNPROCESS` here so switching into/out of MinKey's own
-                // Dashboard or AI Bar reliably clears the word buffer and updates `self_window_focused`!
                 let fg_hook: HWINEVENTHOOK = SetWinEventHook(
                     EVENT_SYSTEM_FOREGROUND,
                     EVENT_SYSTEM_FOREGROUND,
@@ -841,8 +944,6 @@ impl AppWatcherRunner {
                     WINEVENT_OUTOFCONTEXT,
                 );
 
-                // Track focus changes across all windows (including own Dashboard/AI Bar and single-HWND
-                // Chromium/Electron/WinUI 3 tabs) for both Omnibox AutocompleteSafe & stale-buffer isolation.
                 let focus_hook: HWINEVENTHOOK = SetWinEventHook(
                     EVENT_OBJECT_FOCUS,
                     EVENT_OBJECT_FOCUS,
@@ -853,7 +954,6 @@ impl AppWatcherRunner {
                     WINEVENT_OUTOFCONTEXT,
                 );
 
-                // Track window resize / fullscreen completion without global `EVENT_OBJECT_LOCATIONCHANGE` CPU spam (`BUG-25`)!
                 let move_hook: HWINEVENTHOOK = SetWinEventHook(
                     EVENT_SYSTEM_MOVESIZEEND,
                     EVENT_SYSTEM_MOVESIZEEND,
@@ -883,15 +983,17 @@ impl AppWatcherRunner {
                     }
                 }
             })
-            .expect("failed to spawn minkey-app-watcher thread");
+            .ok();
 
-        let _ = ready_rx.recv();
+        if handle.is_some() {
+            let _ = ready_rx.recv();
+        }
 
         Self {
             thread_id,
             focus_queue,
-            focus_worker: Some(focus_worker),
-            join_handle: Some(handle),
+            focus_worker,
+            join_handle: handle,
         }
     }
 
@@ -940,6 +1042,12 @@ unsafe extern "system" fn win_event_proc(
     _id_event_thread: u32,
     _event_time: u32,
 ) {
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+        win_event_proc_inner(event, hwnd, id_object, id_child);
+    }));
+}
+
+unsafe fn win_event_proc_inner(event: u32, hwnd: HWND, id_object: i32, id_child: i32) {
     if hwnd.0.is_null() {
         return;
     }
@@ -955,30 +1063,39 @@ unsafe extern "system" fn win_event_proc(
     };
 
     if event == EVENT_SYSTEM_FOREGROUND {
-        let fg_raw = hwnd.0 as isize;
+        // Check live foreground BEFORE mutating `LAST_FG_HWND` or `active_input_hwnd` to prevent
+        // a stale queued foreground event from leaving `fg_exe_pending` stuck `true`!
+        let live_before = unsafe { GetForegroundWindow() };
+        let target_hwnd = if !live_before.0.is_null() && live_before != hwnd {
+            live_before
+        } else {
+            hwnd
+        };
+        let fg_raw = target_hwnd.0 as isize;
         LAST_FG_HWND.store(fg_raw, Ordering::Relaxed);
         LAST_FOCUS_EVENT_HWND.store(0, Ordering::Relaxed);
         LAST_FOCUS_EVENT_OBJ_CHILD.store(0, Ordering::Relaxed);
-        // Reset word buffer IMMEDIATELY BEFORE slow cross-process `inspect_hwnd()` (`GetWindowTextW` /
-        // `SHQueryUserNotificationState`) under the single `Engine` mutex so switching apps never leaks!
         state.sync_input_context(InputWindowContext {
             fg_hwnd: fg_raw,
             focus_hwnd: None,
             caret_hwnd: None,
             click_seq: Some(crate::hook::current_mouse_click_seq()),
         });
-        // Reconcile any stale modifier bits dropped across UAC / elevated / RDP window transitions
         crate::hook::reconcile_modifier_state_from_os();
-        let info = unsafe { inspect_hwnd(hwnd) };
-        // Drop stale out-of-order foreground events if user already moved to a newer window while `inspect_hwnd` ran
-        let live_fg = unsafe { GetForegroundWindow() };
-        if !live_fg.0.is_null() && live_fg != hwnd {
+        let info = unsafe { inspect_hwnd(target_hwnd) };
+        let live_after = unsafe { GetForegroundWindow() };
+        if !live_after.0.is_null() && live_after != target_hwnd {
+            // Re-inspect the actual current foreground window instead of abandoning `fg_exe_pending`!
+            let latest_raw = live_after.0 as isize;
+            LAST_FG_HWND.store(latest_raw, Ordering::Relaxed);
+            let latest_info = unsafe { inspect_hwnd(live_after) };
+            LAST_FG_IS_FULLSCREEN.store(latest_info.is_fullscreen, Ordering::Relaxed);
+            state.handle_foreground_app_change(latest_info);
             return;
         }
         let is_browser = is_browser_app(&info.exe_name);
         LAST_FG_IS_FULLSCREEN.store(info.is_fullscreen, Ordering::Relaxed);
         state.handle_foreground_app_change(info);
-        // Proactively probe current browser focus after Alt+Tab so an already-focused Omnibox is detected immediately (`BUG-14`)!
         if is_browser
             && let Ok(guard) = GLOBAL_FOCUS_QUEUE.read()
             && let Some(queue) = guard.as_ref()

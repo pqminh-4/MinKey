@@ -181,7 +181,10 @@ pub fn is_word_key(
         InputMethod::SimpleTelex => false,
         InputMethod::Vni => ch.is_ascii_digit(),
         InputMethod::Viqr => {
-            matches!(ch, '\'' | '`' | '?' | '~' | '.' | '^' | '+' | '*' | '(' | '\\')
+            matches!(
+                ch,
+                '\'' | '`' | '?' | '~' | '.' | '^' | '+' | '*' | '(' | '\\'
+            )
         }
         InputMethod::Custom => custom.contains_key(ch),
     }

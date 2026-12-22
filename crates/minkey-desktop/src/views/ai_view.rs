@@ -1,7 +1,10 @@
 use iced::widget::{button, column, container, row, scrollable, space, text, text_input};
 use iced::{Alignment, Background, Border, Element, Length, Padding};
 
-use crate::app::{Message, MinKeyApp, provider_display_name};
+use crate::app::{Message, MinKeyApp};
+use crate::i18n::{
+    hotkey_display_localized, model_placeholder_for_provider, provider_display_name, tr,
+};
 use crate::icons::{IconKind, icon};
 use crate::theme::{
     PaletteTokens, danger_button_style, primary_button_style, recessed_container_style,
@@ -17,7 +20,14 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
     let is_web = matches!(prov, "gemini_web" | "chatgpt_web");
     let is_cli = matches!(prov, "gemini_cli" | "codex_cli");
     let is_api = matches!(prov, "gemini" | "openai" | "ollama");
-    let hotkey_label = app.platform().ai_hotkey.display_label();
+    let is_vi = app.ui_is_vi();
+    let ai_hotkey = &app.platform().ai_hotkey;
+    let hotkey_label = hotkey_display_localized(ai_hotkey, is_vi);
+
+    let gemini_has_key = app.provider_has_api_key("gemini");
+    let openai_has_key = app.provider_has_api_key("openai");
+    let ollama_has_key = app.provider_has_api_key("ollama");
+    let active_has_key = app.provider_has_api_key(prov);
 
     // 1. Header Control Card
     let header_card = bento_card(
@@ -29,12 +39,18 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
                     .size(14.0)
                     .font(semibold_font())
                     .color(p.text_primary),
-                status_pill(p, PillTone::Accent, provider_display_name(prov)),
+                status_pill(p, PillTone::Accent, provider_display_name(prov, is_vi)),
                 space::horizontal(),
                 button(
                     row![
                         icon(IconKind::Sparkles, 13.0, p.text_on_accent),
-                        text("Mở thử AI Command Bar").size(12.0).font(semibold_font()),
+                        text(tr(
+                            is_vi,
+                            "Mở thử AI Command Bar",
+                            "Open AI Command Bar",
+                        ))
+                        .size(12.0)
+                        .font(semibold_font()),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
@@ -47,24 +63,40 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
             .align_y(Alignment::Center),
             switch_row(
                 p,
-                "Bật phím tắt toàn cục gọi AI Command Bar",
-                if hotkey_label == "Đã tắt" {
-                    "Phím tắt hiện đang tắt trong tab Bộ gõ — hãy chọn tổ hợp phím để gọi nhanh"
+                tr(
+                    is_vi,
+                    "Bật phím tắt toàn cục gọi AI Command Bar",
+                    "Enable Global AI Command Bar Hotkey",
+                ),
+                if !ai_hotkey.is_enabled() {
+                    tr(
+                        is_vi,
+                        "Phím tắt hiện đang tắt trong tab Bộ gõ — hãy ghi tổ hợp phím để gọi nhanh",
+                        "Global shortcut is currently disabled in Engine tab — record a shortcut there",
+                    )
                 } else {
-                    "Bôi đen đoạn văn bản ở bất kỳ ứng dụng nào rồi nhấn phím tắt để sửa dấu, dịch hoặc viết lại"
+                    tr(
+                        is_vi,
+                        "Bôi đen đoạn văn bản ở bất kỳ ứng dụng nào rồi nhấn phím tắt để sửa dấu, dịch hoặc viết lại",
+                        "Highlight text in any app and press the hotkey to fix accents, translate, or rewrite",
+                    )
                 },
                 ai.enabled,
                 Message::SetAiEnabled,
             ),
             row![
-                text("Phím tắt đang dùng:")
+                text(tr(is_vi, "Phím tắt đang dùng:", "Active shortcut:"))
                     .size(11.5)
                     .color(p.text_muted),
                 status_pill(p, PillTone::Neutral, hotkey_label),
                 space::horizontal(),
-                text("Đổi phím tắt trong tab Bộ gõ")
-                    .size(11.0)
-                    .color(p.text_muted),
+                text(tr(
+                    is_vi,
+                    "Đổi phím tắt trong tab Bộ gõ",
+                    "Customize shortcut in Engine tab",
+                ))
+                .size(11.0)
+                .color(p.text_muted),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -78,12 +110,16 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
         p,
         column![
             row![
-                text("Nhóm 1 — Dùng tài khoản sẵn có (Miễn phí, không cần API Key)")
-                    .size(12.5)
-                    .font(semibold_font())
-                    .color(p.text_primary),
+                text(tr(
+                    is_vi,
+                    "Nhóm 1 — Dùng tài khoản sẵn có (Miễn phí, không cần API Key)",
+                    "Tier 1 — Existing Account (Free, Zero API Key)",
+                ))
+                .size(12.5)
+                .font(semibold_font())
+                .color(p.text_primary),
                 space::horizontal(),
-                button(text("Quét lại CLI").size(11.0))
+                button(text(tr(is_vi, "Quét lại CLI", "Rescan CLI")).size(11.0))
                     .padding(Padding::from([4, 9]))
                     .on_press(Message::RefreshCliStatus)
                     .style(secondary_button_style(p, 7.0)),
@@ -93,8 +129,12 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
                 provider_card(
                     p,
                     "Gemini Web",
-                    "Mở trình duyệt mặc định · 0 MB WebView",
-                    "Sẵn sàng",
+                    tr(
+                        is_vi,
+                        "Mở trình duyệt mặc định · 0 MB WebView",
+                        "Opens default browser · 0 MB WebView",
+                    ),
+                    tr(is_vi, "Sẵn sàng", "Ready"),
                     true,
                     prov == "gemini_web",
                     "gemini_web",
@@ -102,8 +142,12 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
                 provider_card(
                     p,
                     "ChatGPT Web",
-                    "Mở trình duyệt mặc định · 0 MB WebView",
-                    "Sẵn sàng",
+                    tr(
+                        is_vi,
+                        "Mở trình duyệt mặc định · 0 MB WebView",
+                        "Opens default browser · 0 MB WebView",
+                    ),
+                    tr(is_vi, "Sẵn sàng", "Ready"),
                     true,
                     prov == "chatgpt_web",
                     "chatgpt_web",
@@ -114,11 +158,15 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
                 provider_card(
                     p,
                     "Gemini / Agy CLI",
-                    "Chạy ngầm 100% Native · Hạ quyền an toàn",
+                    tr(
+                        is_vi,
+                        "Chạy ngầm 100% Native · Hạ quyền an toàn",
+                        "100% Native background run · Safe de-escalation",
+                    ),
                     if app.cli_status.gemini_cli_installed {
-                        "Đã cài"
+                        tr(is_vi, "Đã cài", "Installed")
                     } else {
-                        "Chưa cài"
+                        tr(is_vi, "Chưa cài", "Not found")
                     },
                     app.cli_status.gemini_cli_installed,
                     prov == "gemini_cli",
@@ -127,11 +175,15 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
                 provider_card(
                     p,
                     "Codex CLI",
-                    "Chạy ngầm bằng tài khoản ChatGPT Plus/Pro",
+                    tr(
+                        is_vi,
+                        "Chạy ngầm bằng tài khoản ChatGPT Plus/Pro",
+                        "Background run via ChatGPT Plus/Pro OAuth",
+                    ),
                     if app.cli_status.codex_cli_installed {
-                        "Đã cài"
+                        tr(is_vi, "Đã cài", "Installed")
                     } else {
-                        "Chưa cài"
+                        tr(is_vi, "Chưa cài", "Not found")
                     },
                     app.cli_status.codex_cli_installed,
                     prov == "codex_cli",
@@ -144,25 +196,33 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
     )
     .width(Length::Fill);
 
-    // 3. Tier 2 — Direct API (Streaming SSE) & Local Ollama
+    // 3. Tier 2 — Direct API (Streaming SSE) & Local Ollama (per-provider Vault key badges!)
     let tier2_card = bento_card(
         p,
         column![
-            text("Nhóm 2 — API Key (Streaming thời gian thực · Windows Vault) & Local Ollama")
-                .size(12.5)
-                .font(semibold_font())
-                .color(p.text_primary),
+            text(tr(
+                is_vi,
+                "Nhóm 2 — API Key (Streaming thời gian thực · Windows Vault) & Local Ollama",
+                "Tier 2 — Direct API (Live SSE Streaming · Windows Vault) & Local Ollama",
+            ))
+            .size(12.5)
+            .font(semibold_font())
+            .color(p.text_primary),
             row![
                 provider_card(
                     p,
                     "Gemini API",
-                    "Google AI Studio · Streaming cực nhanh",
-                    if prov == "gemini" && ai.has_api_key {
-                        "Đã lưu Key"
+                    tr(
+                        is_vi,
+                        "Google AI Studio · Streaming cực nhanh",
+                        "Google AI Studio · Ultra-fast streaming",
+                    ),
+                    if gemini_has_key {
+                        tr(is_vi, "Đã lưu Key", "Key Saved")
                     } else {
                         "API Key"
                     },
-                    prov == "gemini" && ai.has_api_key,
+                    gemini_has_key,
                     prov == "gemini",
                     "gemini",
                 ),
@@ -170,20 +230,28 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
                     p,
                     "OpenAI / Custom",
                     "GPT-4o-mini, DeepSeek, Groq, OpenRouter...",
-                    if prov == "openai" && ai.has_api_key {
-                        "Đã lưu Key"
+                    if openai_has_key {
+                        tr(is_vi, "Đã lưu Key", "Key Saved")
                     } else {
                         "API Key"
                     },
-                    prov == "openai" && ai.has_api_key,
+                    openai_has_key,
                     prov == "openai",
                     "openai",
                 ),
                 provider_card(
                     p,
-                    "Local Ollama",
-                    "Chạy offline 100% · Tự quét model cục bộ",
-                    "Offline",
+                    tr(is_vi, "Ollama cục bộ", "Local Ollama"),
+                    tr(
+                        is_vi,
+                        "Chạy offline 100% · Tự quét model cục bộ",
+                        "100% Offline · Auto-discovers local models",
+                    ),
+                    if ollama_has_key {
+                        tr(is_vi, "Offline + Token", "Offline + Token")
+                    } else {
+                        "Offline"
+                    },
                     true,
                     prov == "ollama",
                     "ollama",
@@ -195,15 +263,27 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
     )
     .width(Length::Fill);
 
-    // 4. Active Provider Config Card (persisted independently per provider via `provider_slots` — `FEAT-10`)
+    // 4. Active Provider Config Card
     let mut cfg_col = column![
         row![
-            text(format!("Cấu hình chi tiết: {}", provider_display_name(prov)))
-                .size(13.0)
-                .font(semibold_font())
-                .color(p.text_primary),
+            text(if is_vi {
+                format!("Cấu hình chi tiết: {}", provider_display_name(prov, is_vi))
+            } else {
+                format!("Provider Settings: {}", provider_display_name(prov, is_vi))
+            })
+            .size(13.0)
+            .font(semibold_font())
+            .color(p.text_primary),
             space::horizontal(),
-            status_pill(p, PillTone::Neutral, "Tự nhớ cấu hình riêng từng Provider"),
+            status_pill(
+                p,
+                PillTone::Neutral,
+                tr(
+                    is_vi,
+                    "Tự nhớ cấu hình riêng từng Provider",
+                    "Saved independently per provider",
+                ),
+            ),
         ]
         .align_y(Alignment::Center),
     ]
@@ -213,9 +293,13 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
         cfg_col = cfg_col.push(banner(
             p,
             PillTone::Accent,
-            text("Chế độ Native Zero-WebView: Khi nhấn thao tác trong AI Command Bar, MinKey tự sao chép prompt chuẩn và mở trình duyệt mặc định (hạ quyền Standard User an toàn). Sau khi sao chép câu trả lời từ AI, chỉ cần nhấn Enter trên AI Bar để dán thay thế ngay.")
-                .size(11.5)
-                .color(p.text_primary),
+            text(tr(
+                is_vi,
+                "Chế độ Native Zero-WebView: Khi nhấn thao tác trong AI Command Bar, MinKey tự sao chép prompt chuẩn và mở trình duyệt mặc định (hạ quyền Standard User an toàn). Sau khi sao chép câu trả lời từ AI, chỉ cần nhấn Enter trên AI Bar để dán thay thế ngay.",
+                "Zero-WebView Mode: Running an action in AI Command Bar copies the formatted prompt and opens your default browser safely as Standard User. Copy the AI answer, then press Enter on AI Bar to replace your selection inline.",
+            ))
+            .size(11.5)
+            .color(p.text_primary),
         ));
     }
 
@@ -235,26 +319,50 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
             row![
                 status_pill(
                     p,
-                    if installed { PillTone::Ok } else { PillTone::Warn },
                     if installed {
-                        format!("Đã phát hiện CLI ({})", path_str.unwrap_or("PATH"))
+                        PillTone::Ok
                     } else {
-                        "Chưa tìm thấy CLI trên máy".to_string()
+                        PillTone::Warn
+                    },
+                    if installed {
+                        if is_vi {
+                            format!("Đã phát hiện CLI ({})", path_str.unwrap_or("PATH"))
+                        } else {
+                            format!("CLI detected ({})", path_str.unwrap_or("PATH"))
+                        }
+                    } else {
+                        tr(
+                            is_vi,
+                            "Chưa tìm thấy CLI trên máy",
+                            "CLI not found on system",
+                        )
+                        .to_string()
                     },
                 ),
                 space::horizontal(),
-                button(text("Mở Terminal đăng nhập OAuth").size(11.5))
-                    .padding(Padding::from([6, 11]))
-                    .on_press(Message::LaunchCliLogin(prov.to_string()))
-                    .style(secondary_button_style(p, 8.0)),
+                button(
+                    text(tr(
+                        is_vi,
+                        "Mở Terminal đăng nhập OAuth",
+                        "Open OAuth Sign-In Terminal",
+                    ))
+                    .size(11.5),
+                )
+                .padding(Padding::from([6, 11]))
+                .on_press(Message::LaunchCliLogin(prov.to_string()))
+                .style(secondary_button_style(p, 8.0)),
             ]
             .align_y(Alignment::Center),
         );
         cfg_col = cfg_col.push(
             row![
-                text("Model CLI (để `default` dùng mặc định):")
-                    .size(12.0)
-                    .color(p.text_secondary),
+                text(tr(
+                    is_vi,
+                    "Model CLI (để `default` dùng mặc định):",
+                    "CLI Model (leave `default` for auto):",
+                ))
+                .size(12.0)
+                .color(p.text_secondary),
                 text_input("default", &ai.model)
                     .on_input(Message::SetAiModel)
                     .size(12.0)
@@ -271,8 +379,10 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
         cfg_col = cfg_col.push(
             row![
                 column![
-                    text("Tên Model").size(11.5).color(p.text_secondary),
-                    text_input("gemini-2.5-flash", &ai.model)
+                    text(tr(is_vi, "Tên Model", "Model Name"))
+                        .size(11.5)
+                        .color(p.text_secondary),
+                    text_input(model_placeholder_for_provider(prov), &ai.model)
                         .on_input(Message::SetAiModel)
                         .font(mono_font())
                         .size(12.0)
@@ -284,9 +394,17 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
                 .width(Length::FillPortion(42)),
                 column![
                     text(if prov == "ollama" {
-                        "Địa chỉ Ollama (localhost hoặc HTTPS proxy)"
+                        tr(
+                            is_vi,
+                            "Địa chỉ Ollama (localhost hoặc HTTPS proxy)",
+                            "Ollama Base URL (localhost or HTTPS proxy)",
+                        )
                     } else {
-                        "Endpoint URL (HTTPS — để trống dùng mặc định)"
+                        tr(
+                            is_vi,
+                            "Endpoint URL (HTTPS — để trống dùng mặc định)",
+                            "Endpoint URL (HTTPS — blank for official default)",
+                        )
                     })
                     .size(11.5)
                     .color(p.text_secondary),
@@ -294,7 +412,11 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
                         if prov == "ollama" {
                             "http://localhost:11434"
                         } else {
-                            "Để trống dùng mặc định chính chủ"
+                            tr(
+                                is_vi,
+                                "Để trống dùng mặc định chính chủ",
+                                "Leave blank for official default",
+                            )
                         },
                         &ai.endpoint_url,
                     )
@@ -311,14 +433,18 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
             .spacing(10),
         );
 
-        // Ollama automatic model discovery (`FEAT-10`)
+        // Uncapped scrollable local Ollama model list!
         if prov == "ollama" {
             let mut ollama_row = row![
                 button(
                     text(if app.ollama_scanning {
-                        "Đang quét /api/tags..."
+                        tr(is_vi, "Đang quét /api/tags...", "Scanning /api/tags...")
                     } else {
-                        "Quét model Ollama cục bộ"
+                        tr(
+                            is_vi,
+                            "Quét model Ollama cục bộ",
+                            "Scan Local Ollama Models",
+                        )
                     })
                     .size(11.5)
                     .font(semibold_font()),
@@ -330,7 +456,7 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
             .spacing(6)
             .align_y(Alignment::Center);
 
-            for m in app.ollama_models.iter().take(6) {
+            for m in &app.ollama_models {
                 let is_cur = ai.model == *m;
                 ollama_row = ollama_row.push(
                     button(text(m.as_str()).size(11.0).font(mono_font()))
@@ -354,13 +480,24 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
             );
         }
 
-        // API Key / optional Bearer token input (also available for remote Ollama proxies — `FEAT-10`)
-        let placeholder = if ai.has_api_key {
-            "•••••••••••••••• (Đã lưu bảo mật trong Windows Vault)"
+        let placeholder = if active_has_key {
+            tr(
+                is_vi,
+                "•••••••••••••••• (Đã lưu bảo mật trong Windows Vault)",
+                "•••••••••••••••• (Stored securely in Windows Vault)",
+            )
         } else if prov == "ollama" {
-            "Tuỳ chọn: Bearer Token nếu dùng Ollama qua HTTPS proxy..."
+            tr(
+                is_vi,
+                "Tuỳ chọn: Bearer Token nếu dùng Ollama qua HTTPS proxy...",
+                "Optional: Bearer Token for HTTPS Ollama proxy...",
+            )
         } else {
-            "Nhập API Key để lưu mã hoá vào Windows Credential Manager..."
+            tr(
+                is_vi,
+                "Nhập API Key để lưu mã hoá vào Windows Credential Manager...",
+                "Enter API Key to encrypt in Windows Credential Manager...",
+            )
         };
         let mut key_row = row![
             text_input(placeholder, &app.ai_api_key_input)
@@ -371,17 +508,21 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
                 .padding(Padding::from([7, 10]))
                 .width(Length::Fill)
                 .style(text_input_style(p, 8.0)),
-            button(text("Lưu Vault").size(12.0).font(semibold_font()))
-                .padding(Padding::from([7, 12]))
-                .on_press(Message::SaveAiApiKey)
-                .style(primary_button_style(p, 8.0)),
+            button(
+                text(tr(is_vi, "Lưu Vault", "Save to Vault"))
+                    .size(12.0)
+                    .font(semibold_font()),
+            )
+            .padding(Padding::from([7, 12]))
+            .on_press(Message::SaveAiApiKey)
+            .style(primary_button_style(p, 8.0)),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
 
-        if ai.has_api_key {
+        if active_has_key {
             key_row = key_row.push(
-                button(text("Xoá Key").size(12.0))
+                button(text(tr(is_vi, "Xoá Key", "Delete Key")).size(12.0))
                     .padding(Padding::from([7, 10]))
                     .on_press(Message::DeleteAiApiKey)
                     .style(danger_button_style(p, 8.0)),
@@ -395,9 +536,9 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
             row![
                 button(
                     text(if app.ai_testing {
-                        "Đang kiểm tra kết nối..."
+                        tr(is_vi, "Đang kiểm tra kết nối...", "Testing connection...")
                     } else {
-                        "Kiểm tra kết nối AI"
+                        tr(is_vi, "Kiểm tra kết nối AI", "Test AI Connection")
                     })
                     .size(12.0)
                     .font(semibold_font()),
@@ -421,7 +562,7 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
         ));
     }
 
-    // 5. Custom AI Prompt Presets Card (`FEAT-10`)
+    // 5. Custom AI Prompt Presets Card
     let mut presets_list = column![].spacing(6).width(Length::Fill);
     for preset in &ai.presets {
         presets_list = presets_list.push(
@@ -449,29 +590,47 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
     let presets_card = bento_card(
         p,
         column![
-            text("Preset câu lệnh AI tuỳ chỉnh (hiển thị nhanh trong AI Command Bar)")
-                .size(12.5)
-                .font(semibold_font())
-                .color(p.text_primary),
+            text(tr(
+                is_vi,
+                "Preset câu lệnh AI tuỳ chỉnh (hiển thị nhanh trong AI Command Bar)",
+                "Custom AI Prompt Presets (quick chips inside AI Command Bar)",
+            ))
+            .size(12.5)
+            .font(semibold_font())
+            .color(p.text_primary),
             presets_list,
             row![
-                text_input("Tên Preset (vd: Viết email)", &app.ai_preset_name_input)
-                    .on_input(Message::AiPresetNameChanged)
-                    .size(12.0)
-                    .padding(Padding::from([6, 9]))
-                    .width(Length::FillPortion(30))
-                    .style(text_input_style(p, 8.0)),
-                text_input("Hướng dẫn cho AI...", &app.ai_preset_instr_input)
-                    .on_input(Message::AiPresetInstrChanged)
-                    .on_submit(Message::AddAiPreset)
-                    .size(12.0)
-                    .padding(Padding::from([6, 9]))
-                    .width(Length::FillPortion(58))
-                    .style(text_input_style(p, 8.0)),
-                button(text("Thêm").size(12.0).font(semibold_font()))
-                    .padding(Padding::from([6, 12]))
-                    .on_press(Message::AddAiPreset)
-                    .style(primary_button_style(p, 8.0)),
+                text_input(
+                    tr(
+                        is_vi,
+                        "Tên Preset (vd: Viết email)",
+                        "Preset name (e.g. Polite email)",
+                    ),
+                    &app.ai_preset_name_input,
+                )
+                .on_input(Message::AiPresetNameChanged)
+                .size(12.0)
+                .padding(Padding::from([6, 9]))
+                .width(Length::FillPortion(30))
+                .style(text_input_style(p, 8.0)),
+                text_input(
+                    tr(is_vi, "Hướng dẫn cho AI...", "Instruction prompt for AI..."),
+                    &app.ai_preset_instr_input,
+                )
+                .on_input(Message::AiPresetInstrChanged)
+                .on_submit(Message::AddAiPreset)
+                .size(12.0)
+                .padding(Padding::from([6, 9]))
+                .width(Length::FillPortion(58))
+                .style(text_input_style(p, 8.0)),
+                button(
+                    text(tr(is_vi, "Thêm", "Add"))
+                        .size(12.0)
+                        .font(semibold_font()),
+                )
+                .padding(Padding::from([6, 12]))
+                .on_press(Message::AddAiPreset)
+                .style(primary_button_style(p, 8.0)),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -484,15 +643,27 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
     let actions_ref = bento_card(
         p,
         column![
-            text("4 Phím tắt nhanh mặc định trong AI Command Bar")
-                .size(12.5)
-                .font(semibold_font())
-                .color(p.text_secondary),
+            text(tr(
+                is_vi,
+                "4 Phím tắt nhanh mặc định trong AI Command Bar",
+                "4 Default Quick Actions in AI Command Bar",
+            ))
+            .size(12.5)
+            .font(semibold_font())
+            .color(p.text_secondary),
             row![
-                action_pill(p, "1", "Sửa dấu & Chính tả"),
-                action_pill(p, "2", "Dịch Việt ↔ Anh"),
-                action_pill(p, "3", "Văn phong Chuyên nghiệp"),
-                action_pill(p, "4", "Viết gọn súc tích"),
+                action_pill(
+                    p,
+                    "1",
+                    tr(is_vi, "Sửa dấu & Chính tả", "Fix Accents & Spelling")
+                ),
+                action_pill(p, "2", tr(is_vi, "Dịch Việt ↔ Anh", "Translate VI ↔ EN")),
+                action_pill(
+                    p,
+                    "3",
+                    tr(is_vi, "Văn phong Chuyên nghiệp", "Professional Tone")
+                ),
+                action_pill(p, "4", tr(is_vi, "Viết gọn súc tích", "Make Concise")),
             ]
             .spacing(8),
         ]
@@ -555,13 +726,11 @@ fn provider_card<'a>(
                 ),
             ]
             .align_y(Alignment::Center),
-            text(subtitle)
-                .size(11.0)
-                .color(if selected {
-                    p.text_secondary
-                } else {
-                    p.text_muted
-                }),
+            text(subtitle).size(11.0).color(if selected {
+                p.text_secondary
+            } else {
+                p.text_muted
+            }),
         ]
         .spacing(4),
     )
@@ -597,7 +766,11 @@ fn provider_card<'a>(
     .into()
 }
 
-fn action_pill<'a>(p: PaletteTokens, key: &'static str, label: &'static str) -> Element<'a, Message> {
+fn action_pill<'a>(
+    p: PaletteTokens,
+    key: &'static str,
+    label: &'static str,
+) -> Element<'a, Message> {
     container(
         row![
             status_pill(p, PillTone::Accent, key),

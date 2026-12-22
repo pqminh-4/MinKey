@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Gdi::{
     OUT_TT_PRECIS, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::Shell::{
@@ -22,12 +23,13 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetMessageW, GetSystemMetrics, HICON, ICONINFO, KillTimer, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, UnregisterClassW,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CANCELMODE, WM_DESTROY, WM_DPICHANGED,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
+    GetMessageW, GetSystemMetrics, HICON, ICONINFO, IsWindow, KillTimer, MF_CHECKED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage,
+    PostThreadMessageW, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow,
+    SetTimer, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage,
+    UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CANCELMODE, WM_DESTROY,
+    WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_QUIT, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
 };
 use windows::core::{PCSTR, PCWSTR};
 
@@ -62,7 +64,9 @@ const CMD_CHARSET_CP1258: usize = 1019;
 const CMD_TONE_MODERN: usize = 1020;
 const CMD_TONE_TRADITIONAL: usize = 1021;
 const CMD_SMART_ENGLISH: usize = 1030;
-const CMD_BROWSER_FIX: usize = 1031;
+const CMD_INJECT_AUTO: usize = 1031;
+const CMD_INJECT_SAFE: usize = 1034;
+const CMD_INJECT_FAST: usize = 1035;
 const CMD_TOGGLE_SNIPPETS: usize = 1032;
 const CMD_QUICK_CONVERT_CLIP: usize = 1033;
 const CMD_OPEN_DASHBOARD: usize = 1040;
@@ -82,6 +86,10 @@ static GLOBAL_TRAY_STATE: RwLock<Option<Arc<SharedState>>> = RwLock::new(None);
 static PENDING_UPDATE_INFO: RwLock<Option<(String, String)>> = RwLock::new(None);
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static HAS_SEGOE_VARIABLE_DISPLAY: OnceLock<bool> = OnceLock::new();
+type UxthemeSetModeFn = unsafe extern "system" fn(i32) -> i32;
+type UxthemeFlushFn = unsafe extern "system" fn();
+static UXTHEME_DARK_FNS: OnceLock<(Option<UxthemeSetModeFn>, Option<UxthemeFlushFn>)> =
+    OnceLock::new();
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TrayBadgeVisual {
@@ -95,6 +103,7 @@ thread_local! {
     static TRAY_ICON_EN: RefCell<Option<HICON>> = const { RefCell::new(None) };
     static TRAY_ICON_PAUSED: RefCell<Option<HICON>> = const { RefCell::new(None) };
     static TRAY_ICON_SIZE: Cell<i32> = const { Cell::new(0) };
+    static TRAY_CURRENT_DPI: Cell<u32> = const { Cell::new(0) };
     static TRAY_ICON_ADDED: RefCell<bool> = const { RefCell::new(false) };
     static TRAY_SUPPRESS_NEXT_LUP: RefCell<bool> = const { RefCell::new(false) };
     static TRAY_RETRY_COUNT: Cell<u32> = const { Cell::new(0) };
@@ -102,25 +111,36 @@ thread_local! {
 
 /// Enables Windows 10 1903+ / Windows 11 native Dark Mode popup menus via `uxtheme.dll`
 /// ordinals `#135` (`SetPreferredAppMode(AllowDark = 1)`) and `#136` (`FlushMenuThemes`) (`FEAT-06`).
+/// Caches the loaded DLL procedure pointers once to avoid leaking `LoadLibraryW` refcounts on `WM_SETTINGCHANGE`.
 unsafe fn enable_win32_dark_popup_menus() {
-    let dll_w: Vec<u16> = "uxtheme.dll\0".encode_utf16().collect();
-    let Ok(hmod) = (unsafe { LoadLibraryW(PCWSTR(dll_w.as_ptr())) }) else {
-        return;
-    };
-    if let Some(p_set) = unsafe { GetProcAddress(hmod, PCSTR(135usize as *const u8)) } {
-        let set_preferred_app_mode: unsafe extern "system" fn(i32) -> i32 =
-            unsafe { std::mem::transmute(p_set) };
+    let (set_fn, flush_fn) = *UXTHEME_DARK_FNS.get_or_init(|| unsafe {
+        let dll_w: Vec<u16> = "uxtheme.dll\0".encode_utf16().collect();
+        let Ok(hmod) = LoadLibraryW(PCWSTR(dll_w.as_ptr())) else {
+            return (None, None);
+        };
+        let p_set = GetProcAddress(hmod, PCSTR(135usize as *const u8)).map(|p| {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, UxthemeSetModeFn>(p)
+        });
+        let p_flush = GetProcAddress(hmod, PCSTR(136usize as *const u8)).map(|p| {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, UxthemeFlushFn>(p)
+        });
+        (p_set, p_flush)
+    });
+    if let Some(set_preferred_app_mode) = set_fn {
         let _ = unsafe { set_preferred_app_mode(1) }; // AllowDark
     }
-    if let Some(p_flush) = unsafe { GetProcAddress(hmod, PCSTR(136usize as *const u8)) } {
-        let flush_menu_themes: unsafe extern "system" fn() =
-            unsafe { std::mem::transmute(p_flush) };
+    if let Some(flush_menu_themes) = flush_fn {
         unsafe { flush_menu_themes() };
     }
 }
 
 fn current_tray_icon_pixel_size() -> i32 {
-    let dpi = unsafe { GetDpiForSystem() }.max(96);
+    let cached_dpi = TRAY_CURRENT_DPI.with(Cell::get);
+    let dpi = if cached_dpi >= 96 {
+        cached_dpi
+    } else {
+        unsafe { GetDpiForSystem() }.max(96)
+    };
     let sm = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) };
     let px = if sm > 0 {
         sm
@@ -146,6 +166,7 @@ unsafe fn destroy_cached_tray_icons() {
 /// Runs the native Win32 System Tray icon (`V` / `E` Aurora badge) and right-click quick menu.
 pub struct SystemTrayRunner {
     hwnd_raw: Arc<AtomicIsize>,
+    win_tid: Arc<AtomicU32>,
     stopped: Arc<AtomicBool>,
     event_wakeup: Option<mpsc::Sender<PlatformEvent>>,
     event_handle: Option<JoinHandle<()>>,
@@ -160,6 +181,8 @@ impl SystemTrayRunner {
 
         let hwnd_raw = Arc::new(AtomicIsize::new(0));
         let hwnd_clone = Arc::clone(&hwnd_raw);
+        let win_tid = Arc::new(AtomicU32::new(0));
+        let tid_clone = Arc::clone(&win_tid);
         let stopped = Arc::new(AtomicBool::new(false));
         let stopped_clone = Arc::clone(&stopped);
 
@@ -223,7 +246,7 @@ impl SystemTrayRunner {
                     }
                 }
             })
-            .expect("failed to spawn minkey-tray-sync");
+            .ok();
 
         let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
         let join_handle = thread::Builder::new()
@@ -260,11 +283,13 @@ impl SystemTrayRunner {
                 ) {
                     Ok(h) => h,
                     Err(_) => {
+                        let _ = UnregisterClassW(PCWSTR(class_name.as_ptr()), hinstance);
                         let _ = ready_tx.send(());
                         return;
                     }
                 };
 
+                tid_clone.store(GetCurrentThreadId(), Ordering::SeqCst);
                 hwnd_clone.store(hwnd.0 as isize, Ordering::SeqCst);
 
                 // Allow Medium-integrity processes (Desktop shortcut clicks AND Explorer `TaskbarCreated`
@@ -295,21 +320,30 @@ impl SystemTrayRunner {
                     DispatchMessageW(&msg);
                 }
 
+                // Ensure HWND + tray icon are cleaned up even on `WM_QUIT` fallback exit
+                if IsWindow(hwnd).as_bool() {
+                    let _ = DestroyWindow(hwnd);
+                }
+                hwnd_clone.store(0, Ordering::SeqCst);
+                tid_clone.store(0, Ordering::SeqCst);
                 destroy_cached_tray_icons();
                 TRAY_ICON_ADDED.with(|c| *c.borrow_mut() = false);
                 let _ = UnregisterClassW(PCWSTR(class_name.as_ptr()), hinstance);
                 stopped_clone.store(true, Ordering::SeqCst);
             })
-            .expect("failed to spawn minkey-system-tray");
+            .ok();
 
-        let _ = ready_rx.recv();
+        if join_handle.is_some() {
+            let _ = ready_rx.recv();
+        }
 
         Self {
             hwnd_raw,
+            win_tid,
             stopped,
             event_wakeup: Some(event_wakeup),
-            event_handle: Some(event_handle),
-            join_handle: Some(join_handle),
+            event_handle,
+            join_handle,
         }
     }
 
@@ -322,12 +356,20 @@ impl SystemTrayRunner {
             let _ = eh.join();
         }
         let raw = self.hwnd_raw.swap(0, Ordering::SeqCst);
+        let tid = self.win_tid.swap(0, Ordering::SeqCst);
         if raw != 0 {
             let hwnd = HWND(raw as *mut core::ffi::c_void);
             unsafe {
                 // Cancel any open `TrackPopupMenu` modal loop FIRST so `WM_TRAY_SHUTDOWN` never deadlocks!
                 let _ = PostMessageW(hwnd, WM_CANCELMODE, WPARAM(0), LPARAM(0));
-                let _ = PostMessageW(hwnd, WM_TRAY_SHUTDOWN, WPARAM(0), LPARAM(0));
+                let posted = PostMessageW(hwnd, WM_TRAY_SHUTDOWN, WPARAM(0), LPARAM(0)).is_ok();
+                if !posted && tid != 0 {
+                    let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+                }
+            }
+        } else if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
             }
         }
         if let Some(h) = self.join_handle.take() {
@@ -393,11 +435,7 @@ unsafe fn refresh_tray_icon_in_tls(hwnd: HWND, state: &SharedState, force_add: b
     ok
 }
 
-unsafe fn add_or_update_tray_icon(
-    hwnd: HWND,
-    state: &SharedState,
-    is_initial_add: bool,
-) -> bool {
+unsafe fn add_or_update_tray_icon(hwnd: HWND, state: &SharedState, is_initial_add: bool) -> bool {
     let cfg = state.engine_config();
     let plat = state.platform_settings();
     let bypass = state.bypass_reason();
@@ -458,10 +496,7 @@ unsafe fn add_or_update_tray_icon(
 }
 
 unsafe fn show_update_balloon(hwnd: HWND) {
-    let info = PENDING_UPDATE_INFO
-        .read()
-        .ok()
-        .and_then(|g| g.clone());
+    let info = PENDING_UPDATE_INFO.read().ok().and_then(|g| g.clone());
     let Some((version, summary)) = info else {
         return;
     };
@@ -511,6 +546,13 @@ unsafe extern "system" fn tray_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        tray_wnd_proc_inner(hwnd, msg, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
+}
+
+unsafe fn tray_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let taskbar_created = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
     if taskbar_created != 0 && msg == taskbar_created {
         unsafe {
@@ -521,7 +563,11 @@ unsafe extern "system" fn tray_wnd_proc(
 
     match msg {
         WM_TRAY_REFRESH => {
-            if let Some(state) = GLOBAL_TRAY_STATE.read().ok().and_then(|g| g.as_ref().cloned()) {
+            if let Some(state) = GLOBAL_TRAY_STATE
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().cloned())
+            {
                 let ok = unsafe { refresh_tray_icon_in_tls(hwnd, &state, false) };
                 if !ok {
                     unsafe {
@@ -532,7 +578,12 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         WM_TRAY_REBUILD => {
-            if let Some(state) = GLOBAL_TRAY_STATE.read().ok().and_then(|g| g.as_ref().cloned()) {
+            TRAY_RETRY_COUNT.with(|c| c.set(0));
+            if let Some(state) = GLOBAL_TRAY_STATE
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().cloned())
+            {
                 let ok = unsafe { refresh_tray_icon_in_tls(hwnd, &state, true) };
                 if ok {
                     unsafe {
@@ -547,7 +598,18 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         WM_TRAY_BALLOON => {
-            unsafe { show_update_balloon(hwnd) };
+            let added = TRAY_ICON_ADDED.with(|c| *c.borrow());
+            if !added
+                && let Some(state) = GLOBAL_TRAY_STATE
+                    .read()
+                    .ok()
+                    .and_then(|g| g.as_ref().cloned())
+            {
+                let _ = unsafe { refresh_tray_icon_in_tls(hwnd, &state, true) };
+            }
+            if TRAY_ICON_ADDED.with(|c| *c.borrow()) {
+                unsafe { show_update_balloon(hwnd) };
+            }
             LRESULT(0)
         }
         WM_TRAY_SHUTDOWN => {
@@ -557,8 +619,16 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         WM_DPICHANGED => {
+            let new_dpi = ((wparam.0 >> 16) & 0xFFFF) as u32;
+            if new_dpi >= 96 {
+                TRAY_CURRENT_DPI.with(|c| c.set(new_dpi));
+            }
             unsafe { destroy_cached_tray_icons() };
-            if let Some(state) = GLOBAL_TRAY_STATE.read().ok().and_then(|g| g.as_ref().cloned()) {
+            if let Some(state) = GLOBAL_TRAY_STATE
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().cloned())
+            {
                 let _ = unsafe { refresh_tray_icon_in_tls(hwnd, &state, false) };
             }
             LRESULT(0)
@@ -572,9 +642,13 @@ unsafe extern "system" fn tray_wnd_proc(
                 unsafe {
                     let _ = KillTimer(hwnd, TRAY_CLICK_TIMER_ID);
                 }
-                if let Some(state) = GLOBAL_TRAY_STATE.read().ok().and_then(|g| g.as_ref().cloned())
+                if let Some(state) = GLOBAL_TRAY_STATE
+                    .read()
+                    .ok()
+                    .and_then(|g| g.as_ref().cloned())
                 {
-                    state.toggle_vietnamese_mode();
+                    let next = state.toggle_vietnamese_mode();
+                    crate::hook::play_switch_sound_if_enabled(&state, next);
                 }
             } else if wparam.0 == TRAY_RETRY_ADD_TIMER_ID {
                 let retries = TRAY_RETRY_COUNT.with(|c| {
@@ -681,7 +755,9 @@ unsafe fn append_submenu(
 ) {
     let wide: Vec<u16> = format!("{title}\0").encode_utf16().collect();
     unsafe {
-        let _ = AppendMenuW(parent, MF_POPUP, child.0 as usize, PCWSTR(wide.as_ptr()));
+        if AppendMenuW(parent, MF_POPUP, child.0 as usize, PCWSTR(wide.as_ptr())).is_err() {
+            let _ = DestroyMenu(child);
+        }
     }
 }
 
@@ -690,7 +766,10 @@ unsafe fn show_context_menu(hwnd: HWND, state: &SharedState) {
         return;
     };
 
-    let cfg = state.engine_config();
+    // Always read `base_engine_config()` for global profile items so per-app overrides on the
+    // foreground app can never leak into global profile state when mutated from Tray (`BUG-P2`)!
+    let cfg = state.base_engine_config();
+    let effective_vi = state.engine_config().vietnamese_enabled;
     let plat = state.platform_settings();
     let profiles = state.tray_profiles();
     let cur_app = state.current_external_app();
@@ -715,22 +794,37 @@ unsafe fn show_context_menu(hwnd: HWND, state: &SharedState) {
     add_item(
         CMD_TOGGLE_VI,
         &format!("Bật gõ Tiếng Việt ({hk_label})"),
-        cfg.vietnamese_enabled,
+        effective_vi,
     );
     add_sep();
 
     // Submenu: Kiểu gõ
     if let Ok(sub_method) = unsafe { CreatePopupMenu() } {
         unsafe {
-            append_menu_item(sub_method, CMD_METHOD_TELEX, "Telex", cfg.input_method == InputMethod::Telex);
+            append_menu_item(
+                sub_method,
+                CMD_METHOD_TELEX,
+                "Telex",
+                cfg.input_method == InputMethod::Telex,
+            );
             append_menu_item(
                 sub_method,
                 CMD_METHOD_SIMPLE_TELEX,
                 "Simple Telex",
                 cfg.input_method == InputMethod::SimpleTelex,
             );
-            append_menu_item(sub_method, CMD_METHOD_VNI, "VNI", cfg.input_method == InputMethod::Vni);
-            append_menu_item(sub_method, CMD_METHOD_VIQR, "VIQR", cfg.input_method == InputMethod::Viqr);
+            append_menu_item(
+                sub_method,
+                CMD_METHOD_VNI,
+                "VNI",
+                cfg.input_method == InputMethod::Vni,
+            );
+            append_menu_item(
+                sub_method,
+                CMD_METHOD_VIQR,
+                "VIQR",
+                cfg.input_method == InputMethod::Viqr,
+            );
             append_menu_item(
                 sub_method,
                 CMD_METHOD_CUSTOM,
@@ -820,7 +914,11 @@ unsafe fn show_context_menu(hwnd: HWND, state: &SharedState) {
     if !profiles.is_empty()
         && let Ok(sub_prof) = unsafe { CreatePopupMenu() }
     {
-        for (idx, p) in profiles.iter().take(CMD_PROFILE_MAX - CMD_PROFILE_BASE).enumerate() {
+        for (idx, p) in profiles
+            .iter()
+            .take(CMD_PROFILE_MAX - CMD_PROFILE_BASE)
+            .enumerate()
+        {
             unsafe {
                 append_menu_item(sub_prof, CMD_PROFILE_BASE + idx, &p.name, p.active);
             }
@@ -847,11 +945,34 @@ unsafe fn show_context_menu(hwnd: HWND, state: &SharedState) {
         "Tự khôi phục từ Tiếng Anh",
         cfg.smart_english_restore,
     );
-    add_item(
-        CMD_BROWSER_FIX,
-        "Sửa lỗi gợi ý thanh địa chỉ trình duyệt",
-        plat.injection_mode != InjectionMode::FastAtomic,
-    );
+    if let Ok(sub_inj) = unsafe { CreatePopupMenu() } {
+        unsafe {
+            append_menu_item(
+                sub_inj,
+                CMD_INJECT_AUTO,
+                "Tự động (Khuyên dùng)",
+                plat.injection_mode == InjectionMode::Auto,
+            );
+            append_menu_item(
+                sub_inj,
+                CMD_INJECT_SAFE,
+                "Chống gợi ý Omnibox / Excel (AutocompleteSafe)",
+                plat.injection_mode == InjectionMode::AutocompleteSafe,
+            );
+            append_menu_item(
+                sub_inj,
+                CMD_INJECT_FAST,
+                "Siêu tốc (FastAtomic)",
+                plat.injection_mode == InjectionMode::FastAtomic,
+            );
+            let mode_name = match plat.injection_mode {
+                InjectionMode::Auto => "Tự động",
+                InjectionMode::AutocompleteSafe => "An toàn",
+                InjectionMode::FastAtomic => "Siêu tốc",
+            };
+            append_submenu(hmenu, sub_inj, &format!("Chế độ gửi phím ({mode_name})"));
+        }
+    }
 
     // Quick Per-App rule for active external window (`FEAT-06`)
     if !cur_app.exe_name.is_empty()
@@ -929,72 +1050,71 @@ unsafe fn show_context_menu(hwnd: HWND, state: &SharedState) {
         let cmd = selected.0 as usize;
         match cmd {
             CMD_TOGGLE_VI => {
-                let mut c = state.engine_config();
-                c.vietnamese_enabled = !c.vietnamese_enabled;
-                state.update_engine_config_from_tray(c);
+                let next = state.toggle_vietnamese_mode();
+                crate::hook::play_switch_sound_if_enabled(state, next);
             }
             CMD_METHOD_TELEX => {
-                let mut c = state.engine_config();
+                let mut c = state.base_engine_config();
                 c.input_method = InputMethod::Telex;
                 state.update_engine_config_from_tray(c);
             }
             CMD_METHOD_SIMPLE_TELEX => {
-                let mut c = state.engine_config();
+                let mut c = state.base_engine_config();
                 c.input_method = InputMethod::SimpleTelex;
                 state.update_engine_config_from_tray(c);
             }
             CMD_METHOD_VNI => {
-                let mut c = state.engine_config();
+                let mut c = state.base_engine_config();
                 c.input_method = InputMethod::Vni;
                 state.update_engine_config_from_tray(c);
             }
             CMD_METHOD_VIQR => {
-                let mut c = state.engine_config();
+                let mut c = state.base_engine_config();
                 c.input_method = InputMethod::Viqr;
                 state.update_engine_config_from_tray(c);
             }
             CMD_METHOD_CUSTOM => {
-                let mut c = state.engine_config();
+                let mut c = state.base_engine_config();
                 c.input_method = InputMethod::Custom;
                 state.update_engine_config_from_tray(c);
             }
             CMD_CHARSET_UNICODE => {
-                let mut c = state.engine_config();
+                let mut c = state.base_engine_config();
                 c.charset = Charset::Unicode;
                 state.update_engine_config_from_tray(c);
             }
             CMD_CHARSET_NFD => {
-                let mut c = state.engine_config();
+                let mut c = state.base_engine_config();
                 c.charset = Charset::UnicodeComposite;
                 state.update_engine_config_from_tray(c);
             }
             CMD_CHARSET_VNI => {
-                let mut c = state.engine_config();
+                let mut c = state.base_engine_config();
                 c.charset = Charset::VniWindows;
                 state.update_engine_config_from_tray(c);
             }
             CMD_CHARSET_TCVN3 => {
-                let mut c = state.engine_config();
+                let mut c = state.base_engine_config();
                 c.charset = Charset::Tcvn3;
                 state.update_engine_config_from_tray(c);
             }
             CMD_CHARSET_CP1258 => {
-                let mut c = state.engine_config();
+                let mut c = state.base_engine_config();
                 c.charset = Charset::Cp1258;
                 state.update_engine_config_from_tray(c);
             }
             CMD_TONE_MODERN => {
-                let mut c = state.engine_config();
+                let mut c = state.base_engine_config();
                 c.tone_style = ToneStyle::Modern;
                 state.update_engine_config_from_tray(c);
             }
             CMD_TONE_TRADITIONAL => {
-                let mut c = state.engine_config();
+                let mut c = state.base_engine_config();
                 c.tone_style = ToneStyle::Traditional;
                 state.update_engine_config_from_tray(c);
             }
             CMD_TOGGLE_SNIPPETS => {
-                let mut c = state.engine_config();
+                let mut c = state.base_engine_config();
                 c.snippets_enabled = !c.snippets_enabled;
                 state.update_engine_config_from_tray(c);
             }
@@ -1004,16 +1124,16 @@ unsafe fn show_context_menu(hwnd: HWND, state: &SharedState) {
                 ));
             }
             CMD_SMART_ENGLISH => {
-                let mut c = state.engine_config();
+                let mut c = state.base_engine_config();
                 c.smart_english_restore = !c.smart_english_restore;
                 state.update_engine_config_from_tray(c);
             }
-            CMD_BROWSER_FIX => {
+            CMD_INJECT_AUTO | CMD_INJECT_SAFE | CMD_INJECT_FAST => {
                 let mut p = state.platform_settings();
-                p.injection_mode = if p.injection_mode == InjectionMode::FastAtomic {
-                    InjectionMode::Auto
-                } else {
-                    InjectionMode::FastAtomic
+                p.injection_mode = match cmd {
+                    CMD_INJECT_SAFE => InjectionMode::AutocompleteSafe,
+                    CMD_INJECT_FAST => InjectionMode::FastAtomic,
+                    _ => InjectionMode::Auto,
                 };
                 state.update_platform_settings_from_tray(p);
             }
@@ -1269,7 +1389,16 @@ fn render_tray_badge_visual_bgra(visual: TrayBadgeVisual, size: i32) -> Vec<u32>
 unsafe fn rasterize_tray_glyph_alpha(text: &str, hi_size: i32) -> Vec<f32> {
     let mut alpha = vec![0.0_f32; (hi_size * hi_size) as usize];
     let screen_dc = unsafe { GetDC(None) };
+    if screen_dc.is_invalid() {
+        return alpha;
+    }
     let mem_dc = unsafe { CreateCompatibleDC(screen_dc) };
+    if mem_dc.is_invalid() {
+        unsafe {
+            let _ = ReleaseDC(None, screen_dc);
+        }
+        return alpha;
+    }
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -1284,7 +1413,8 @@ unsafe fn rasterize_tray_glyph_alpha(text: &str, hi_size: i32) -> Vec<f32> {
     };
 
     let mut bits_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
-    let Ok(hbm) = (unsafe { CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) })
+    let Ok(hbm) =
+        (unsafe { CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) })
     else {
         unsafe {
             let _ = DeleteDC(mem_dc);
@@ -1329,6 +1459,16 @@ unsafe fn rasterize_tray_glyph_alpha(text: &str, hi_size: i32) -> Vec<f32> {
         )
     };
 
+    if hfont.is_invalid() {
+        unsafe {
+            SelectObject(mem_dc, old_bm);
+            let _ = DeleteObject(hbm);
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+        }
+        return alpha;
+    }
+
     let old_font = unsafe { SelectObject(mem_dc, hfont) };
     unsafe {
         let _ = SetBkMode(mem_dc, TRANSPARENT);
@@ -1348,9 +1488,8 @@ unsafe fn rasterize_tray_glyph_alpha(text: &str, hi_size: i32) -> Vec<f32> {
         );
     }
 
-    let pixels = unsafe {
-        std::slice::from_raw_parts(bits_ptr as *const u32, (hi_size * hi_size) as usize)
-    };
+    let pixels =
+        unsafe { std::slice::from_raw_parts(bits_ptr as *const u32, (hi_size * hi_size) as usize) };
     for (dst, &px) in alpha.iter_mut().zip(pixels.iter()) {
         // White text on black DIB -> luminance equals crisp AA coverage
         let r = ((px >> 16) & 0xFF) as f32;
@@ -1402,9 +1541,8 @@ unsafe fn create_badge_hicon_styled(visual: TrayBadgeVisual, size: i32) -> Optio
         return None;
     }
 
-    let pixels = unsafe {
-        std::slice::from_raw_parts_mut(bits_ptr as *mut u32, (size * size) as usize)
-    };
+    let pixels =
+        unsafe { std::slice::from_raw_parts_mut(bits_ptr as *mut u32, (size * size) as usize) };
     pixels.copy_from_slice(&rendered);
 
     let mask_stride = ((size as usize).div_ceil(16)) * 2;
@@ -1456,6 +1594,9 @@ pub(crate) fn is_segoe_variable_installed() -> bool {
 
         let mut found = false;
         let hdc = GetDC(None);
+        if hdc.is_invalid() {
+            return false;
+        }
         let _ = EnumFontFamiliesExW(
             hdc,
             &lf,

@@ -18,11 +18,11 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUn
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer, MSG,
-    PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SetTimer, ShowWindow, TranslateMessage, ULW_ALPHA, UnregisterClassW, UpdateLayeredWindow,
-    WINDOW_EX_STYLE, WM_APP, WM_DESTROY, WM_QUIT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, IsWindow,
+    KillTimer, MSG, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW, SW_HIDE,
+    SW_SHOWNOACTIVATE, SetTimer, ShowWindow, TranslateMessage, ULW_ALPHA, UnregisterClassW,
+    UpdateLayeredWindow, WINDOW_EX_STYLE, WM_APP, WM_DESTROY, WM_QUIT, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -51,7 +51,7 @@ pub struct RenderedHudFrame {
 #[derive(Hash, PartialEq, Eq, Clone, Copy, Debug, Default)]
 pub struct HudVisualStyle {
     pub light_theme: bool,
-    /// `0=sapphire, 1=indigo, 2=emerald, 3=amber, 4=rose`
+    /// `0=sapphire, 1=indigo, 2=emerald, 3=amber, 4=rose, 5=violet`
     pub accent_id: u8,
     pub lite_mode: bool,
 }
@@ -84,7 +84,10 @@ fn pack_xy(x: i32, y: i32) -> u64 {
 }
 
 fn unpack_xy(packed: u64) -> (i32, i32) {
-    ((packed >> 32) as u32 as i32, (packed & 0xFFFF_FFFF) as u32 as i32)
+    (
+        (packed >> 32) as u32 as i32,
+        (packed & 0xFFFF_FFFF) as u32 as i32,
+    )
 }
 
 struct HudAnimContext {
@@ -179,7 +182,7 @@ impl FloatingHudRunner {
                     unsafe { CoUninitialize() };
                 }
             })
-            .expect("failed to spawn minkey-hud-events");
+            .ok();
 
         let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
         let join_handle = thread::Builder::new()
@@ -216,6 +219,7 @@ impl FloatingHudRunner {
                     hinstance,
                     None,
                 ) else {
+                    let _ = UnregisterClassW(PCWSTR(class_name.as_ptr()), hinstance);
                     let _ = ready_tx.send(());
                     return;
                 };
@@ -230,21 +234,33 @@ impl FloatingHudRunner {
                     DispatchMessageW(&msg);
                 }
 
+                // Ensure HWND and cached GDI DIB are freed even if exited via `WM_QUIT` fallback
+                if IsWindow(hwnd).as_bool() {
+                    let _ = DestroyWindow(hwnd);
+                }
+                CACHED_HUD_DIB.with(|cell| {
+                    if let Some(old) = cell.borrow_mut().take() {
+                        let _ = DeleteObject(old.hbm);
+                    }
+                });
+                hwnd_for_win.store(0, Ordering::SeqCst);
                 tid_for_win.store(0, Ordering::SeqCst);
                 let _ = UnregisterClassW(PCWSTR(class_name.as_ptr()), hinstance);
                 stopped_for_win.store(true, Ordering::SeqCst);
             })
-            .expect("failed to spawn minkey-hud-window");
+            .ok();
 
-        let _ = ready_rx.recv();
+        if join_handle.is_some() {
+            let _ = ready_rx.recv();
+        }
 
         Self {
             hwnd_raw,
             win_tid,
             stopped,
             event_wakeup: Some(event_wakeup),
-            event_handle: Some(event_handle),
-            join_handle: Some(join_handle),
+            event_handle,
+            join_handle,
         }
     }
 
@@ -290,6 +306,11 @@ impl FloatingHudRunner {
         if let Ok(mut slot) = GLOBAL_HUD_CTX.write() {
             *slot = None;
         }
+        if let Some(cache) = HUD_SURFACE_CACHE.get()
+            && let Ok(mut guard) = cache.lock()
+        {
+            guard.clear();
+        }
     }
 }
 
@@ -305,6 +326,13 @@ unsafe extern "system" fn hud_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        hud_wnd_proc_inner(hwnd, msg, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
+}
+
+unsafe fn hud_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_HUD_SHOW => {
             let is_lite = GLOBAL_HUD_CTX
@@ -321,7 +349,8 @@ unsafe extern "system" fn hud_wnd_proc(
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                     let _ = SetTimer(hwnd, HUD_TIMER_ID, 850, None);
                 } else {
-                    present_animated_frame(hwnd, 200, 4);
+                    // Start smoothly at low alpha (+6px) so fade-in rises monotonically without flash
+                    present_animated_frame(hwnd, 32, 6);
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                     let _ = SetTimer(hwnd, HUD_TIMER_ID, 15, None);
                 }
@@ -374,10 +403,10 @@ unsafe extern "system" fn hud_wnd_proc(
                 .unwrap_or(2000) as f32;
 
             if elapsed_ms < 120.0 {
-                // Smooth cubic-out slide up (+6px -> 0px) + fade in
+                // Smooth cubic-out slide up (+6px -> 0px) + monotonic fade in (32 -> 255)
                 let t = (elapsed_ms / 120.0).clamp(0.0, 1.0);
                 let ease = 1.0 - (1.0 - t).powi(3);
-                let alpha = (ease * 255.0).round() as u8;
+                let alpha = (32.0 + ease * 223.0).round() as u8;
                 let y_offset = ((1.0 - ease) * 6.0).round() as i32;
                 unsafe { present_animated_frame(hwnd, alpha, y_offset) };
             } else if elapsed_ms < 860.0 {
@@ -612,7 +641,7 @@ struct HudAccentPalette {
     sub_light: (f32, f32, f32),
 }
 
-/// Accent RGB palette for the 5 MinKey accents.
+/// Accent RGB palette for the 6 MinKey accents (Sapphire, Indigo, Emerald, Amber, Rose, Violet).
 fn accent_palette(accent_id: u8) -> HudAccentPalette {
     match accent_id {
         1 => HudAccentPalette {
@@ -642,6 +671,13 @@ fn accent_palette(accent_id: u8) -> HudAccentPalette {
             highlight: (244.0, 63.0, 94.0),
             sub_dark: (253.0, 164.0, 175.0),
             sub_light: (190.0, 18.0, 60.0),
+        },
+        5 => HudAccentPalette {
+            // Nebula Violet
+            primary: (139.0, 92.0, 246.0),
+            highlight: (167.0, 139.0, 250.0),
+            sub_dark: (221.0, 214.0, 254.0),
+            sub_light: (124.0, 58.0, 237.0),
         },
         _ => HudAccentPalette {
             // Sapphire Fluent (default)
@@ -720,7 +756,8 @@ pub fn render_hud_styled(
                     let mut pb = 0.0_f32;
                     let mut pa = 0.0_f32;
 
-                    let card_d = sdf_round_rect(fx - card_cx, fy - card_cy, card_hw, card_hh, card_r);
+                    let card_d =
+                        sdf_round_rect(fx - card_cx, fy - card_cy, card_hw, card_hh, card_r);
 
                     // Layer A: Subtle ambient elevation shadow (Quality mode only; skipped in Lite mode!)
                     if !style.lite_mode {
@@ -737,7 +774,9 @@ pub fn render_hud_styled(
                             let sh_alpha = (-norm * norm * 2.2).exp()
                                 * (1.0 - (norm / 2.1).powi(2)).max(0.0)
                                 * strength;
-                            blend_over(&mut pr, &mut pg, &mut pb, &mut pa, 8.0, 12.0, 22.0, sh_alpha);
+                            blend_over(
+                                &mut pr, &mut pg, &mut pb, &mut pa, 8.0, 12.0, 22.0, sh_alpha,
+                            );
                         }
                     }
 
@@ -748,12 +787,7 @@ pub fn render_hud_styled(
                             if style.lite_mode {
                                 (255.0, 255.0, 255.0, 1.0)
                             } else {
-                                (
-                                    255.0 - 5.0 * v,
-                                    255.0 - 4.0 * v,
-                                    255.0 - 2.0 * v,
-                                    0.97,
-                                )
+                                (255.0 - 5.0 * v, 255.0 - 4.0 * v, 255.0 - 2.0 * v, 0.97)
                             }
                         } else if style.lite_mode {
                             (23.0, 28.0, 38.0, 1.0)
@@ -1061,9 +1095,18 @@ unsafe fn render_single_mask_pass<F: FnOnce(windows::Win32::Graphics::Gdi::HDC)>
     };
 
     let screen_dc = unsafe { GetDC(None) };
-    let mem_dc = unsafe { CreateCompatibleDC(screen_dc) };
-    let mut bits_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
     let mut out = vec![0u8; sw * sh];
+    if screen_dc.is_invalid() {
+        return out;
+    }
+    let mem_dc = unsafe { CreateCompatibleDC(screen_dc) };
+    if mem_dc.is_invalid() {
+        unsafe {
+            let _ = ReleaseDC(None, screen_dc);
+        }
+        return out;
+    }
+    let mut bits_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
 
     if let Ok(dib) =
         unsafe { CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) }

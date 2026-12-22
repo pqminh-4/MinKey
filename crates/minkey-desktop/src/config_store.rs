@@ -11,9 +11,11 @@ use minkey_platform_win::PlatformSettings;
 use minstudio_ui::{BackdropBlurMode, GlassSettings, ThemeMode};
 use serde::{Deserialize, Serialize};
 
+use crate::diagnostics;
 use crate::updater::is_portable_runtime;
 
 static SAVE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+pub const MAX_REMEMBERED_APP_MODES: usize = 200;
 
 /// Per-provider saved model & endpoint slot (`FEAT-10`) so switching providers NEVER wipes custom settings!
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -62,7 +64,6 @@ pub struct AiAssistantConfig {
     pub provider: String,
     pub model: String,
     pub endpoint_url: String,
-    pub hotkey_label: String,
     /// Masked indicator whether an API key is stored in Credential Manager
     pub has_api_key: bool,
     /// Per-provider remembered `(model, endpoint_url)` slots (`FEAT-10`).
@@ -78,7 +79,6 @@ impl Default for AiAssistantConfig {
             provider: "gemini_web".to_string(),
             model: "default".to_string(),
             endpoint_url: String::new(),
-            hotkey_label: "Ctrl + Shift + Space".to_string(),
             has_api_key: false,
             provider_slots: HashMap::new(),
             presets: vec![
@@ -173,6 +173,14 @@ impl Default for UserProfile {
             ai: AiAssistantConfig::default(),
         }
     }
+}
+
+/// Exportable single-profile bundle (`.minkey-profile.json`) allowing profile sharing & merging
+/// without overwriting global theme/updater settings or other profiles.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SingleProfileBundle {
+    pub version: u32,
+    pub profile: UserProfile,
 }
 
 fn default_true() -> bool {
@@ -393,6 +401,9 @@ pub struct PersistentStore {
     /// Cumulative typing productivity counters (`FEAT-11`).
     #[serde(default)]
     pub typing_stats: TypingStats,
+    /// Bounded persisted per-app last VI/EN states across restarts (<= `MAX_REMEMBERED_APP_MODES`).
+    #[serde(default)]
+    pub remembered_app_modes: HashMap<String, bool>,
     pub profiles: Vec<UserProfile>,
     /// Non-serialized guard set if disk load hit a transient I/O lock so we never clobber real settings (`BUG-26`).
     #[serde(skip)]
@@ -443,6 +454,7 @@ impl Default for PersistentStore {
             auto_check_updates: true,
             skipped_update_version: None,
             typing_stats: TypingStats::default(),
+            remembered_app_modes: HashMap::new(),
             profiles: vec![default_profile, coding_profile],
             transient_load_error: false,
         }
@@ -475,7 +487,33 @@ pub fn appdata_config_file_path() -> PathBuf {
     base
 }
 
-/// Toggles Portable Local Config mode (`FEAT-05`), creating/removing `minkey.portable` and saving config to the target path.
+/// Atomically toggles Portable Local Config mode within explicit paths (save target FIRST, only then remove old files).
+pub fn set_portable_local_config_mode_in(
+    portable_dir: &Path,
+    appdata_path: &Path,
+    enable: bool,
+    store: &PersistentStore,
+) -> Result<PathBuf, String> {
+    let marker = portable_dir.join("minkey.portable");
+    let local_cfg = portable_dir.join("minkey_profiles.json");
+    if enable {
+        // Save local config FIRST; only create marker once data is safely on disk!
+        store.save_to_path(&local_cfg)?;
+        if let Err(e) = fs::write(&marker, "MinKey Portable Local Config Mode\n") {
+            let _ = fs::remove_file(&local_cfg);
+            return Err(format!("Không thể tạo tệp minkey.portable cạnh .exe: {e}"));
+        }
+        Ok(local_cfg)
+    } else {
+        // Save to AppData FIRST; NEVER delete local config before AppData succeeds!
+        store.save_to_path(appdata_path)?;
+        let _ = fs::remove_file(&marker);
+        let _ = fs::remove_file(&local_cfg);
+        Ok(appdata_path.to_path_buf())
+    }
+}
+
+/// Toggles Portable Local Config mode (`FEAT-05`), safely writing the destination config before modifying markers.
 pub fn set_portable_local_config_mode(
     enable: bool,
     store: &PersistentStore,
@@ -483,20 +521,8 @@ pub fn set_portable_local_config_mode(
     let Some(dir) = portable_exe_dir() else {
         return Err("Chế độ lưu cấu hình cục bộ chỉ hỗ trợ trên bản Portable.".to_string());
     };
-    let marker = dir.join("minkey.portable");
-    let local_cfg = dir.join("minkey_profiles.json");
-    if enable {
-        fs::write(&marker, "MinKey Portable Local Config Mode\n")
-            .map_err(|e| format!("Không thể tạo tệp minkey.portable cạnh .exe: {e}"))?;
-        store.save_to_path(&local_cfg)?;
-        Ok(local_cfg)
-    } else {
-        let _ = fs::remove_file(&marker);
-        let _ = fs::remove_file(&local_cfg);
-        let appdata = appdata_config_file_path();
-        store.save_to_path(&appdata)?;
-        Ok(appdata)
-    }
+    let appdata = appdata_config_file_path();
+    set_portable_local_config_mode_in(&dir, &appdata, enable, store)
 }
 
 impl PersistentStore {
@@ -514,8 +540,8 @@ impl PersistentStore {
         Self::load_from_path(&path)
     }
 
-    /// Normalizes fields, migrates legacy `eco_ram_mode` (`BUG-26`), and deduplicates `profile.id`
-    /// so duplicate profile IDs from backups can NEVER cause a panic on deletion (`BUG-26`)!
+    /// Normalizes fields, migrates legacy `eco_ram_mode` unconditionally, bounds `remembered_app_modes`,
+    /// and deduplicates `profile.id` so duplicate profile IDs from backups can NEVER panic on deletion!
     pub fn sanitize_and_deduplicate(&mut self) {
         if self.profiles.is_empty() {
             self.profiles = Self::default().profiles;
@@ -547,11 +573,89 @@ impl PersistentStore {
         self.ui_accent = normalize_ui_accent(&self.ui_accent);
         self.glass.sanitize();
         self.performance_mode = normalize_performance_mode(&self.performance_mode);
-        // Migrate legacy v0.4.x `eco_ram_mode: true` -> `performance_mode = "lite"` (`BUG-26`)
-        if self.eco_ram_mode && self.performance_mode == "auto" {
-            self.performance_mode = "lite".to_string();
+
+        // Unconditionally clear legacy `eco_ram_mode` once migrated so future switches back to `"auto"`
+        // never accidentally re-trigger `"lite"`!
+        if self.eco_ram_mode {
+            if self.performance_mode == "auto" {
+                self.performance_mode = "lite".to_string();
+            }
             self.eco_ram_mode = false;
         }
+
+        // Normalize & bound persisted per-app remembered VI/EN states.
+        let mut normalized_modes: Vec<(String, bool)> = self
+            .remembered_app_modes
+            .drain()
+            .filter_map(|(k, v)| {
+                let norm = k.trim().to_ascii_lowercase();
+                if norm.is_empty() {
+                    None
+                } else {
+                    Some((norm, v))
+                }
+            })
+            .collect();
+        normalized_modes.sort_by(|a, b| a.0.cmp(&b.0));
+        normalized_modes.dedup_by(|a, b| a.0 == b.0);
+        normalized_modes.truncate(MAX_REMEMBERED_APP_MODES);
+        self.remembered_app_modes = normalized_modes.into_iter().collect();
+    }
+
+    /// Exports a single profile as a shareable `.minkey-profile.json` bundle.
+    pub fn export_single_profile(&self, profile_id: &str) -> Result<String, String> {
+        let profile = self
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .cloned()
+            .ok_or_else(|| "Không tìm thấy hồ sơ cần xuất.".to_string())?;
+        let bundle = SingleProfileBundle {
+            version: 1,
+            profile,
+        };
+        serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())
+    }
+
+    /// Merges an imported single `UserProfile` into this store without overwriting global settings
+    /// or any existing profiles. Returns the unique assigned profile ID.
+    pub fn merge_imported_profile(&mut self, mut profile: UserProfile) -> String {
+        let existing: HashSet<String> = self.profiles.iter().map(|p| p.id.clone()).collect();
+        let trimmed = profile.id.trim().to_string();
+        let base = if trimmed.is_empty() {
+            "imported_profile".to_string()
+        } else {
+            trimmed
+        };
+        let mut candidate = base.clone();
+        let mut suffix = 2usize;
+        while existing.contains(&candidate) {
+            candidate = format!("{base}_{suffix}");
+            suffix += 1;
+        }
+        profile.id = candidate.clone();
+        if profile.name.trim().is_empty() {
+            profile.name = "Imported Profile".to_string();
+        } else {
+            profile.name = profile.name.trim().to_string();
+        }
+        profile.ai.has_api_key = false;
+        profile.ai.sync_active_slot();
+        self.profiles.push(profile);
+        candidate
+    }
+
+    /// Renames a profile by ID after validating the trimmed name is non-empty.
+    pub fn rename_profile(&mut self, profile_id: &str, new_name: &str) -> Result<String, String> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err("Tên hồ sơ không được để trống.".to_string());
+        }
+        let Some(prof) = self.profiles.iter_mut().find(|p| p.id == profile_id) else {
+            return Err("Không tìm thấy hồ sơ cần đổi tên.".to_string());
+        };
+        prof.name = trimmed.to_string();
+        Ok(prof.name.clone())
     }
 
     pub fn load_from_path(path: &Path) -> Self {
@@ -570,16 +674,24 @@ impl PersistentStore {
 
         match read_res {
             Ok(raw) => {
-                if let Ok(mut parsed) = serde_json::from_str::<Self>(&raw)
-                    && !parsed.profiles.is_empty()
-                {
+                // Preserve global settings (`ui_theme`, `typing_stats`, etc.) even if `profiles: []`!
+                if let Ok(mut parsed) = serde_json::from_str::<Self>(&raw) {
                     parsed.sanitize_and_deduplicate();
                     return parsed;
                 }
                 let ts = chrono::Local::now().timestamp();
                 let backup_name = format!("minkey_profiles.corrupt.{ts}.bak");
                 let backup_path = path.with_file_name(backup_name);
-                let _ = fs::copy(path, backup_path);
+                if let Err(e) = fs::copy(path, &backup_path) {
+                    diagnostics::log_line(
+                        "WARN",
+                        &format!(
+                            "Failed to back up corrupt config '{}' -> '{}': {e}",
+                            path.display(),
+                            backup_path.display()
+                        ),
+                    );
+                }
                 let store = Self::default();
                 let _ = store.save_to_path(path);
                 store
@@ -685,14 +797,18 @@ mod tests {
                 {
                     "id": "custom_1",
                     "name": "Hồ sơ cũ",
-                    "engine": { "input_method": "vni" }
+                    "engine": { "input_method": "vni" },
+                    "ai": { "hotkey_label": "legacy ignored field" }
                 }
             ]
         }"#;
         fs::write(&partial_path, partial_json).unwrap();
         let loaded = PersistentStore::load_from_path(&partial_path);
         assert_eq!(loaded.active_profile_id, "custom_1");
-        assert_eq!(loaded.active_profile().engine.input_method, InputMethod::Vni);
+        assert_eq!(
+            loaded.active_profile().engine.input_method,
+            InputMethod::Vni
+        );
         assert!(loaded.active_profile().engine.smart_english_restore);
         assert!(loaded.start_minimized_to_tray);
         assert!(loaded.auto_elevate_admin);
@@ -731,7 +847,10 @@ mod tests {
             assert_eq!(resolve_theme_mode(id, false), mode);
         }
         assert_eq!(resolve_theme_mode("system", false), ThemeMode::VisionGlass);
-        assert_eq!(resolve_theme_mode("system", true), ThemeMode::VisionGlassLight);
+        assert_eq!(
+            resolve_theme_mode("system", true),
+            ThemeMode::VisionGlassLight
+        );
 
         let corrupt_path = tmp_dir.join("corrupt.json");
         fs::write(&corrupt_path, "{ invalid json !!!").unwrap();
@@ -761,6 +880,7 @@ mod tests {
         let dup_loaded = PersistentStore::load_from_path(&dup_path);
         assert_eq!(dup_loaded.ui_theme, "system");
         assert_eq!(dup_loaded.performance_mode, "lite");
+        assert!(!dup_loaded.eco_ram_mode);
         assert_eq!(dup_loaded.profiles.len(), 2);
         assert_ne!(dup_loaded.profiles[0].id, dup_loaded.profiles[1].id);
 
@@ -774,6 +894,91 @@ mod tests {
         ai.switch_provider("ollama".to_string(), "qwen2.5:7b", "http://localhost:11434");
         assert_eq!(ai.model, "llama3.2:3b");
         assert_eq!(ai.endpoint_url, "http://127.0.0.1:11434");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_v073_empty_profiles_preserves_globals_and_eco_ram_clear() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("minkey_cfg_empty_prof_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let p = tmp_dir.join("empty_profiles.json");
+        let json = r#"{
+            "ui_theme": "obsidian_aurora",
+            "ui_accent": "violet",
+            "ui_lang_vi": false,
+            "eco_ram_mode": true,
+            "performance_mode": "quality",
+            "typing_stats": { "vietnamese_words": 420 },
+            "profiles": []
+        }"#;
+        fs::write(&p, json).unwrap();
+        let loaded = PersistentStore::load_from_path(&p);
+        assert_eq!(loaded.ui_theme, "obsidian_aurora");
+        assert_eq!(loaded.ui_accent, "violet");
+        assert!(!loaded.ui_lang_vi);
+        assert_eq!(loaded.typing_stats.vietnamese_words, 420);
+        // `eco_ram_mode` cleared unconditionally even when performance_mode was `"quality"`!
+        assert_eq!(loaded.performance_mode, "quality");
+        assert!(!loaded.eco_ram_mode);
+        assert!(!loaded.profiles.is_empty());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_v073_portable_atomic_toggle_remembered_modes_and_single_profile_merge() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "minkey_cfg_portable_merge_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let port_dir = tmp_dir.join("portable");
+        let appdata_dir = tmp_dir.join("appdata");
+        fs::create_dir_all(&port_dir).unwrap();
+        fs::create_dir_all(&appdata_dir).unwrap();
+
+        let mut store = PersistentStore {
+            ui_accent: "emerald".to_string(),
+            ..PersistentStore::default()
+        };
+        for i in 0..250 {
+            store
+                .remembered_app_modes
+                .insert(format!("APP_{i:03}.EXE"), i % 2 == 0);
+        }
+        store.sanitize_and_deduplicate();
+        assert_eq!(store.remembered_app_modes.len(), MAX_REMEMBERED_APP_MODES);
+        assert!(store.remembered_app_modes.contains_key("app_000.exe"));
+
+        let appdata_cfg = appdata_dir.join("minkey_profiles.json");
+        let local_path =
+            set_portable_local_config_mode_in(&port_dir, &appdata_cfg, true, &store).unwrap();
+        assert!(local_path.exists());
+        assert!(port_dir.join("minkey.portable").exists());
+
+        let back_path =
+            set_portable_local_config_mode_in(&port_dir, &appdata_cfg, false, &store).unwrap();
+        assert_eq!(back_path, appdata_cfg);
+        assert!(appdata_cfg.exists());
+        assert!(!port_dir.join("minkey.portable").exists());
+        assert!(!local_path.exists());
+
+        // Single-profile export & merge must not overwrite globals or existing profiles
+        let exported = store.export_single_profile("coding").unwrap();
+        let bundle: SingleProfileBundle = serde_json::from_str(&exported).unwrap();
+        assert_eq!(bundle.profile.id, "coding");
+        let before_count = store.profiles.len();
+        let new_id = store.merge_imported_profile(bundle.profile);
+        assert_eq!(store.profiles.len(), before_count + 1);
+        assert_ne!(new_id, "coding");
+        assert_eq!(store.ui_accent, "emerald");
+
+        // Rename profile validation
+        assert!(store.rename_profile(&new_id, "   ").is_err());
+        let renamed = store.rename_profile(&new_id, "  Văn phòng Pro  ").unwrap();
+        assert_eq!(renamed, "Văn phòng Pro");
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

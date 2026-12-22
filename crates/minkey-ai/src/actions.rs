@@ -17,25 +17,33 @@ pub enum AiQuickAction {
 }
 
 fn escape_closing_user_text_tag_case_insensitive(text: &str) -> String {
-    const NEEDLE: &[u8] = b"</user_text>";
+    const TAG_NAME: &[u8] = b"user_text";
     let bytes = text.as_bytes();
-    if bytes.len() < NEEDLE.len() {
+    if bytes.len() < 2 + TAG_NAME.len() + 1 {
         return text.to_string();
     }
     let mut out = String::with_capacity(text.len() + 8);
     let mut i = 0usize;
     while i < bytes.len() {
-        if i + NEEDLE.len() <= bytes.len()
-            && bytes[i..i + NEEDLE.len()].eq_ignore_ascii_case(NEEDLE)
+        if i + 2 + TAG_NAME.len() < bytes.len()
+            && bytes[i] == b'<'
+            && bytes[i + 1] == b'/'
+            && bytes[i + 2..i + 2 + TAG_NAME.len()].eq_ignore_ascii_case(TAG_NAME)
         {
-            out.push_str("<\\/");
-            out.push_str(&text[i + 2..i + NEEDLE.len()]);
-            i += NEEDLE.len();
-        } else {
-            let ch = text[i..].chars().next().unwrap_or('\0');
-            out.push(ch);
-            i += ch.len_utf8();
+            let mut j = i + 2 + TAG_NAME.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'>' {
+                out.push_str("<\\/");
+                out.push_str(&text[i + 2..=j]);
+                i = j + 1;
+                continue;
+            }
         }
+        let ch = text[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
@@ -79,19 +87,27 @@ Preserve line breaks and punctuation style unless fixing grammar.";
             ),
             wrap_untrusted_text(text),
         ),
-        AiQuickAction::Custom { instruction } => (
-            format!(
-                "{BASE_GUARD} Apply the user's exact instruction to the provided text inside <user_text> and return ONLY the resulting text."
-            ),
+        AiQuickAction::Custom { instruction } => {
             if text.trim().is_empty() {
-                instruction.trim().to_string()
-            } else {
-                format!(
-                    "Instruction: {}\n\n{}",
-                    instruction.trim(),
-                    wrap_untrusted_text(text)
+                (
+                    "You are MinKey AI, an ultra-fast inline Vietnamese & English writing engine. \
+Follow the user's instruction directly and return ONLY the resulting text itself. \
+Do NOT add quotes, XML tags, markdown code fences, explanations, or preamble."
+                        .to_string(),
+                    instruction.trim().to_string(),
                 )
-            },
-        ),
+            } else {
+                (
+                    format!(
+                        "{BASE_GUARD} Apply the user's exact instruction to the provided text inside <user_text> and return ONLY the resulting text."
+                    ),
+                    format!(
+                        "Instruction: {}\n\n{}",
+                        instruction.trim(),
+                        wrap_untrusted_text(text)
+                    ),
+                )
+            }
+        }
     }
 }

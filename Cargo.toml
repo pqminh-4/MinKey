@@ -10,8 +10,11 @@ members = [
 [workspace.package]
 version = "0.7.2"
 edition = "2024"
+rust-version = "1.88"
 license = "MIT"
 authors = ["Quốc Minh"]
+repository = "https://github.com/pqminh-4/MinKey"
+homepage = "https://github.com/pqminh-4/MinKey"
 
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }
@@ -19,6 +22,17 @@ serde_json = "1.0"
 thiserror = "2.0"
 unicode-normalization = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+tokio = "1"
+reqwest = { version = "0.12", default-features = false }
+url = "2.5"
+windows = "0.58"
+iced = { version = "0.14.0", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
 
 [patch.crates-io]
 iced_wgpu = { path = "vendor/mindesign/crates/iced_wgpu" }

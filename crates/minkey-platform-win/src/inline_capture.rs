@@ -16,7 +16,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::app_watcher::{query_caret_or_cursor_point, query_foreground_app};
 use crate::clipboard::{
     clear_clipboard, clipboard_sequence_number, has_irreplaceable_clipboard_content,
-    is_clipboard_excluded_from_monitoring, read_clipboard_text, write_clipboard_text_transient,
+    is_clipboard_excluded_from_monitoring, read_clipboard_text, write_clipboard_text_restored,
+    write_clipboard_text_transient,
 };
 use crate::injector::{MINKEY_EXTRA_INFO, inject_unicode_text_direct};
 
@@ -104,7 +105,7 @@ pub fn capture_inline_selection() -> CapturedSelection {
 
     // Brief yield so physical hotkey modifiers settle cleanly
     thread::sleep(Duration::from_millis(35));
-    send_ctrl_chord(VK_C);
+    let _ = send_ctrl_chord(VK_C);
 
     let mut captured = String::new();
     for _ in 0..14 {
@@ -118,9 +119,9 @@ pub fn capture_inline_selection() -> CapturedSelection {
         }
     }
 
-    // Immediately restore previous Clipboard content without polluting `Win+V` history
+    // Immediately restore previous Clipboard content quietly without poisoning future captures/snippets!
     if let Some(prev) = previous_clip {
-        let _ = write_clipboard_text_transient(&prev);
+        let _ = write_clipboard_text_restored(&prev);
     } else {
         let _ = clear_clipboard();
     }
@@ -153,8 +154,8 @@ pub fn commit_inline_replacement(target_hwnd: isize, replacement: &str) -> bool 
     // by using direct Unicode `SendInput` instead of touching the clipboard!
     let had_irreplaceable =
         has_irreplaceable_clipboard_content() || is_clipboard_excluded_from_monitoring();
-    let target_is_terminal = query_foreground_app()
-        .is_some_and(|f| is_terminal_executable(&f.exe_name));
+    let target_is_terminal =
+        query_foreground_app().is_some_and(|f| is_terminal_executable(&f.exe_name));
 
     if had_irreplaceable || (target_is_terminal && replacement.chars().count() <= 4096) {
         thread::sleep(Duration::from_millis(45));
@@ -165,31 +166,37 @@ pub fn commit_inline_replacement(target_hwnd: isize, replacement: &str) -> bool 
     if !write_clipboard_text_transient(replacement) {
         return false;
     }
+    let seq_after_write = clipboard_sequence_number();
 
     thread::sleep(Duration::from_millis(55));
     // Re-verify foreground window immediately before sending `Ctrl+V`
     if target_hwnd != 0 {
         let fg = unsafe { GetForegroundWindow() };
         if fg.0 as isize != target_hwnd {
-            if let Some(prev) = previous_clip {
-                let _ = write_clipboard_text_transient(&prev);
-            } else {
-                let _ = clear_clipboard();
+            if clipboard_sequence_number() == seq_after_write {
+                if let Some(prev) = previous_clip {
+                    let _ = write_clipboard_text_restored(&prev);
+                } else {
+                    let _ = clear_clipboard();
+                }
             }
             return false;
         }
     }
 
-    send_ctrl_chord(VK_V);
+    let pasted_ok = send_ctrl_chord(VK_V);
 
-    // Allow slow Electron / Chrome / Office targets enough time (280ms) to consume `Ctrl + V` before restoring!
+    // Allow slow Electron / Chrome / Office targets enough time (280ms) to consume `Ctrl + V` before restoring,
+    // and verify the user didn't copy something new in the meantime before overwriting!
     thread::sleep(Duration::from_millis(280));
-    if let Some(prev) = previous_clip {
-        let _ = write_clipboard_text_transient(&prev);
-    } else {
-        let _ = clear_clipboard();
+    if clipboard_sequence_number() == seq_after_write {
+        if let Some(prev) = previous_clip {
+            let _ = write_clipboard_text_restored(&prev);
+        } else {
+            let _ = clear_clipboard();
+        }
     }
-    true
+    pasted_ok
 }
 
 /// Restores focus cleanly back to `target_hwnd` (e.g. when dismissing AI Bar with Escape).
@@ -221,8 +228,10 @@ fn refocus_window_verified(target_hwnd: isize) -> bool {
 }
 
 /// Emits a clean `Ctrl + <vk>` chord via `SendInput`, releasing any held modifiers with proper extended flags.
-fn send_ctrl_chord(vk: VIRTUAL_KEY) {
+/// Returns `true` if all input events were accepted by Windows (detects UIPI blocks).
+fn send_ctrl_chord(vk: VIRTUAL_KEY) -> bool {
     let mut inputs: Vec<INPUT> = Vec::with_capacity(14);
+    let lctrl_already_down = unsafe { GetAsyncKeyState(i32::from(VK_LCONTROL.0)) < 0 };
 
     unsafe {
         for (modifier, extended) in [
@@ -245,14 +254,17 @@ fn send_ctrl_chord(vk: VIRTUAL_KEY) {
         }
     }
 
-    push_key(&mut inputs, VK_LCONTROL, KEYBD_EVENT_FLAGS(0));
+    if !lctrl_already_down {
+        push_key(&mut inputs, VK_LCONTROL, KEYBD_EVENT_FLAGS(0));
+    }
     push_key(&mut inputs, vk, KEYBD_EVENT_FLAGS(0));
     push_key(&mut inputs, vk, KEYEVENTF_KEYUP);
-    push_key(&mut inputs, VK_LCONTROL, KEYEVENTF_KEYUP);
-
-    unsafe {
-        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    if !lctrl_already_down {
+        push_key(&mut inputs, VK_LCONTROL, KEYEVENTF_KEYUP);
     }
+
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    sent as usize == inputs.len()
 }
 
 fn push_key(inputs: &mut Vec<INPUT>, vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) {

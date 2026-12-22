@@ -64,7 +64,10 @@ pub fn validate_in_progress(
     }
 
     // 2. Validate initial consonant or consonant cluster
-    let initial_str: String = initial_slice.iter().map(|l| l.toneless_lower_char()).collect();
+    let initial_str: String = initial_slice
+        .iter()
+        .map(|l| l.toneless_lower_char())
+        .collect();
     if !is_valid_initial(&initial_str, allow_foreign_consonants) {
         return ValidationStatus::Invalid("invalid_initial_consonant");
     }
@@ -122,15 +125,18 @@ pub fn validate_in_progress(
 
     // 3. Validate vowel cluster (prefix-tolerant so late modifiers like `tieng`+`e` work)
     if !vowel_slice.is_empty() {
-        let vowel_str: String = vowel_slice.iter().map(|l| l.toneless_lower_char()).collect();
-        if !is_valid_vowel_cluster_in_progress(&vowel_str) {
+        let vowel_str: String = vowel_slice
+            .iter()
+            .map(|l| l.toneless_lower_char())
+            .collect();
+        if !is_valid_vowel_cluster_in_progress(&initial_str, &vowel_str) {
             return ValidationStatus::Invalid("invalid_vowel_cluster");
         }
 
         // 4. Validate coda consonants and vowel+coda compatibility
         if !coda_slice.is_empty() {
             let coda_str: String = coda_slice.iter().map(|l| l.toneless_lower_char()).collect();
-            if !is_valid_coda_in_progress(&coda_str) {
+            if !is_valid_coda(&coda_str) {
                 return ValidationStatus::Invalid("invalid_coda_consonant");
             }
 
@@ -140,8 +146,7 @@ pub fn validate_in_progress(
 
             // Stop codas (`c, ch, p, t`) can NEVER carry Huyền, Hỏi, or Ngã tones
             // (immediately catches `text`, `next`, `left`, `soft`, `shift`, `part`, `sort`, `port`, `short`)
-            if is_stop_coda(&coda_str)
-                && matches!(active_tone, Tone::Huyen | Tone::Hoi | Tone::Nga)
+            if is_stop_coda(&coda_str) && matches!(active_tone, Tone::Huyen | Tone::Hoi | Tone::Nga)
             {
                 return ValidationStatus::Invalid("stop_coda_invalid_tone");
             }
@@ -213,18 +218,24 @@ pub fn validate_complete_word(
         return ValidationStatus::Invalid("bare_w_english_word");
     }
 
-    let initial_str: String = initial_slice.iter().map(|l| l.toneless_lower_char()).collect();
+    let initial_str: String = initial_slice
+        .iter()
+        .map(|l| l.toneless_lower_char())
+        .collect();
     // Bare `q` + `u` without a following vowel (e.g., `qus` -> `qú`) is not a valid Vietnamese syllable.
     if initial_str == "q" {
         return ValidationStatus::Invalid("incomplete_qu_digraph");
     }
 
-    let vowel_str: String = vowel_slice.iter().map(|l| l.toneless_lower_char()).collect();
+    let vowel_str: String = vowel_slice
+        .iter()
+        .map(|l| l.toneless_lower_char())
+        .collect();
     let coda_str: String = coda_slice.iter().map(|l| l.toneless_lower_char()).collect();
 
     // Complete coda check (`c` and `n` are valid, `ch`, `ng`, `nh`, `m`, `p`, `t` are valid)
     if !coda_str.is_empty() {
-        if !is_valid_complete_coda(&coda_str) {
+        if !is_valid_coda(&coda_str) {
             return ValidationStatus::Invalid("incomplete_coda");
         }
         if !can_vowel_take_coda_complete(&initial_str, &vowel_str, &coda_str) {
@@ -233,7 +244,7 @@ pub fn validate_complete_word(
     }
 
     // Complete vowel nucleus check (rejects unfinished transient pairs like bare `ie`, `ue`, `eu`, `uo`)
-    if !is_valid_complete_vowel_cluster(&vowel_str, !coda_str.is_empty()) {
+    if !is_valid_complete_vowel_cluster(&initial_str, &vowel_str, !coda_str.is_empty()) {
         return ValidationStatus::Invalid("incomplete_or_invalid_vowel_nucleus");
     }
 
@@ -269,7 +280,10 @@ fn is_valid_initial(initial: &str, allow_foreign: bool) -> bool {
     }
 }
 
-fn is_valid_vowel_cluster_in_progress(v: &str) -> bool {
+fn is_valid_vowel_cluster_in_progress(initial_str: &str, v: &str) -> bool {
+    if initial_str == "qu" && v == "yu" {
+        return true; // `quỵu` (`qu` + `yu` -> `quyu`)
+    }
     matches!(
         v,
         // Single vowels
@@ -295,45 +309,93 @@ fn is_valid_vowel_cluster_in_progress(v: &str) -> bool {
     )
 }
 
-fn is_valid_complete_vowel_cluster(v: &str, has_coda: bool) -> bool {
+fn is_valid_complete_vowel_cluster(initial_str: &str, v: &str, has_coda: bool) -> bool {
     if has_coda {
         // Closed syllables: only vowels capable of taking a final consonant
         matches!(
             v,
-            "a" | "ă" | "â" | "e" | "ê" | "i" | "o" | "ô" | "ơ" | "u" | "ư" | "y"
-            | "iê" | "yê"
-            | "oa" | "oă" | "oe" | "oo"
-            | "uâ" | "uê" | "uô" | "uy"
-            | "ươ"
-            | "uyê"
+            "a" | "ă"
+                | "â"
+                | "e"
+                | "ê"
+                | "i"
+                | "o"
+                | "ô"
+                | "ơ"
+                | "u"
+                | "ư"
+                | "y"
+                | "iê"
+                | "yê"
+                | "oa"
+                | "oă"
+                | "oe"
+                | "oo"
+                | "uâ"
+                | "uê"
+                | "uô"
+                | "uy"
+                | "ươ"
+                | "uyê"
         )
     } else {
+        if initial_str == "qu" && v == "yu" {
+            return true; // `quỵu`
+        }
         // Open syllables (including semi-vowel codas inside vowel_str)
         matches!(
             v,
-            "a" | "ă" | "â" | "e" | "ê" | "i" | "o" | "ô" | "ơ" | "u" | "ư" | "y"
-            | "ai" | "ao" | "au" | "ay"
-            | "âu" | "ây"
-            | "eo" | "êu"
-            | "ia" | "iu"
-            | "oa" | "oe" | "oi"
-            | "ôi" | "ơi"
-            | "ua" | "uê" | "ui" | "uơ" | "uy"
-            | "ưa" | "ưi" | "ưu"
-            | "iêu" | "yêu"
-            | "oai" | "oay" | "oao" | "oeo"
-            | "uây"
-            | "uôi" | "ươi" | "ươu"
-            | "uya" | "uyu"
+            "a" | "ă"
+                | "â"
+                | "e"
+                | "ê"
+                | "i"
+                | "o"
+                | "ô"
+                | "ơ"
+                | "u"
+                | "ư"
+                | "y"
+                | "ai"
+                | "ao"
+                | "au"
+                | "ay"
+                | "âu"
+                | "ây"
+                | "eo"
+                | "êu"
+                | "ia"
+                | "iu"
+                | "oa"
+                | "oe"
+                | "oi"
+                | "ôi"
+                | "ơi"
+                | "ua"
+                | "uê"
+                | "ui"
+                | "uơ"
+                | "uy"
+                | "ưa"
+                | "ưi"
+                | "ưu"
+                | "iêu"
+                | "yêu"
+                | "oai"
+                | "oay"
+                | "oao"
+                | "oeo"
+                | "uây"
+                | "uôi"
+                | "ươi"
+                | "ươu"
+                | "uya"
+                | "uyu"
         )
     }
 }
 
-fn is_valid_coda_in_progress(coda: &str) -> bool {
-    matches!(coda, "c" | "ch" | "m" | "n" | "ng" | "nh" | "p" | "t")
-}
-
-fn is_valid_complete_coda(coda: &str) -> bool {
+fn is_valid_coda(coda: &str) -> bool {
     matches!(coda, "c" | "ch" | "m" | "n" | "ng" | "nh" | "p" | "t")
 }
 
@@ -343,11 +405,11 @@ fn is_stop_coda(coda: &str) -> bool {
 
 fn can_vowel_take_coda_in_progress(initial_str: &str, vowel_str: &str, coda_str: &str) -> bool {
     // Any diphthong/triphthong already ending in semi-vowel `i, y, u, o` (except `uy` and `oo`)
-    // or open `ia`, `ưa` can NEVER take a consonant coda!
+    // or open `ia`, `ưa`, `yu` (`quỵu`) can NEVER take a consonant coda!
     match vowel_str {
         "ai" | "ao" | "au" | "ay" | "âu" | "ây" | "eo" | "eu" | "êu" | "ia" | "iu" | "oi"
-        | "ôi" | "ơi" | "ui" | "ưi" | "ưa" | "ưu" | "ieu" | "iêu" | "yeu" | "yêu" | "oai"
-        | "oay" | "oao" | "oeo" | "uay" | "uây" | "uoi" | "uôi" | "uơi" | "ươi" | "uou"
+        | "ôi" | "ơi" | "ui" | "ưi" | "ưa" | "ưu" | "yu" | "ieu" | "iêu" | "yeu" | "yêu"
+        | "oai" | "oay" | "oao" | "oeo" | "uay" | "uây" | "uoi" | "uôi" | "uơi" | "ươi" | "uou"
         | "ưou" | "ươu" | "uya" | "uyu" => return false,
         "oo" => return matches!(coda_str, "c" | "n" | "ng"),
         _ => {}
@@ -356,10 +418,9 @@ fn can_vowel_take_coda_in_progress(initial_str: &str, vowel_str: &str, coda_str:
     // `gi` + `ê` represents the diphthong `iê` (`giếng`, `giềng`, `giếc`), so `ng` / `c` ARE valid!
     let is_gi_ie = initial_str == "gi" && vowel_str == "ê";
 
-    // Velar `ng` cannot follow front/palatal vowels `i, y, ê, uy, ơ, oe, uê` (catches `things`, `rings`, `kings`)
-    if !is_gi_ie
-        && coda_str == "ng"
-        && matches!(vowel_str, "i" | "y" | "ê" | "uy" | "ơ" | "oe" | "uê")
+    // Velar `ng` cannot follow front/palatal vowels `i, y, ê, uy, ơ, uê` (catches `things`, `rings`, `kings`;
+    // `e`/`oe` allowed for `xèng`, `kẻng`, `loẻng xoẻng`, `khoẻng`)
+    if !is_gi_ie && coda_str == "ng" && matches!(vowel_str, "i" | "y" | "ê" | "uy" | "ơ" | "uê")
     {
         return false;
     }
@@ -367,7 +428,10 @@ fn can_vowel_take_coda_in_progress(initial_str: &str, vowel_str: &str, coda_str:
     // Palatal `ch` / `nh` can only follow `a, ê, i, y, oa, uê, uy` (plus transient `e`/`oe` in-progress
     // so free-tone typing like `benhej` -> `bệnh` and `cheches` -> `chếch` still succeeds!)
     if matches!(coda_str, "ch" | "nh")
-        && !matches!(vowel_str, "a" | "e" | "ê" | "i" | "y" | "oa" | "oe" | "uê" | "uy")
+        && !matches!(
+            vowel_str,
+            "a" | "e" | "ê" | "i" | "y" | "oa" | "oe" | "uê" | "uy"
+        )
     {
         return false;
     }
@@ -381,11 +445,9 @@ fn can_vowel_take_coda_complete(initial_str: &str, vowel_str: &str, coda_str: &s
     }
     let is_gi_ie = initial_str == "gi" && vowel_str == "ê";
     // Complete syllable restrictions:
-    // - `c` cannot close front vowels `i, y, ê, uy, oe, uê` (Vietnamese uses `ch`: catches `pics`, `mics`, `tics`)
-    if !is_gi_ie
-        && coda_str == "c"
-        && matches!(vowel_str, "i" | "y" | "ê" | "uy" | "oe" | "uê")
-    {
+    // - `c` cannot close front vowels `i, y, ê, uy, uê` (Vietnamese uses `ch`: catches `pics`, `mics`, `tics`;
+    //   `e`/`oe` allowed for `éc`, `séc`, `oéc`, `toéc`, `choéc`)
+    if !is_gi_ie && coda_str == "c" && matches!(vowel_str, "i" | "y" | "ê" | "uy" | "uê") {
         return false;
     }
     // - `ch` / `nh` cannot close plain `e` / `oe` once complete (Vietnamese uses `êch`/`ênh`: catches `techs`)

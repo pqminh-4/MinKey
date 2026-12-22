@@ -1,0 +1,18 @@
+# Normalize line endings across platforms
+* text=auto eol=lf
+
+# Windows scripts and NSIS installer files
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.nsi text eol=crlf
+*.nsh text eol=crlf
+
+# Binary files
+*.png binary
+*.ico binary
+*.bmp binary
+*.ttf binary
+*.exe binary
+*.msi binary
+*.sig binary

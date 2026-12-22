@@ -1,11 +1,11 @@
 """
 MinKey Brand Asset Pipeline (by Quốc Minh)
 ------------------------------------------
-Generates:
-  1. `packaging/icons/app-icon-master.png` (1024x1024 RGBA Squircle with soft shadow)
-  2. `packaging/icons/icon.ico` (7 crisp RGBA layers: 16, 24, 32, 48, 64, 128, 256 px)
-  3. Standard PNG sizes (`32x32.png`, `128x128.png`, `128x128@2x.png`, `icon.png`)
-  4. NSIS 24-bit BMP branding (`installer-sidebar.bmp` 164x314, `installer-header.bmp` 150x57)
+Generates ONLY the 4 assets actively consumed by the native Rust app & NSIS installer:
+  1. `packaging/icons/icon.ico` (7 crisp RGBA layers: 16, 24, 32, 48, 64, 128, 256 px)
+  2. `packaging/icons/32x32.png` (embedded Iced window icon)
+  3. `packaging/icons/installer-sidebar.bmp` (164x314 24-bit RGB BMP)
+  4. `packaging/icons/installer-header.bmp` (150x57 24-bit RGB BMP)
 """
 
 import re
@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SRC_MASTER = ROOT / "scripts" / "minkey-master-source.png"
 ICONS_DIR = ROOT / "packaging" / "icons"
 CARGO_TOML = ROOT / "Cargo.toml"
+BUNDLED_FONTS_DIR = ROOT / "vendor" / "mindesign" / "assets" / "fonts"
 
 
 def read_app_version() -> str:
@@ -52,8 +53,19 @@ def build_squircle_mask(size: int, pad_ratio: float = 0.055, exponent: float = 4
     return mask.resize((size, size), Image.Resampling.LANCZOS)
 
 
+def source_has_transparent_corners(im: Image.Image) -> bool:
+    """Detects whether the master artwork already ships as a transparent squircle icon."""
+    w, h = im.size
+    corners = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)]
+    return all(im.getpixel(pt)[3] < 16 for pt in corners)
+
+
 def render_master_squircle(src_path: Path, size: int = 1024) -> Image.Image:
     im = Image.open(src_path).convert("RGBA")
+    if source_has_transparent_corners(im):
+        # Source already carries its own transparent squircle bezel & shadow — preserve intact.
+        return im.resize((size, size), Image.Resampling.LANCZOS)
+
     pad = int(round(size * 0.055))
     inner = size - 2 * pad
     mask = build_squircle_mask(size, pad_ratio=0.055, exponent=4.6)
@@ -72,17 +84,50 @@ def render_master_squircle(src_path: Path, size: int = 1024) -> Image.Image:
     return out
 
 
+def sharpen_rgba_premultiplied(frame: Image.Image) -> Image.Image:
+    """Applies small-size UnsharpMask in premultiplied RGB space to eliminate dark alpha-edge halos."""
+    w, h = frame.size
+    src = frame.convert("RGBA")
+    src_px = src.load()
+    premul = Image.new("RGB", (w, h))
+    premul_px = premul.load()
+    for y in range(h):
+        for x in range(w):
+            r, g, b, a = src_px[x, y]
+            premul_px[x, y] = (
+                (r * a + 127) // 255,
+                (g * a + 127) // 255,
+                (b * a + 127) // 255,
+            )
+
+    sharp_premul = premul.filter(ImageFilter.UnsharpMask(radius=0.7, percent=85, threshold=2))
+    sp_px = sharp_premul.load()
+    out = Image.new("RGBA", (w, h))
+    out_px = out.load()
+    for y in range(h):
+        for x in range(w):
+            _, _, _, a = src_px[x, y]
+            if a == 0:
+                out_px[x, y] = (0, 0, 0, 0)
+            else:
+                pr, pg, pb = sp_px[x, y]
+                out_px[x, y] = (
+                    min(255, max(0, (pr * 255 + a // 2) // a)),
+                    min(255, max(0, (pg * 255 + a // 2) // a)),
+                    min(255, max(0, (pb * 255 + a // 2) // a)),
+                    a,
+                )
+    return out
+
+
 def save_multi_size_ico(master: Image.Image, ico_path: Path) -> None:
-    """Writes a standard 7-size 32-bit RGBA PNG-in-ICO (16, 24, 32, 48, 64, 128, 256) with small-size sharpening."""
+    """Writes a standard 7-size 32-bit RGBA PNG-in-ICO (16, 24, 32, 48, 64, 128, 256) with halo-free sharpening."""
     sizes = [16, 24, 32, 48, 64, 128, 256]
     png_blobs: list[tuple[int, bytes]] = []
     for s in sizes:
         frame = master.resize((s, s), Image.Resampling.LANCZOS)
         if s <= 32:
-            rgb = frame.convert("RGB").filter(ImageFilter.UnsharpMask(radius=0.7, percent=85, threshold=2))
-            r, g, b = rgb.split()
-            _, _, _, a = frame.split()
-            frame = Image.merge("RGBA", (r, g, b, a))
+            frame = sharpen_rgba_premultiplied(frame)
         buf = BytesIO()
         frame.save(buf, format="PNG", optimize=True)
         png_blobs.append((s, buf.getvalue()))
@@ -102,12 +147,17 @@ def save_multi_size_ico(master: Image.Image, ico_path: Path) -> None:
 def load_font(bold: bool, size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     candidates = (
         [
+            str(BUNDLED_FONTS_DIR / "BeVietnamPro-Bold.ttf"),
+            str(BUNDLED_FONTS_DIR / "BeVietnamPro-SemiBold.ttf"),
+            str(BUNDLED_FONTS_DIR / "Inter-Bold.ttf"),
             r"C:\Windows\Fonts\segoeuib.ttf",
             r"C:\Windows\Fonts\arialbd.ttf",
             r"C:\Windows\Fonts\SegUIVar.ttf",
         ]
         if bold
         else [
+            str(BUNDLED_FONTS_DIR / "BeVietnamPro-Regular.ttf"),
+            str(BUNDLED_FONTS_DIR / "Inter-Regular.ttf"),
             r"C:\Windows\Fonts\segoeui.ttf",
             r"C:\Windows\Fonts\arial.ttf",
         ]
@@ -186,15 +236,12 @@ def main() -> None:
     app_version = read_app_version()
 
     master = render_master_squircle(SRC_MASTER, size=1024)
-    master.save(ICONS_DIR / "app-icon-master.png", format="PNG", optimize=True)
-    master.resize((512, 512), Image.Resampling.LANCZOS).save(ICONS_DIR / "icon.png", format="PNG", optimize=True)
-    master.resize((256, 256), Image.Resampling.LANCZOS).save(ICONS_DIR / "128x128@2x.png", format="PNG", optimize=True)
-    master.resize((128, 128), Image.Resampling.LANCZOS).save(ICONS_DIR / "128x128.png", format="PNG", optimize=True)
-    master.resize((32, 32), Image.Resampling.LANCZOS).save(ICONS_DIR / "32x32.png", format="PNG", optimize=True)
+    icon_32 = sharpen_rgba_premultiplied(master.resize((32, 32), Image.Resampling.LANCZOS))
+    icon_32.save(ICONS_DIR / "32x32.png", format="PNG", optimize=True)
 
     save_multi_size_ico(master, ICONS_DIR / "icon.ico")
     generate_installer_bmps(master, app_version)
-    print(f"Generated all MinKey v{app_version} native icon & NSIS installer assets in {ICONS_DIR}!")
+    print(f"Generated MinKey v{app_version} runtime icon & NSIS installer assets in {ICONS_DIR}!")
 
 
 if __name__ == "__main__":

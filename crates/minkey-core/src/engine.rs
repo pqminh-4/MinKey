@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::chars::{BaseVowel, Tone, VnLetter, VowelMod};
+use crate::chars::{BaseVowel, Tone, VnLetter, VowelMod, strip_diacritics};
 use crate::config::{EngineConfig, InputMethod};
 use crate::encodings::encode_utf8_to_charset;
 use crate::input_methods::{KeyIntent, classify_key, is_word_key};
@@ -31,8 +31,6 @@ pub struct ProcessResult {
     pub action: KeyAction,
     /// Current surface string of the active word buffer (UTF-8).
     pub word_surface: String,
-    /// Raw unmodified keystrokes typed in the current word.
-    pub raw_surface: String,
     /// Morphological breakdown of the active syllable (when non-empty).
     pub breakdown: Option<SyllableBreakdown>,
     /// `true` if Smart English Auto-Restore was triggered on this keystroke.
@@ -51,14 +49,23 @@ struct BoundaryBackup {
     active_tone: Tone,
     literal_locked: bool,
     double_undo_min_len: Option<usize>,
+    triple_o_escape_idx: Option<usize>,
     displayed_encoded: String,
     trailing_boundary_chars: usize,
+    prev_preceded_by_intra_token_sep: bool,
+    prev_code_token_locked: bool,
+    prev_pending_sentence_end: bool,
+    prev_expect_sentence_cap: bool,
 }
 
 #[derive(Debug, Clone)]
 struct SnippetUndoBackup {
     raw_keys: Vec<char>,
     expanded_with_boundary_encoded: String,
+    prev_preceded_by_intra_token_sep: bool,
+    prev_code_token_locked: bool,
+    prev_pending_sentence_end: bool,
+    prev_expect_sentence_cap: bool,
 }
 
 /// Stateful Vietnamese IME Engine (OS-agnostic, thread-safe when wrapped, zero heap bloat).
@@ -78,11 +85,16 @@ pub struct Engine {
     literal_locked: bool,
     /// Minimum `raw_keys.len()` where an intentional double-key undo (`ss`, `dd`, `aa`, `11`...) locked literal mode.
     double_undo_min_len: Option<usize>,
+    /// Index in `raw_keys` of the 3rd `'o'` escape key when Telex `ooo` collapsed `ô` into `oo` (`xoong`/`too`/`room`).
+    /// Omitted on Smart English Restore so `tooo ` -> `"too "` and `rooom ` -> `"room "`, while cleared on a 4th `'o'` (`coooo`).
+    triple_o_escape_idx: Option<usize>,
+    /// Set when a token exceeds `MAX_WORD_LEN` so characters 65+ pass through untouched until the next word boundary.
+    overflow_literal_locked: bool,
     /// Exact encoded string currently displayed on the target application's screen for this word.
     displayed_encoded: String,
     /// Tracks if the last inserted letter came from a bracket vowel (`[` / `]`) for double-press undo.
     last_bracket_char: Option<char>,
-    /// Tracks pending VIQR backslash escape (`\` followed by `.` / `?` / `'` / `d`...).
+    /// Tracks pending VIQR backslash escape (`\` followed by `.` / `?` / `'` / `d` / `0`...).
     viqr_escape_next: bool,
     /// Tracks if the active token was immediately preceded by an intra-token separator (`.`, `/`, `\`, `_`, `@`)
     /// after a non-empty word — prevents snippet expansion inside domains/emails/paths (`shopee.vn`, `my_ko`).
@@ -109,15 +121,21 @@ impl Default for Engine {
 
 impl Engine {
     pub fn new(config: EngineConfig) -> Self {
+        Self::with_snippets(config, SnippetStore::with_defaults())
+    }
+
+    fn with_snippets(config: EngineConfig, snippets: SnippetStore) -> Self {
         Self {
             config,
-            snippets: SnippetStore::with_defaults(),
+            snippets,
             raw_keys: Vec::with_capacity(24),
             raw_owners: Vec::with_capacity(24),
             letters: Vec::with_capacity(24),
             active_tone: Tone::Ngang,
             literal_locked: false,
             double_undo_min_len: None,
+            triple_o_escape_idx: None,
+            overflow_literal_locked: false,
             displayed_encoded: String::with_capacity(32),
             last_bracket_char: None,
             viqr_escape_next: false,
@@ -164,6 +182,7 @@ impl Engine {
     /// Clears all word state including boundary recall (called on mouse clicks, focus switches, navigation keys).
     pub fn reset(&mut self) {
         self.clear_active_word();
+        self.overflow_literal_locked = false;
         self.preceded_by_intra_token_sep = false;
         self.code_token_locked = false;
         self.pending_sentence_end = false;
@@ -181,19 +200,17 @@ impl Engine {
             return ProcessResult {
                 action: KeyAction::PassThrough,
                 word_surface: self.current_word_utf8(),
-                raw_surface: self.current_raw_string(),
                 breakdown: None,
                 restored_to_english: false,
                 expanded_snippet: None,
             };
         }
-        let raw_utf8 = self.current_raw_string();
+        let raw_utf8 = self.restored_raw_string();
         let cur_utf8 = self.current_word_utf8();
         if cur_utf8 == raw_utf8 {
             return ProcessResult {
                 action: KeyAction::PassThrough,
                 word_surface: cur_utf8,
-                raw_surface: raw_utf8,
                 breakdown: if self.letters.is_empty() {
                     None
                 } else {
@@ -205,9 +222,14 @@ impl Engine {
         }
 
         let prev_displayed = self.displayed_encoded.clone();
+        self.raw_keys = raw_utf8.chars().collect();
+        self.raw_owners = vec![None; self.raw_keys.len()];
         self.literal_locked = true;
         self.active_tone = Tone::Ngang;
         self.double_undo_min_len = Some(self.raw_keys.len());
+        self.triple_o_escape_idx = None;
+        self.viqr_escape_next = false;
+        self.last_bracket_char = None;
         let raw_encoded = encode_utf8_to_charset(&raw_utf8, self.config.charset);
         let (bs, ins) = minimal_replace(&prev_displayed, &raw_encoded);
         self.displayed_encoded = raw_encoded;
@@ -218,8 +240,7 @@ impl Engine {
                 insert_text: ins,
                 cursor_move_left: 0,
             },
-            word_surface: raw_utf8.clone(),
-            raw_surface: raw_utf8,
+            word_surface: raw_utf8,
             breakdown: None,
             restored_to_english: true,
             expanded_snippet: None,
@@ -233,10 +254,51 @@ impl Engine {
         self.active_tone = Tone::Ngang;
         self.literal_locked = false;
         self.double_undo_min_len = None;
+        self.triple_o_escape_idx = None;
         self.displayed_encoded.clear();
         self.last_bracket_char = None;
         self.viqr_escape_next = false;
         self.suppress_snippet_once = false;
+    }
+
+    /// Returns `raw_keys` formatted for English restoration, omitting the single escape `'o'`
+    /// if Telex triple-`o` (`tooo`, `rooom`, `booom`) collapsed `ô` into `oo`.
+    fn restored_raw_string(&self) -> String {
+        if let Some(skip_idx) = self.triple_o_escape_idx {
+            self.raw_keys
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &c)| (i != skip_idx).then_some(c))
+                .collect()
+        } else {
+            self.raw_keys.iter().collect()
+        }
+    }
+
+    fn is_in_progress_valid(&self, tone: Tone) -> bool {
+        let cur_raw = self.restored_raw_string();
+        let cur_surf: String = self.letters.iter().map(|l| l.to_unicode()).collect();
+        let in_vn_wl = self.matches_user_vn_word_or_prefix(&cur_raw, &cur_surf);
+        let allow_foreign = self.config.allow_foreign_consonants || in_vn_wl;
+        validate_in_progress(&self.letters, tone, allow_foreign).is_valid() || in_vn_wl
+    }
+    fn matches_user_vn_word_or_prefix(&self, raw_candidate: &str, surface_candidate: &str) -> bool {
+        if self.config.user_vietnamese_words.is_empty() {
+            return false;
+        }
+        let raw_lower = raw_candidate.to_lowercase();
+        let surf_lower = surface_candidate.to_lowercase();
+        let surf_stripped = strip_diacritics(&surf_lower);
+        self.config.user_vietnamese_words.iter().any(|w| {
+            let wt = w.trim().to_lowercase();
+            if wt.is_empty() {
+                return false;
+            }
+            let wt_stripped = strip_diacritics(&wt);
+            wt.starts_with(&raw_lower)
+                || wt.starts_with(&surf_lower)
+                || (!surf_stripped.is_empty() && wt_stripped.starts_with(&surf_stripped))
+        })
     }
 
     fn push_raw(&mut self, ch: char, owner: Option<usize>) {
@@ -271,6 +333,7 @@ impl Engine {
     /// snippet undo snapshot, or pending VIQR escape that should be cleared on focus transitions.
     pub fn has_pending_buffer(&self) -> bool {
         !self.raw_keys.is_empty()
+            || self.overflow_literal_locked
             || self.boundary_backup.is_some()
             || self.snippet_undo.is_some()
             || self.viqr_escape_next
@@ -279,6 +342,16 @@ impl Engine {
     /// Process a `Backspace` keystroke, including unlocking typos, undoing snippet expansions,
     /// and recalling words across deleted digits/spaces.
     pub fn process_backspace(&mut self) -> ProcessResult {
+        if self.overflow_literal_locked {
+            return ProcessResult {
+                action: KeyAction::PassThrough,
+                word_surface: String::new(),
+                breakdown: None,
+                restored_to_english: false,
+                expanded_snippet: None,
+            };
+        }
+
         // VIQR: Backspace immediately after pending `\` deletes ONLY the `\` without touching the preceding letter!
         if self.viqr_escape_next {
             self.viqr_escape_next = false;
@@ -294,7 +367,6 @@ impl Engine {
             return ProcessResult {
                 action: KeyAction::PassThrough,
                 word_surface,
-                raw_surface: self.current_raw_string(),
                 breakdown,
                 restored_to_english: false,
                 expanded_snippet: None,
@@ -315,14 +387,17 @@ impl Engine {
                 self.double_undo_min_len = Some(self.raw_keys.len());
                 self.suppress_snippet_once = true;
                 self.displayed_encoded = raw_encoded;
+                self.preceded_by_intra_token_sep = undo.prev_preceded_by_intra_token_sep;
+                self.code_token_locked = undo.prev_code_token_locked;
+                self.pending_sentence_end = undo.prev_pending_sentence_end;
+                self.expect_sentence_cap = undo.prev_expect_sentence_cap;
                 return ProcessResult {
                     action: KeyAction::Replace {
                         backspace_count: bs,
                         insert_text: ins,
                         cursor_move_left: 0,
                     },
-                    word_surface: raw_utf8.clone(),
-                    raw_surface: raw_utf8,
+                    word_surface: raw_utf8,
                     breakdown: None,
                     restored_to_english: false,
                     expanded_snippet: None,
@@ -339,7 +414,12 @@ impl Engine {
                     self.active_tone = backup.active_tone;
                     self.literal_locked = backup.literal_locked;
                     self.double_undo_min_len = backup.double_undo_min_len;
+                    self.triple_o_escape_idx = backup.triple_o_escape_idx;
                     self.displayed_encoded = backup.displayed_encoded;
+                    self.preceded_by_intra_token_sep = backup.prev_preceded_by_intra_token_sep;
+                    self.code_token_locked = backup.prev_code_token_locked;
+                    self.pending_sentence_end = backup.prev_pending_sentence_end;
+                    self.expect_sentence_cap = backup.prev_expect_sentence_cap;
                     let word_surface = self.current_word_utf8();
                     let breakdown = if self.literal_locked || self.letters.is_empty() {
                         None
@@ -349,7 +429,6 @@ impl Engine {
                     return ProcessResult {
                         action: KeyAction::PassThrough,
                         word_surface,
-                        raw_surface: self.current_raw_string(),
                         breakdown,
                         restored_to_english: false,
                         expanded_snippet: None,
@@ -361,7 +440,6 @@ impl Engine {
             return ProcessResult {
                 action: KeyAction::PassThrough,
                 word_surface: String::new(),
-                raw_surface: String::new(),
                 breakdown: None,
                 restored_to_english: false,
                 expanded_snippet: None,
@@ -380,7 +458,6 @@ impl Engine {
                 return ProcessResult {
                     action: KeyAction::PassThrough,
                     word_surface: String::new(),
-                    raw_surface: String::new(),
                     breakdown: None,
                     restored_to_english: false,
                     expanded_snippet: None,
@@ -390,8 +467,7 @@ impl Engine {
             self.displayed_encoded = s.clone();
             return ProcessResult {
                 action: KeyAction::PassThrough,
-                word_surface: s.clone(),
-                raw_surface: s,
+                word_surface: s,
                 breakdown: None,
                 restored_to_english: false,
                 expanded_snippet: None,
@@ -406,21 +482,23 @@ impl Engine {
                 return ProcessResult {
                     action,
                     word_surface: String::new(),
-                    raw_surface: String::new(),
                     breakdown: None,
                     restored_to_english: false,
                     expanded_snippet: None,
                 };
             }
 
-            // Stay literal only if still at or beyond an intentional double-key escape (`t-a-s-s` -> `"tas"`).
-            // Otherwise (e.g. VNI `"laf"` -> Backspace -> `"la"`, or typo `"tieenk"` -> Backspace -> `"tiên"`),
-            // replay remaining `raw_keys` to cleanly unlock Vietnamese state!
-            let keep_double_escape = match self.double_undo_min_len {
-                Some(min_len) if self.raw_keys.len() >= min_len => true,
-                _ => {
-                    self.double_undo_min_len = None;
-                    false
+            // Stay literal if inside a code/email token (`my_tieenk\b`) OR still at/beyond an intentional
+            // double-key escape (`t-a-s-s` -> `"tas"`). Otherwise replay remaining `raw_keys` to unlock Vietnamese!
+            let keep_double_escape = if self.code_token_locked {
+                true
+            } else {
+                match self.double_undo_min_len {
+                    Some(min_len) if self.raw_keys.len() >= min_len => true,
+                    _ => {
+                        self.double_undo_min_len = None;
+                        false
+                    }
                 }
             };
 
@@ -428,7 +506,7 @@ impl Engine {
                 let remaining = self.raw_keys.clone();
                 let mut replay_cfg = self.config.clone();
                 replay_cfg.snippets_enabled = false;
-                let mut replayed = Self::new(replay_cfg);
+                let mut replayed = Self::with_snippets(replay_cfg, SnippetStore::new());
                 for c in remaining {
                     let _ = replayed.process_char(c);
                 }
@@ -438,6 +516,7 @@ impl Engine {
                 self.active_tone = replayed.active_tone;
                 self.literal_locked = replayed.literal_locked;
                 self.double_undo_min_len = replayed.double_undo_min_len;
+                self.triple_o_escape_idx = replayed.triple_o_escape_idx;
             }
 
             let new_utf8 = self.current_word_utf8();
@@ -452,7 +531,6 @@ impl Engine {
             return ProcessResult {
                 action,
                 word_surface: new_utf8,
-                raw_surface: self.current_raw_string(),
                 breakdown,
                 restored_to_english: false,
                 expanded_snippet: None,
@@ -482,8 +560,8 @@ impl Engine {
             if self.raw_owners.len() == self.raw_keys.len() {
                 let mut kept_keys = Vec::with_capacity(self.raw_keys.len());
                 let mut kept_owners = Vec::with_capacity(self.raw_owners.len());
-                let prev_idx_missing_owner = removed_idx > 0
-                    && !self.raw_owners.contains(&Some(removed_idx - 1));
+                let prev_idx_missing_owner =
+                    removed_idx > 0 && !self.raw_owners.contains(&Some(removed_idx - 1));
                 // If we just popped `ơ` (`removed_idx`) from `ươ` while `letters[removed_idx - 1]`
                 // is still `ư` (horn), transfer the horn trigger (`'w'`/`'7'`/`'+'`) to `removed_idx - 1`
                 // so `raw_keys` keeps `'w'` for `"dduow\b"` -> `"đư"` (`raw = "dduw"`).
@@ -533,6 +611,11 @@ impl Engine {
                 }
                 self.raw_keys = kept_keys;
                 self.raw_owners = kept_owners;
+                if let Some(esc_idx) = self.triple_o_escape_idx
+                    && esc_idx >= self.raw_keys.len()
+                {
+                    self.triple_o_escape_idx = None;
+                }
             }
         }
 
@@ -543,7 +626,6 @@ impl Engine {
             return ProcessResult {
                 action,
                 word_surface: String::new(),
-                raw_surface: String::new(),
                 breakdown: None,
                 restored_to_english: false,
                 expanded_snippet: None,
@@ -562,7 +644,6 @@ impl Engine {
         ProcessResult {
             action,
             word_surface: new_utf8,
-            raw_surface: self.current_raw_string(),
             breakdown,
             restored_to_english: false,
             expanded_snippet: None,
@@ -583,29 +664,90 @@ impl Engine {
         // Any printable key cancels 1-shot snippet Backspace undo
         self.snippet_undo = None;
 
-        // English mode (`EN`): bypass Vietnamese transforms, optionally track raw word for snippets
+        // English mode (`EN`): bypass Vietnamese transforms, optionally track raw word for snippets & auto-cap
         if !self.config.vietnamese_enabled {
             return self.process_english_mode_char(ch, snippet_ctx);
         }
 
-        // Prevent quadratic Backspace replay cost on extremely long literal/URL tokens
-        if self.raw_keys.len() >= MAX_WORD_LEN {
-            self.clear_active_word();
-            self.boundary_backup = None;
+        let is_word = is_word_key(
+            ch,
+            self.config.input_method,
+            self.config.telex_bracket_vowels,
+            &self.config.custom_keymap,
+        );
+
+        // Stay literal pass-through on overflowed 64+ char tokens (URLs/hashes/IDs) until a word separator!
+        if self.overflow_literal_locked {
+            if !is_word && !matches!(ch, '.' | '/' | '\\' | '_' | '@' | '-' | ':') {
+                self.overflow_literal_locked = false;
+                self.update_delimiter_flags_on_boundary(ch);
+                self.update_sentence_cap_on_boundary(ch);
+            }
             return ProcessResult {
                 action: KeyAction::PassThrough,
                 word_surface: String::new(),
-                raw_surface: String::new(),
                 breakdown: None,
                 restored_to_english: false,
                 expanded_snippet: None,
             };
         }
 
-        // VIQR `\` escape prefix (`ddi\.` -> `đi.`, `kho^ng\?` -> `không?`, `C:\doc` -> `C:\doc`)
+        // Prevent quadratic Backspace replay cost on extremely long literal/URL tokens
+        // while keeping characters 65+ untouched until the next word boundary!
+        if self.raw_keys.len() >= MAX_WORD_LEN {
+            self.clear_active_word();
+            self.boundary_backup = None;
+            if is_word || matches!(ch, '.' | '/' | '\\' | '_' | '@' | '-' | ':') {
+                self.overflow_literal_locked = true;
+            } else {
+                self.update_delimiter_flags_on_boundary(ch);
+                self.update_sentence_cap_on_boundary(ch);
+            }
+            return ProcessResult {
+                action: KeyAction::PassThrough,
+                word_surface: String::new(),
+                breakdown: None,
+                restored_to_english: false,
+                expanded_snippet: None,
+            };
+        }
+
+        // VIQR `\` escape prefix (`ddi\.` -> `đi.`, `kho^ng\?` -> `không?`, `Vie^.t\0` -> `Viêt`, `C:\doc` -> `C:\doc`)
         if self.config.input_method == InputMethod::Viqr {
             if self.viqr_escape_next {
                 self.viqr_escape_next = false;
+                // VIQR explicit RemoveTone (`\0`): strip tone mark & backslash on active toned syllable
+                if ch == '0'
+                    && !self.raw_keys.is_empty()
+                    && !self.literal_locked
+                    && self.active_tone != Tone::Ngang
+                {
+                    let prev_displayed = self.displayed_encoded.clone();
+                    self.active_tone = Tone::Ngang;
+                    for l in &mut self.letters {
+                        l.set_tone(Tone::Ngang);
+                    }
+                    let new_utf8 = self.current_word_utf8();
+                    let new_encoded = encode_utf8_to_charset(&new_utf8, self.config.charset);
+                    let (bs, ins) = minimal_replace(&prev_displayed, &new_encoded);
+                    self.displayed_encoded = new_encoded;
+                    let breakdown = if self.letters.is_empty() {
+                        None
+                    } else {
+                        Some(breakdown_syllable(&self.letters, self.active_tone))
+                    };
+                    return ProcessResult {
+                        action: KeyAction::Replace {
+                            backspace_count: bs,
+                            insert_text: ins,
+                            cursor_move_left: 0,
+                        },
+                        word_surface: new_utf8,
+                        breakdown,
+                        restored_to_english: false,
+                        expanded_snippet: None,
+                    };
+                }
                 if matches!(
                     ch,
                     '\'' | '`' | '?' | '~' | '.' | '^' | '+' | '*' | '(' | '\\'
@@ -626,7 +768,6 @@ impl Engine {
                                 KeyAction::PassThrough
                             },
                             word_surface: String::new(),
-                            raw_surface: String::new(),
                             breakdown: None,
                             restored_to_english: false,
                             expanded_snippet: None,
@@ -644,12 +785,13 @@ impl Engine {
                     } else {
                         self.boundary_backup = None;
                         let prev_displayed = self.displayed_encoded.clone();
-                        self.push_raw(ch, None);
-                        // Mid-word `d\d` -> lock literal so Backspace later never replays `dd` into `đ`!
+                        // Mid-word `\d` (`ddi\d` -> `đid`, `ta'\d` -> `tád`, `d\d` -> `dd`):
+                        // synchronize `raw_keys` from rendered `letters` before locking literal so prior
+                        // diacritics are preserved AND Backspace never replays `dd` into `đ`!
                         if !self.literal_locked {
-                            let _ = self.try_append_shorthand_or_letter(ch);
-                            self.literal_locked = true;
-                            self.double_undo_min_len = Some(self.raw_keys.len());
+                            self.lock_after_double_undo(ch);
+                        } else {
+                            self.push_raw(ch, None);
                         }
                         let new_utf8 = self.current_word_utf8();
                         let new_encoded = encode_utf8_to_charset(&new_utf8, self.config.charset);
@@ -658,14 +800,54 @@ impl Engine {
                         return ProcessResult {
                             action,
                             word_surface: new_utf8,
-                            raw_surface: self.current_raw_string(),
                             breakdown: None,
                             restored_to_english: false,
                             expanded_snippet: None,
                         };
                     }
                 } else {
-                    // Non-VIQR character after `\`: keep `\` as boundary and start fresh word
+                    // Non-VIQR character after `\`: finalize any pending word (keeping the literal `\`),
+                    // then handle `ch` cleanly!
+                    if !self.raw_keys.is_empty() && !is_word {
+                        let prev_displayed = self.displayed_encoded.clone();
+                        let mut final_word_utf8 = self.current_word_utf8();
+                        let raw_string = self.restored_raw_string();
+                        let raw_lower = raw_string.to_ascii_lowercase();
+                        let mut restored = false;
+                        if !self.literal_locked
+                            && self.config.spellcheck_enabled
+                            && self.config.smart_english_restore
+                            && !self.matches_user_vn_word_or_prefix(&raw_lower, &final_word_utf8)
+                            && !validate_complete_word(
+                                &self.letters,
+                                self.active_tone,
+                                &raw_lower,
+                                self.config.allow_foreign_consonants,
+                            )
+                            .is_valid()
+                        {
+                            if final_word_utf8 != raw_string {
+                                restored = true;
+                            }
+                            final_word_utf8 = raw_string;
+                        }
+                        let mut target_utf8 = final_word_utf8;
+                        target_utf8.push('\\');
+                        target_utf8.push(ch);
+                        let target_encoded =
+                            encode_utf8_to_charset(&target_utf8, self.config.charset);
+                        let action = diff_for_char_press(&prev_displayed, &target_encoded, ch);
+                        self.update_delimiter_flags_on_boundary(ch);
+                        self.update_sentence_cap_on_boundary(ch);
+                        self.clear_active_word();
+                        return ProcessResult {
+                            action,
+                            word_surface: String::new(),
+                            breakdown: None,
+                            restored_to_english: restored,
+                            expanded_snippet: None,
+                        };
+                    }
                     self.clear_active_word();
                     self.preceded_by_intra_token_sep = true;
                 }
@@ -675,7 +857,6 @@ impl Engine {
                 return ProcessResult {
                     action: KeyAction::PassThrough,
                     word_surface: self.current_word_utf8(),
-                    raw_surface: self.current_raw_string(),
                     breakdown: if self.literal_locked || self.letters.is_empty() {
                         None
                     } else {
@@ -687,38 +868,40 @@ impl Engine {
             }
         }
 
-        // Check if `ch` is a word-continuing key or a boundary separator (Space, Enter, punctuation, etc.)
-        let is_word = is_word_key(
-            ch,
-            self.config.input_method,
-            self.config.telex_bracket_vowels,
-            &self.config.custom_keymap,
-        );
-
-        // Allow snippet triggers containing digits, `_`, `#`, `/`, `;`, `@` (`t2`, `q1`, `#sig`, `my_sig`, `/date`)
+        // Allow snippet triggers containing digits, `_`, `#`, `/`, `;`, `@` (`t2`, `q1`, `#sig`, `my_sig`, `/date`, `á_1`)
         // to stay in the literal snippet buffer ONLY when they match a real enabled trigger prefix!
         if !is_word && self.config.snippets_enabled {
-            let mut candidate = self.current_raw_string();
-            candidate.push(ch);
-            let allow_special_prefix = !self.preceded_by_intra_token_sep
+            let mut raw_candidate = self.current_raw_string();
+            raw_candidate.push(ch);
+            let mut surf_candidate = self.current_word_utf8();
+            surf_candidate.push(ch);
+            let raw_matches = !self.preceded_by_intra_token_sep
                 && !ch.is_whitespace()
-                && self.snippets.has_enabled_trigger_prefix(&candidate);
-            if allow_special_prefix {
+                && self.snippets.has_enabled_trigger_prefix(&raw_candidate);
+            let surf_matches = !raw_matches
+                && !self.preceded_by_intra_token_sep
+                && !ch.is_whitespace()
+                && self.snippets.has_enabled_trigger_prefix(&surf_candidate);
+            if raw_matches || surf_matches {
                 self.boundary_backup = None;
                 self.pending_sentence_end = false;
                 self.expect_sentence_cap = false;
                 let prev_displayed = self.displayed_encoded.clone();
+                if surf_matches {
+                    self.raw_keys = surf_candidate.chars().collect();
+                    self.raw_owners = vec![None; self.raw_keys.len()];
+                } else {
+                    self.push_raw(ch, None);
+                }
                 self.literal_locked = true;
-                self.double_undo_min_len = Some(self.raw_keys.len() + 1);
-                self.push_raw(ch, None);
+                self.double_undo_min_len = Some(self.raw_keys.len());
                 let new_utf8 = self.current_raw_string();
                 let new_encoded = encode_utf8_to_charset(&new_utf8, self.config.charset);
                 let action = diff_for_char_press(&prev_displayed, &new_encoded, ch);
                 self.displayed_encoded = new_encoded;
                 return ProcessResult {
                     action,
-                    word_surface: new_utf8.clone(),
-                    raw_surface: new_utf8,
+                    word_surface: new_utf8,
                     breakdown: None,
                     restored_to_english: false,
                     expanded_snippet: None,
@@ -759,10 +942,21 @@ impl Engine {
         // If literal_locked is already active for this word, VIQR / Custom sentence punctuation (`.` / `?`)
         // should still end the word so `hello.to^i ` produces `hello.tôi `!
         if self.literal_locked
-            && matches!(self.config.input_method, InputMethod::Viqr | InputMethod::Custom)
+            && matches!(
+                self.config.input_method,
+                InputMethod::Viqr | InputMethod::Custom
+            )
             && matches!(ch, '.' | '?')
         {
-            return self.handle_word_boundary(ch, snippet_ctx);
+            // Keep punctuation inside literal snippet triggers (e.g. `v1.0`, `.sig`, `?help`)
+            let mut cand = self.current_raw_string();
+            cand.push(ch);
+            if !(self.config.snippets_enabled
+                && !self.preceded_by_intra_token_sep
+                && self.snippets.has_enabled_trigger_prefix(&cand))
+            {
+                return self.handle_word_boundary(ch, snippet_ctx);
+            }
         }
 
         let prev_displayed = self.displayed_encoded.clone();
@@ -776,33 +970,35 @@ impl Engine {
             self.displayed_encoded = new_encoded;
             return ProcessResult {
                 action,
-                word_surface: new_utf8.clone(),
-                raw_surface: new_utf8,
+                word_surface: new_utf8,
                 breakdown: None,
                 restored_to_english: false,
                 expanded_snippet: None,
             };
         }
 
-        // Foreign initial consonant fast-lock (`f`, `j`, `z` at start of word ONLY when spellcheck is active)
+        // Foreign initial consonant fast-lock (`f`, `j`, `z` at start of word ONLY when spellcheck is active
+        // and not exempted by `user_vietnamese_words`)
         if self.letters.is_empty()
             && !self.config.allow_foreign_consonants
             && self.config.spellcheck_enabled
             && matches!(ch.to_ascii_lowercase(), 'f' | 'j' | 'z')
         {
-            self.literal_locked = true;
-            let new_utf8 = self.current_raw_string();
-            let new_encoded = encode_utf8_to_charset(&new_utf8, self.config.charset);
-            let action = diff_for_char_press(&prev_displayed, &new_encoded, pressed_ch);
-            self.displayed_encoded = new_encoded;
-            return ProcessResult {
-                action,
-                word_surface: new_utf8.clone(),
-                raw_surface: new_utf8,
-                breakdown: None,
-                restored_to_english: false,
-                expanded_snippet: None,
-            };
+            let first_s = ch.to_string();
+            if !self.matches_user_vn_word_or_prefix(&first_s, &first_s) {
+                self.literal_locked = true;
+                let new_utf8 = self.current_raw_string();
+                let new_encoded = encode_utf8_to_charset(&new_utf8, self.config.charset);
+                let action = diff_for_char_press(&prev_displayed, &new_encoded, pressed_ch);
+                self.displayed_encoded = new_encoded;
+                return ProcessResult {
+                    action,
+                    word_surface: new_utf8,
+                    breakdown: None,
+                    restored_to_english: false,
+                    expanded_snippet: None,
+                };
+            }
         }
 
         let mut restored_to_english = false;
@@ -816,10 +1012,43 @@ impl Engine {
         let applied = self.apply_intent(ch, intent);
 
         if !applied && !self.literal_locked {
-            // Append as ordinary letter; if `ch` is a non-letter (e.g. unapplied VNI digit `'9'` in `"la9"`
-            // or `"tháng9"`), treat it cleanly as a boundary char so `"tháng"` stays `"tháng9"` and
-            // Backspace recalls `"la"` / `"tháng"`!
+            // Append as ordinary letter; if `ch` is a non-letter (e.g. unapplied VNI digit `'2'` in `"t2"`,
+            // VIQR `.` in `".sig"`, or unapplied VNI digit `'9'` in `"la9"`):
+            // 1. Check if raw/surface + `ch` matches an enabled snippet trigger prefix (fixes `t2`, `q1`, `.sig`, `?help` in VNI/VIQR/Custom!)
+            // 2. Otherwise treat cleanly as a boundary char so `"tháng9"` stays `"tháng9"` and Backspace recalls `"tháng"`!
             if !self.try_append_shorthand_or_letter(ch) {
+                let raw_candidate = self.current_raw_string();
+                let mut surf_candidate: String =
+                    self.letters.iter().map(|l| l.to_unicode()).collect();
+                surf_candidate.push(ch);
+                let raw_snip = self.config.snippets_enabled
+                    && !self.preceded_by_intra_token_sep
+                    && !ch.is_whitespace()
+                    && self.snippets.has_enabled_trigger_prefix(&raw_candidate);
+                let surf_snip = !raw_snip
+                    && self.config.snippets_enabled
+                    && !self.preceded_by_intra_token_sep
+                    && !ch.is_whitespace()
+                    && self.snippets.has_enabled_trigger_prefix(&surf_candidate);
+                if raw_snip || surf_snip {
+                    if surf_snip {
+                        self.raw_keys = surf_candidate.chars().collect();
+                        self.raw_owners = vec![None; self.raw_keys.len()];
+                    }
+                    self.literal_locked = true;
+                    self.double_undo_min_len = Some(self.raw_keys.len());
+                    let new_utf8 = self.current_raw_string();
+                    let new_encoded = encode_utf8_to_charset(&new_utf8, self.config.charset);
+                    let action = diff_for_char_press(&prev_displayed, &new_encoded, pressed_ch);
+                    self.displayed_encoded = new_encoded;
+                    return ProcessResult {
+                        action,
+                        word_surface: new_utf8,
+                        breakdown: None,
+                        restored_to_english: false,
+                        expanded_snippet: None,
+                    };
+                }
                 self.pop_raw();
                 return self.handle_word_boundary(ch, snippet_ctx);
             }
@@ -827,22 +1056,28 @@ impl Engine {
 
         // Re-apply active tone placement after any structural change to vowels/codas
         if !self.literal_locked && self.active_tone != Tone::Ngang {
-            let _ = apply_tone_to_letters(
-                &mut self.letters,
-                self.active_tone,
-                self.config.tone_style,
-            );
+            let _ =
+                apply_tone_to_letters(&mut self.letters, self.active_tone, self.config.tone_style);
         }
 
-        // Validate in-progress Vietnamese phonotactics
+        // Validate in-progress Vietnamese phonotactics (respecting `user_vietnamese_words` whitelist!)
         if !self.literal_locked && self.config.spellcheck_enabled {
-            let status = validate_in_progress(
-                &self.letters,
-                self.active_tone,
-                self.config.allow_foreign_consonants,
-            );
-            if !status.is_valid() && self.config.smart_english_restore {
-                let had_vn_diff = self.current_word_utf8() != self.current_raw_string();
+            let cur_raw = self.restored_raw_string();
+            let cur_surf = self.current_word_utf8();
+            let allow_foreign_here = self.config.allow_foreign_consonants
+                || self.matches_user_vn_word_or_prefix(&cur_raw, &cur_surf);
+            let status = validate_in_progress(&self.letters, self.active_tone, allow_foreign_here);
+            if !status.is_valid()
+                && self.config.smart_english_restore
+                && !self.matches_user_vn_word_or_prefix(&cur_raw, &cur_surf)
+            {
+                let had_vn_diff = cur_surf != cur_raw;
+                if let Some(skip_idx) = self.triple_o_escape_idx.take()
+                    && skip_idx < self.raw_keys.len()
+                {
+                    self.raw_keys.remove(skip_idx);
+                    self.raw_owners.remove(skip_idx);
+                }
                 self.literal_locked = true;
                 self.active_tone = Tone::Ngang;
                 restored_to_english = had_vn_diff;
@@ -863,7 +1098,6 @@ impl Engine {
         ProcessResult {
             action,
             word_surface: new_utf8,
-            raw_surface: self.current_raw_string(),
             breakdown,
             restored_to_english,
             expanded_snippet: None,
@@ -908,7 +1142,21 @@ impl Engine {
                     screen.replace_range(start_byte..end_byte, &insert_text);
                     let inserted_chars = insert_text.chars().count();
                     cursor_pos = delete_from + inserted_chars;
-                    cursor_pos = cursor_pos.saturating_sub(cursor_move_left);
+                    if cursor_move_left > 0 {
+                        // Move left by `cursor_move_left` visual grapheme steps (skipping NFD combining marks
+                        // `U+0300..=U+036F`, matching Windows `VK_LEFT` caret movement).
+                        let chars: Vec<char> = screen.chars().collect();
+                        let mut remaining_steps = cursor_move_left;
+                        while remaining_steps > 0 && cursor_pos > 0 {
+                            cursor_pos -= 1;
+                            while cursor_pos > 0
+                                && ('\u{0300}'..='\u{036F}').contains(&chars[cursor_pos])
+                            {
+                                cursor_pos -= 1;
+                            }
+                            remaining_steps -= 1;
+                        }
+                    }
                 }
             }
         }
@@ -921,11 +1169,38 @@ impl Engine {
         ch: char,
         snippet_ctx: &SnippetContext,
     ) -> ProcessResult {
-        if !self.config.snippets_enabled || !self.config.snippets_in_english_mode {
+        let track_snippets = self.config.snippets_enabled && self.config.snippets_in_english_mode;
+        if !track_snippets {
+            if self.config.auto_capitalize {
+                if ch.is_ascii_alphabetic() {
+                    let should_cap = self.expect_sentence_cap
+                        && !self.preceded_by_intra_token_sep
+                        && ch.is_ascii_lowercase();
+                    self.pending_sentence_end = false;
+                    self.expect_sentence_cap = false;
+                    self.preceded_by_intra_token_sep = false;
+                    if should_cap {
+                        let upper = ch.to_ascii_uppercase();
+                        return ProcessResult {
+                            action: KeyAction::Replace {
+                                backspace_count: 0,
+                                insert_text: upper.to_string(),
+                                cursor_move_left: 0,
+                            },
+                            word_surface: String::new(),
+                            breakdown: None,
+                            restored_to_english: false,
+                            expanded_snippet: None,
+                        };
+                    }
+                } else {
+                    self.update_delimiter_flags_on_boundary(ch);
+                    self.update_sentence_cap_on_boundary(ch);
+                }
+            }
             return ProcessResult {
                 action: KeyAction::PassThrough,
                 word_surface: String::new(),
-                raw_surface: String::new(),
                 breakdown: None,
                 restored_to_english: false,
                 expanded_snippet: None,
@@ -935,10 +1210,13 @@ impl Engine {
         if self.raw_keys.len() >= MAX_WORD_LEN {
             self.clear_active_word();
             self.boundary_backup = None;
+            if !ch.is_ascii_alphanumeric() {
+                self.update_delimiter_flags_on_boundary(ch);
+                self.update_sentence_cap_on_boundary(ch);
+            }
             return ProcessResult {
                 action: KeyAction::PassThrough,
                 word_surface: String::new(),
-                raw_surface: String::new(),
                 breakdown: None,
                 restored_to_english: false,
                 expanded_snippet: None,
@@ -953,13 +1231,30 @@ impl Engine {
 
         if ch.is_ascii_alphanumeric() || is_snippet_prefix {
             self.boundary_backup = None;
+            self.pending_sentence_end = false;
+            let pressed_ch = ch;
+            let ch = if self.config.auto_capitalize
+                && self.expect_sentence_cap
+                && self.raw_keys.is_empty()
+                && !self.preceded_by_intra_token_sep
+                && ch.is_ascii_lowercase()
+            {
+                self.expect_sentence_cap = false;
+                ch.to_ascii_uppercase()
+            } else {
+                if self.raw_keys.is_empty() {
+                    self.expect_sentence_cap = false;
+                }
+                ch
+            };
+            let prev_displayed = self.displayed_encoded.clone();
             self.push_raw(ch, None);
             let s = self.current_raw_string();
+            let action = diff_for_char_press(&prev_displayed, &s, pressed_ch);
             self.displayed_encoded = s.clone();
             ProcessResult {
-                action: KeyAction::PassThrough,
-                word_surface: s.clone(),
-                raw_surface: s,
+                action,
+                word_surface: s,
                 breakdown: None,
                 restored_to_english: false,
                 expanded_snippet: None,
@@ -982,9 +1277,48 @@ impl Engine {
                 self.expect_sentence_cap = true;
                 self.pending_sentence_end = false;
             }
+        } else if matches!(boundary_ch, '"' | '\'' | '(' | '[' | '{' | '“' | '‘' | '«') {
+            // Opening quotes/parentheses at the start of a sentence preserve `expect_sentence_cap`
+            // (e.g. `Hello. "world"` -> `Hello. "World"`).
+            self.pending_sentence_end = false;
         } else {
             self.pending_sentence_end = false;
             self.expect_sentence_cap = false;
+        }
+    }
+
+    fn update_delimiter_flags_on_boundary(&mut self, boundary_ch: char) {
+        if matches!(boundary_ch, '.' | '/' | '\\' | '_' | '@') {
+            self.preceded_by_intra_token_sep = true;
+            if matches!(boundary_ch, '_' | '@') {
+                self.code_token_locked = true;
+            }
+        } else if boundary_ch.is_whitespace()
+            || matches!(
+                boundary_ch,
+                '(' | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '"'
+                    | '\''
+                    | ','
+                    | ';'
+                    | ':'
+                    | '!'
+                    | '?'
+                    | '='
+                    | '-'
+                    | '+'
+                    | '<'
+                    | '>'
+                    | '*'
+                    | '|'
+            )
+        {
+            self.preceded_by_intra_token_sep = false;
+            self.code_token_locked = false;
         }
     }
 
@@ -996,7 +1330,30 @@ impl Engine {
         let is_inline_recoverable_sep = !matches!(boundary_ch, '\n' | '\r' | '\t');
 
         if self.raw_keys.is_empty() {
-            if boundary_ch.is_whitespace() {
+            if boundary_ch.is_whitespace()
+                || matches!(
+                    boundary_ch,
+                    '(' | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '"'
+                        | '\''
+                        | ','
+                        | ';'
+                        | ':'
+                        | '!'
+                        | '?'
+                        | '='
+                        | '-'
+                        | '+'
+                        | '<'
+                        | '>'
+                        | '*'
+                        | '|'
+                )
+            {
                 self.preceded_by_intra_token_sep = false;
                 self.code_token_locked = false;
             }
@@ -1011,7 +1368,6 @@ impl Engine {
             return ProcessResult {
                 action: KeyAction::PassThrough,
                 word_surface: String::new(),
-                raw_surface: String::new(),
                 breakdown: None,
                 restored_to_english: false,
                 expanded_snippet: None,
@@ -1020,10 +1376,13 @@ impl Engine {
 
         let prev_displayed = self.displayed_encoded.clone();
         let mut final_word_utf8 = self.current_word_utf8();
-        let raw_string = self.current_raw_string();
+        let raw_string = self.restored_raw_string();
         let raw_lower = raw_string.to_ascii_lowercase();
         let mut restored_to_english = false;
         let was_intra_token = self.preceded_by_intra_token_sep;
+        let pre_boundary_code_locked = self.code_token_locked;
+        let pre_boundary_pending_cap = self.pending_sentence_end;
+        let pre_boundary_expect_cap = self.expect_sentence_cap;
 
         // 0. User-defined English exclusion whitelist (`rust`, `test`, `docs`, `SaaS`, ...)
         let in_user_en_whitelist = !self.config.user_english_whitelist.is_empty()
@@ -1073,8 +1432,20 @@ impl Engine {
             && !self.suppress_snippet_once
             && matches!(
                 boundary_ch,
-                ' ' | '\n' | '\r' | '\t' | ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']' | '}'
-                    | '"' | '\''
+                ' ' | '\n'
+                    | '\r'
+                    | '\t'
+                    | ','
+                    | '.'
+                    | ';'
+                    | ':'
+                    | '!'
+                    | '?'
+                    | ')'
+                    | ']'
+                    | '}'
+                    | '"'
+                    | '\''
             )
             && let Some((before, after_opt)) = self
                 .snippets
@@ -1122,9 +1493,19 @@ impl Engine {
         if is_inline_recoverable_sep && expanded_snippet.is_none() {
             let saved_encoded = encode_utf8_to_charset(&final_word_utf8, self.config.charset);
             let saved_locked = self.literal_locked || restored_to_english;
+            let saved_raw_keys: Vec<char> = if saved_locked && restored_to_english {
+                raw_string.chars().collect()
+            } else {
+                self.raw_keys.clone()
+            };
+            let saved_raw_owners = if saved_raw_keys.len() == self.raw_owners.len() {
+                self.raw_owners.clone()
+            } else {
+                vec![None; saved_raw_keys.len()]
+            };
             self.boundary_backup = Some(BoundaryBackup {
-                raw_keys: self.raw_keys.clone(),
-                raw_owners: self.raw_owners.clone(),
+                raw_keys: saved_raw_keys,
+                raw_owners: saved_raw_owners,
                 letters: self.letters.clone(),
                 active_tone: if saved_locked {
                     Tone::Ngang
@@ -1133,18 +1514,28 @@ impl Engine {
                 },
                 literal_locked: saved_locked,
                 double_undo_min_len: self.double_undo_min_len,
+                triple_o_escape_idx: if saved_locked {
+                    None
+                } else {
+                    self.triple_o_escape_idx
+                },
                 displayed_encoded: saved_encoded,
                 trailing_boundary_chars: 1,
+                prev_preceded_by_intra_token_sep: was_intra_token,
+                prev_code_token_locked: pre_boundary_code_locked,
+                prev_pending_sentence_end: pre_boundary_pending_cap,
+                prev_expect_sentence_cap: pre_boundary_expect_cap,
             });
             self.snippet_undo = None;
-        } else if is_inline_recoverable_sep
-            && expanded_snippet.is_some()
-            && cursor_move_left == 0
-        {
+        } else if is_inline_recoverable_sep && expanded_snippet.is_some() && cursor_move_left == 0 {
             self.boundary_backup = None;
             self.snippet_undo = Some(SnippetUndoBackup {
                 raw_keys: self.raw_keys.clone(),
                 expanded_with_boundary_encoded: target_encoded.clone(),
+                prev_preceded_by_intra_token_sep: was_intra_token,
+                prev_code_token_locked: pre_boundary_code_locked,
+                prev_pending_sentence_end: pre_boundary_pending_cap,
+                prev_expect_sentence_cap: pre_boundary_expect_cap,
             });
         } else {
             self.boundary_backup = None;
@@ -1163,20 +1554,7 @@ impl Engine {
         };
 
         // Update intra-token separator & sentence-capitalization tracking for the next word
-        if matches!(boundary_ch, '.' | '/' | '\\' | '_' | '@') {
-            self.preceded_by_intra_token_sep = true;
-            if matches!(boundary_ch, '_' | '@') {
-                self.code_token_locked = true;
-            }
-        } else if boundary_ch.is_whitespace()
-            || matches!(
-                boundary_ch,
-                '(' | '[' | '{' | '"' | '\'' | ',' | ';' | ':' | '!' | '?'
-            )
-        {
-            self.preceded_by_intra_token_sep = false;
-            self.code_token_locked = false;
-        }
+        self.update_delimiter_flags_on_boundary(boundary_ch);
         self.update_sentence_cap_on_boundary(boundary_ch);
 
         self.clear_active_word();
@@ -1184,7 +1562,6 @@ impl Engine {
         ProcessResult {
             action,
             word_surface: String::new(),
-            raw_surface: raw_string,
             breakdown: None,
             restored_to_english,
             expanded_snippet,
@@ -1248,8 +1625,10 @@ impl Engine {
                 // In VIQR / Custom, sentence-ending `.` or `?` after an already-toned syllable is punctuation
                 // UNLESS pressed consecutively right after the same tone key (`ba..` / `ba??` undo).
                 // Prevents stripping Nặng/Hỏi on `"Vie^.t. "` -> `"Việt. "` and `"ho?i? "` -> `"hỏi? "`!
-                if matches!(self.config.input_method, InputMethod::Viqr | InputMethod::Custom)
-                    && matches!(raw_ch, '.' | '?')
+                if matches!(
+                    self.config.input_method,
+                    InputMethod::Viqr | InputMethod::Custom
+                ) && matches!(raw_ch, '.' | '?')
                     && self.active_tone != Tone::Ngang
                 {
                     let is_consecutive_same = self.raw_keys.len() >= 2
@@ -1265,14 +1644,18 @@ impl Engine {
                             from_standalone_w, ..
                         } => l.has_diacritic_modifier() || from_standalone_w,
                         VnLetter::Consonant { d_stroke, .. } => d_stroke,
-                    }) || self.raw_keys.len() > self.letters.len() + 2;
+                    }) || self.raw_keys.len()
+                        > self.letters.len() + 2;
 
                     self.active_tone = Tone::Ngang;
                     for l in &mut self.letters {
                         l.set_tone(Tone::Ngang);
                     }
-                    let raw_lower: String =
-                        self.raw_keys.iter().map(|c| c.to_ascii_lowercase()).collect();
+                    let raw_lower: String = self
+                        .raw_keys
+                        .iter()
+                        .map(|c| c.to_ascii_lowercase())
+                        .collect();
                     if self.config.spellcheck_enabled
                         && self.config.smart_english_restore
                         && (has_prior_non_tone_transforms
@@ -1292,12 +1675,7 @@ impl Engine {
                 }
                 if self.config.spellcheck_enabled
                     && (!self.config.smart_english_restore || !raw_ch.is_ascii_alphabetic())
-                    && !validate_in_progress(
-                        &self.letters,
-                        tone,
-                        self.config.allow_foreign_consonants,
-                    )
-                    .is_valid()
+                    && !self.is_in_progress_valid(tone)
                 {
                     return false;
                 }
@@ -1340,8 +1718,7 @@ impl Engine {
                         // or pressed twice consecutively (`dinhdd` -> `dinhd`, `da99` -> `da9`).
                         // Non-adjacent trailing `9` in VNI (`d9e629 ` -> `đề9 `) stays a boundary digit!
                         let is_consecutive_same_stroke = self.raw_keys.len() >= 2
-                            && self.raw_keys[self.raw_keys.len() - 2]
-                                .eq_ignore_ascii_case(&raw_ch);
+                            && self.raw_keys[self.raw_keys.len() - 2].eq_ignore_ascii_case(&raw_ch);
                         if is_adjacent_dd || is_consecutive_same_stroke {
                             self.letters[0] = VnLetter::Consonant {
                                 base: 'd',
@@ -1359,8 +1736,11 @@ impl Engine {
                         && self.config.spellcheck_enabled
                         && self.config.smart_english_restore
                     {
-                        let raw_lower: String =
-                            self.raw_keys.iter().map(|c| c.to_ascii_lowercase()).collect();
+                        let raw_lower: String = self
+                            .raw_keys
+                            .iter()
+                            .map(|c| c.to_ascii_lowercase())
+                            .collect();
                         if is_common_english_d_word(&raw_lower) {
                             return false;
                         }
@@ -1438,10 +1818,13 @@ impl Engine {
                             uppercase,
                             from_standalone_w,
                         };
-                        // Special case for Telex `ooo` (`xoong`, `boong`): append second `o` into `letters` WITHOUT locking Vietnamese!
+                        // Special case for Telex `ooo` (`xoong`, `boong`, `too`, `room`): append second `o` into
+                        // `letters` WITHOUT locking Vietnamese, ONLY when toneless (`active_tone == Ngang`) so
+                        // `b-o-s-o-o` falls through to prior-transform restore!
                         if allow_o
                             && !allow_a
                             && !allow_e
+                            && self.active_tone == Tone::Ngang
                             && raw_ch.eq_ignore_ascii_case(&'o')
                             && idx + 1 == self.letters.len()
                         {
@@ -1468,6 +1851,7 @@ impl Engine {
                                 from_standalone_w: false,
                             });
                             self.set_last_raw_owner(Some(new_o_idx));
+                            self.triple_o_escape_idx = Some(last_pos);
                             return true;
                         }
                         // If another prior transform (e.g. tone `'s'` in `reseed` / `beseech`) was already applied,
@@ -1490,6 +1874,32 @@ impl Engine {
                         return true;
                     }
 
+                    // If a 4th `'o'` arrives right after triple-`o` (`coooo`), preserve all 4 `'o'`s!
+                    if base == BaseVowel::O && self.triple_o_escape_idx.is_some() {
+                        self.triple_o_escape_idx = None;
+                    }
+
+                    // Support switching `ươ` -> `uô` when applying circumflex to `ơ` (`c-u-o-w-o-n` -> `cuôn`)!
+                    let prev_u_horn = if base == BaseVowel::O
+                        && idx > spans.vowel_start
+                        && matches!(
+                            self.letters[idx - 1],
+                            VnLetter::Vowel {
+                                base: BaseVowel::U,
+                                modifier: VowelMod::Horn,
+                                ..
+                            }
+                        ) {
+                        Some(self.letters[idx - 1])
+                    } else {
+                        None
+                    };
+                    if let Some(_) = prev_u_horn
+                        && let VnLetter::Vowel { modifier: m, .. } = &mut self.letters[idx - 1]
+                    {
+                        *m = VowelMod::None;
+                    }
+
                     // Ensure circumflex produces a valid vowel combination (prevents invalid circumflexes like `oâ`)
                     self.letters[idx] = VnLetter::Vowel {
                         base,
@@ -1499,12 +1909,7 @@ impl Engine {
                         from_standalone_w,
                     };
                     if self.config.spellcheck_enabled
-                        && !validate_in_progress(
-                            &self.letters,
-                            self.active_tone,
-                            self.config.allow_foreign_consonants,
-                        )
-                        .is_valid()
+                        && !self.is_in_progress_valid(self.active_tone)
                     {
                         self.letters[idx] = VnLetter::Vowel {
                             base,
@@ -1513,6 +1918,9 @@ impl Engine {
                             uppercase,
                             from_standalone_w,
                         };
+                        if let Some(prev_u) = prev_u_horn {
+                            self.letters[idx - 1] = prev_u;
+                        }
                         return false;
                     }
                     self.set_last_raw_owner(Some(idx));
@@ -1546,12 +1954,7 @@ impl Engine {
                         }
                         if self.config.spellcheck_enabled
                             && (!self.config.smart_english_restore || !raw_ch.is_ascii_alphabetic())
-                            && !validate_in_progress(
-                                &self.letters,
-                                self.active_tone,
-                                self.config.allow_foreign_consonants,
-                            )
-                            .is_valid()
+                            && !self.is_in_progress_valid(self.active_tone)
                         {
                             self.letters[idx] = prev_letter;
                             return false;
@@ -1605,8 +2008,7 @@ impl Engine {
                     .iter()
                     .map(|l| l.toneless_lower_char())
                     .collect();
-                let prefer_u_unmodified =
-                    !has_after && matches!(init.as_str(), "h" | "th" | "kh");
+                let prefer_u_unmodified = !has_after && matches!(init.as_str(), "h" | "th" | "kh");
 
                 if (m0 == VowelMod::Horn && m1 == VowelMod::Horn)
                     || (prefer_u_unmodified && m0 == VowelMod::None && m1 == VowelMod::Horn)
@@ -1643,12 +2045,7 @@ impl Engine {
                 }
                 if self.config.spellcheck_enabled
                     && (!self.config.smart_english_restore || !raw_ch.is_ascii_alphabetic())
-                    && !validate_in_progress(
-                        &self.letters,
-                        self.active_tone,
-                        self.config.allow_foreign_consonants,
-                    )
-                    .is_valid()
+                    && !self.is_in_progress_valid(self.active_tone)
                 {
                     self.letters[i0] = prev0;
                     self.letters[i1] = prev1;
@@ -1691,12 +2088,7 @@ impl Engine {
                 }
                 if self.config.spellcheck_enabled
                     && (!self.config.smart_english_restore || !raw_ch.is_ascii_alphabetic())
-                    && !validate_in_progress(
-                        &self.letters,
-                        self.active_tone,
-                        self.config.allow_foreign_consonants,
-                    )
-                    .is_valid()
+                    && !self.is_in_progress_valid(self.active_tone)
                 {
                     self.letters[i0] = prev0;
                     return false;
@@ -1724,12 +2116,7 @@ impl Engine {
                 }
                 if self.config.spellcheck_enabled
                     && (!self.config.smart_english_restore || !raw_ch.is_ascii_alphabetic())
-                    && !validate_in_progress(
-                        &self.letters,
-                        self.active_tone,
-                        self.config.allow_foreign_consonants,
-                    )
-                    .is_valid()
+                    && !self.is_in_progress_valid(self.active_tone)
                 {
                     self.letters[idx] = prev_letter;
                     return false;
@@ -1845,12 +2232,7 @@ impl Engine {
                 }
                 if self.config.spellcheck_enabled
                     && !self.config.smart_english_restore
-                    && !validate_in_progress(
-                        &self.letters,
-                        self.active_tone,
-                        self.config.allow_foreign_consonants,
-                    )
-                    .is_valid()
+                    && !self.is_in_progress_valid(self.active_tone)
                 {
                     self.letters[i1] = prev1;
                     return false;
@@ -1893,12 +2275,7 @@ impl Engine {
                 }
                 if self.config.spellcheck_enabled
                     && !self.config.smart_english_restore
-                    && !validate_in_progress(
-                        &self.letters,
-                        self.active_tone,
-                        self.config.allow_foreign_consonants,
-                    )
-                    .is_valid()
+                    && !self.is_in_progress_valid(self.active_tone)
                 {
                     self.letters[i0] = prev0;
                     return false;
@@ -1941,12 +2318,7 @@ impl Engine {
                 }
                 if self.config.spellcheck_enabled
                     && !self.config.smart_english_restore
-                    && !validate_in_progress(
-                        &self.letters,
-                        self.active_tone,
-                        self.config.allow_foreign_consonants,
-                    )
-                    .is_valid()
+                    && !self.is_in_progress_valid(self.active_tone)
                 {
                     self.letters[i0] = prev0;
                     return false;
@@ -1989,12 +2361,7 @@ impl Engine {
                         };
                         if self.config.spellcheck_enabled
                             && (!self.config.smart_english_restore || !raw_ch.is_ascii_alphabetic())
-                            && !validate_in_progress(
-                                &self.letters,
-                                self.active_tone,
-                                self.config.allow_foreign_consonants,
-                            )
-                            .is_valid()
+                            && !self.is_in_progress_valid(self.active_tone)
                         {
                             self.letters[idx] = prev_letter;
                             return false;
@@ -2022,14 +2389,13 @@ impl Engine {
                             }
                             // If this `ơ`/`ư` came from a Telex bracket (`[`/`]`/`{`/`}`), pressing `w` should
                             // restore the literal bracket + `w` (`[w` -> `[w`, not `ow`)!
-                            if let Some(bracket_raw) = self
-                                .raw_keys
-                                .iter()
-                                .zip(self.raw_owners.iter())
-                                .find_map(|(&k, &o)| {
-                                    (o == Some(idx) && matches!(k, '[' | ']' | '{' | '}'))
-                                        .then_some(k)
-                                })
+                            if let Some(bracket_raw) =
+                                self.raw_keys.iter().zip(self.raw_owners.iter()).find_map(
+                                    |(&k, &o)| {
+                                        (o == Some(idx) && matches!(k, '[' | ']' | '{' | '}'))
+                                            .then_some(k)
+                                    },
+                                )
                             {
                                 let mut surface = String::with_capacity(self.letters.len() + 2);
                                 for (i, letter) in self.letters.iter().enumerate() {
@@ -2066,12 +2432,7 @@ impl Engine {
                         };
                         if self.config.spellcheck_enabled
                             && (!self.config.smart_english_restore || !raw_ch.is_ascii_alphabetic())
-                            && !validate_in_progress(
-                                &self.letters,
-                                self.active_tone,
-                                self.config.allow_foreign_consonants,
-                            )
-                            .is_valid()
+                            && !self.is_in_progress_valid(self.active_tone)
                         {
                             self.letters[idx] = prev_letter;
                             return false;
@@ -2319,6 +2680,7 @@ fn is_common_double_tone_key_english_word(raw_lower: &str) -> bool {
             | "ness"
             | "ress"
             | "yess"
+            | "truss"
             // `-ff` stems
             | "off"
             | "eff"
@@ -2334,6 +2696,12 @@ fn is_common_double_tone_key_english_word(raw_lower: &str) -> bool {
             | "muff"
             | "ruff"
             | "huff"
+            | "baff"
+            | "raff"
+            | "daff"
+            | "gaff"
+            | "chaff"
+            | "riff"
             // `-rr` stems
             | "err"
             | "arr"
@@ -2372,13 +2740,16 @@ fn is_common_double_tone_key_english_word(raw_lower: &str) -> bool {
             | "morr"
             | "lorr"
             | "turr"
+            | "sierr"
+            | "garr"
+            | "guerr"
     )
 }
 
 fn is_common_english_d_word(raw_lower: &str) -> bool {
     matches!(
         raw_lower,
-        "dad" | "did" | "dud" | "dod" | "dand" | "dond" | "dead" | "deed" | "died" | "dyed"
+        "dad" | "did" | "dud" | "dod" | "dead" | "deed" | "died" | "dyed"
     )
 }
 
