@@ -3,6 +3,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::chars::{BaseVowel, Tone, VnLetter, VowelMod, strip_diacritics};
 use crate::config::Charset;
+use crate::phonotactics::validate_complete_word;
 
 /// High-level text transformation utilities for the MinKey Clipboard Toolkit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,7 +59,8 @@ pub fn detect_charset(input: &str) -> Charset {
                     | 0x0110..=0x0111
                     | 0x0128..=0x0129
                     | 0x0168..=0x0169
-                    | 0x01A0..=0x01B0
+                    | 0x01A0..=0x01A1
+                    | 0x01AF..=0x01B0
             )
         {
             has_vn_precomposed = true;
@@ -77,29 +79,102 @@ pub fn detect_charset(input: &str) -> Charset {
         return Charset::Unicode;
     }
 
-    // Score legacy encodings (`VniWindows`, `Tcvn3`, `Cp1258`) by decoding and comparing how cleanly
-    // Latin-1 extended bytes turn into genuine Vietnamese diacritics without leftover Latin-1 garbage.
+    // Score Unicode NFC alongside legacy encodings (`VniWindows`, `Tcvn3`, `Cp1258`) using both
+    // character-level Latin-1 cleanliness and Vietnamese syllable phonotactics so Unicode NFC
+    // phrases using only Latin-1 accented letters (`"Cô giáo"`, `"Bánh mì"`, `"Mùa hè"`) are
+    // never misclassified as `Tcvn3` or `VniWindows`.
     let score_decoded = |candidate: Charset| -> i32 {
         let decoded = decode_charset_to_utf8(input, candidate);
         let mut vn_marks = 0i32;
         let mut leftover_latin1 = 0i32;
+        let mut phonotactic_score = 0i32;
+
         for ch in decoded.chars() {
             if let Some(vn) = VnLetter::from_unicode(ch) {
                 match vn {
-                    VnLetter::Vowel {
-                        modifier, tone, ..
-                    } if modifier != VowelMod::None || tone != Tone::Ngang => vn_marks += 3,
+                    VnLetter::Vowel { modifier, tone, .. }
+                        if modifier != VowelMod::None || tone != Tone::Ngang =>
+                    {
+                        vn_marks += 3
+                    }
                     VnLetter::Consonant { d_stroke: true, .. } => vn_marks += 4,
                     _ => {}
                 }
             } else if (0x00A1..=0x00FE).contains(&(ch as u32)) {
-                leftover_latin1 += 5;
+                leftover_latin1 += 8;
             }
         }
-        vn_marks - leftover_latin1
+
+        // Validate every word containing Vietnamese diacritics/tones using phonotactics
+        let mut word_buf: Vec<VnLetter> = Vec::new();
+        let mut word_has_vn = false;
+        let mut word_invalid_char = false;
+        let flush_word = |buf: &mut Vec<VnLetter>,
+                          has_vn: &mut bool,
+                          invalid_ch: &mut bool,
+                          acc: &mut i32| {
+            if *has_vn {
+                if *invalid_ch {
+                    *acc -= 8;
+                } else {
+                    let mut tones = 0usize;
+                    let mut active_tone = Tone::Ngang;
+                    for &l in buf.iter() {
+                        if l.tone() != Tone::Ngang {
+                            tones += 1;
+                            active_tone = l.tone();
+                        }
+                    }
+                    if tones > 1 {
+                        *acc -= 10;
+                    } else {
+                        let raw_lower = strip_diacritics(
+                            &buf.iter().map(|l| l.to_unicode()).collect::<String>(),
+                        )
+                        .to_ascii_lowercase();
+                        if validate_complete_word(buf, active_tone, &raw_lower, false).is_valid() {
+                            *acc += 6;
+                        } else {
+                            *acc -= 6;
+                        }
+                    }
+                }
+            }
+            buf.clear();
+            *has_vn = false;
+            *invalid_ch = false;
+        };
+
+        for ch in decoded.chars() {
+            if let Some(vn) = VnLetter::from_unicode(ch) {
+                if vn.has_diacritic_modifier() || vn.tone() != Tone::Ngang {
+                    word_has_vn = true;
+                }
+                word_buf.push(vn);
+            } else if (0x00A1..=0x00FE).contains(&(ch as u32)) {
+                word_invalid_char = true;
+            } else {
+                flush_word(
+                    &mut word_buf,
+                    &mut word_has_vn,
+                    &mut word_invalid_char,
+                    &mut phonotactic_score,
+                );
+            }
+        }
+        flush_word(
+            &mut word_buf,
+            &mut word_has_vn,
+            &mut word_invalid_char,
+            &mut phonotactic_score,
+        );
+
+        vn_marks + phonotactic_score - leftover_latin1
     };
 
-    // Tie-break bonus for unmistakable 2-byte VNI vowel-suffix or CP1258 combining-tone signatures
+    // Prior bias toward Unicode NFC on ambiguous phrases (`"Bánh mì"`, `"toán"`, `"Con cá"`),
+    // easily overcome by genuine legacy encodings whose raw bytes fail Unicode cleanliness/phonotactics.
+    let unicode_score = score_decoded(Charset::Unicode) + 6;
     let mut vni_score = score_decoded(Charset::VniWindows);
     let mut tcvn_score = score_decoded(Charset::Tcvn3);
     let mut cp1258_score = score_decoded(Charset::Cp1258);
@@ -109,8 +184,19 @@ pub fn detect_charset(input: &str) -> Charset {
         let (a, b) = (pair[0], pair[1]);
         if matches!(
             a,
-            'a' | 'A' | 'e' | 'E' | 'o' | 'O' | 'u' | 'U' | 'y' | 'Y' | '\u{00F4}' | '\u{00D4}'
-                | '\u{00F6}' | '\u{00D6}'
+            'a' | 'A'
+                | 'e'
+                | 'E'
+                | 'o'
+                | 'O'
+                | 'u'
+                | 'U'
+                | 'y'
+                | 'Y'
+                | '\u{00F4}'
+                | '\u{00D4}'
+                | '\u{00F6}'
+                | '\u{00D6}'
         ) && matches!(
             b,
             '\u{00E0}'..='\u{00E5}'
@@ -124,15 +210,43 @@ pub fn detect_charset(input: &str) -> Charset {
                 | '\u{00F8}'..='\u{00FC}'
                 | '\u{00D8}'..='\u{00DC}'
         ) {
-            vni_score += 4;
+            // Only grant strong VNI pair bonus when `b` isn't already a valid plain Unicode vowel
+            // OR when decoding as VNI actually repairs an invalid Unicode cluster.
+            vni_score += if VnLetter::from_unicode(b).is_none() {
+                4
+            } else {
+                2
+            };
         }
         if matches!(
             a,
-            'a' | 'A' | 'e' | 'E' | 'i' | 'I' | 'o' | 'O' | 'u' | 'U' | 'y' | 'Y' | '\u{00E3}'
-                | '\u{00C3}' | '\u{00E2}' | '\u{00C2}' | '\u{00EA}' | '\u{00CA}' | '\u{00F4}'
-                | '\u{00D4}' | '\u{00F5}' | '\u{00D5}' | '\u{00FD}' | '\u{00DD}'
-        ) && matches!(b, '\u{00CC}' | '\u{00EC}' | '\u{00D2}' | '\u{00DE}' | '\u{00F2}')
-        {
+            'a' | 'A'
+                | 'e'
+                | 'E'
+                | 'i'
+                | 'I'
+                | 'o'
+                | 'O'
+                | 'u'
+                | 'U'
+                | 'y'
+                | 'Y'
+                | '\u{00E3}'
+                | '\u{00C3}'
+                | '\u{00E2}'
+                | '\u{00C2}'
+                | '\u{00EA}'
+                | '\u{00CA}'
+                | '\u{00F4}'
+                | '\u{00D4}'
+                | '\u{00F5}'
+                | '\u{00D5}'
+                | '\u{00FD}'
+                | '\u{00DD}'
+        ) && matches!(
+            b,
+            '\u{00CC}' | '\u{00EC}' | '\u{00D2}' | '\u{00DE}' | '\u{00F2}'
+        ) {
             cp1258_score += 4;
         }
     }
@@ -142,7 +256,7 @@ pub fn detect_charset(input: &str) -> Charset {
         }
     }
 
-    let best = [
+    let best_legacy = [
         (Charset::VniWindows, vni_score),
         (Charset::Tcvn3, tcvn_score),
         (Charset::Cp1258, cp1258_score),
@@ -150,8 +264,8 @@ pub fn detect_charset(input: &str) -> Charset {
     .into_iter()
     .max_by_key(|&(_, s)| s);
 
-    match best {
-        Some((cs, score)) if score > 0 => cs,
+    match best_legacy {
+        Some((cs, score)) if score > 0 && score > unicode_score => cs,
         _ => Charset::Unicode,
     }
 }
@@ -184,8 +298,21 @@ pub fn apply_case_transform(input: &str, mode: TextCaseTransform) -> String {
                 if ch.is_whitespace()
                     || matches!(
                         ch,
-                        '-' | '/' | '\\' | '(' | '[' | '{' | '"' | '“' | '‘' | '«' | ',' | ':'
-                            | ';' | '_' | '—' | '–'
+                        '-' | '/'
+                            | '\\'
+                            | '('
+                            | '['
+                            | '{'
+                            | '"'
+                            | '“'
+                            | '‘'
+                            | '«'
+                            | ','
+                            | ':'
+                            | ';'
+                            | '_'
+                            | '—'
+                            | '–'
                     )
                 {
                     capitalize_next = true;
@@ -277,13 +404,7 @@ fn encode_vni_windows(input: &str) -> String {
     out
 }
 
-fn push_vni_vowel(
-    out: &mut String,
-    base: BaseVowel,
-    modifier: VowelMod,
-    tone: Tone,
-    upper: bool,
-) {
+fn push_vni_vowel(out: &mut String, base: BaseVowel, modifier: VowelMod, tone: Tone, upper: bool) {
     // 1-char special vowels in VNI Windows: `i` with tones
     if base == BaseVowel::I && modifier == VowelMod::None {
         let c = match (tone, upper) {
@@ -464,11 +585,7 @@ fn decode_vni_windows(input: &str) -> String {
     out
 }
 
-fn parse_vni_suffix(
-    base: BaseVowel,
-    existing_mod: VowelMod,
-    nx: char,
-) -> Option<(VowelMod, Tone)> {
+fn parse_vni_suffix(base: BaseVowel, existing_mod: VowelMod, nx: char) -> Option<(VowelMod, Tone)> {
     // Plain tone suffixes (authentic VNI-Windows: Sắc=F9/D9, Huyền=F8/D8, Hỏi=FB/DB, Ngã=F5/D5, Nặng=EF/CF)
     match nx {
         '\u{00F9}' | '\u{00D9}' => return Some((VowelMod::None, Tone::Sac)),

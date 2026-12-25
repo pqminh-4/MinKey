@@ -741,7 +741,7 @@ pub fn render_hud_styled(
                         }
                     }
 
-                    // Layer B: Fluent Modern Card Surface (Obsidian Graphite Dark / Porcelain Light)
+                    // Layer B: Crafted Studio Card Surface (Neutral Graphite Dark / Warm Porcelain Light)
                     if card_d <= 0.0 {
                         let v = ((fy - (card_cy - card_hh)) / (2.0 * card_hh)).clamp(0.0, 1.0);
                         let (br, bg, bb, ba) = if style.light_theme {
@@ -749,20 +749,20 @@ pub fn render_hud_styled(
                                 (255.0, 255.0, 255.0, 1.0)
                             } else {
                                 (
-                                    255.0 - 5.0 * v,
                                     255.0 - 4.0 * v,
-                                    255.0 - 2.0 * v,
-                                    0.97,
+                                    255.0 - 5.0 * v,
+                                    254.0 - 7.0 * v,
+                                    0.98,
                                 )
                             }
                         } else if style.lite_mode {
-                            (23.0, 28.0, 38.0, 1.0)
+                            (24.0, 25.0, 28.0, 1.0)
                         } else {
                             (
-                                24.0 * (1.0 - v) + 17.0 * v,
-                                29.0 * (1.0 - v) + 21.0 * v,
-                                39.0 * (1.0 - v) + 30.0 * v,
-                                0.96,
+                                28.0 * (1.0 - v) + 21.0 * v,
+                                29.0 * (1.0 - v) + 22.0 * v,
+                                32.0 * (1.0 - v) + 25.0 * v,
+                                0.97,
                             )
                         };
                         blend_over(&mut pr, &mut pg, &mut pb, &mut pa, br, bg, bb, ba);
@@ -773,45 +773,28 @@ pub fn render_hud_styled(
                             let rim_t = ((card_d + border_w) / border_w).clamp(0.0, 1.0);
                             let (rr, rg, rb, ra) = if style.light_theme {
                                 if vi {
-                                    (acc_r1, acc_g1, acc_b1, 0.32 * rim_t)
+                                    (acc_r1, acc_g1, acc_b1, 0.28 * rim_t)
                                 } else {
-                                    (15.0, 23.0, 42.0, 0.14 * rim_t)
+                                    (24.0, 24.0, 27.0, 0.12 * rim_t)
                                 }
                             } else if vi {
-                                (acc_r2, acc_g2, acc_b2, 0.42 * rim_t)
+                                (acc_r2, acc_g2, acc_b2, 0.34 * rim_t)
                             } else {
-                                (255.0, 255.0, 255.0, 0.14 * rim_t)
+                                (255.0, 255.0, 255.0, 0.12 * rim_t)
                             };
                             blend_over(&mut pr, &mut pg, &mut pb, &mut pa, rr, rg, rb, ra);
                         }
 
-                        // Layer D: Left Squircle Badge (`V` accent / `E` neutral)
+                        // Layer D: Left Squircle Badge (`V` solid accent / `E` tactile neutral)
                         let gem_d = sdf_round_rect(fx - gem_cx, fy - gem_cy, gem_hw, gem_hh, gem_r);
                         if gem_d <= 0.0 {
-                            let gv = ((fy - (gem_cy - gem_hh)) / (2.0 * gem_hh)).clamp(0.0, 1.0);
-                            let (mut gr, mut gg, mut gb) = if vi {
-                                if style.lite_mode {
-                                    (acc_r1, acc_g1, acc_b1)
-                                } else {
-                                    (
-                                        acc_r2 * (1.0 - gv) + acc_r1 * gv,
-                                        acc_g2 * (1.0 - gv) + acc_g1 * gv,
-                                        acc_b2 * (1.0 - gv) + acc_b1 * gv,
-                                    )
-                                }
+                            let (gr, gg, gb) = if vi {
+                                (acc_r1, acc_g1, acc_b1)
                             } else if style.light_theme {
-                                (226.0, 232.0, 240.0)
+                                (236.0, 235.0, 231.0)
                             } else {
-                                (51.0, 60.0, 76.0)
+                                (43.0, 45.0, 50.0)
                             };
-
-                            if !style.lite_mode && gem_d > -scale && vi {
-                                let hl = (1.0 - gv).clamp(0.08, 1.0) * 0.28;
-                                gr += (255.0 - gr) * hl;
-                                gg += (255.0 - gg) * hl;
-                                gb += (255.0 - gb) * hl;
-                            }
-
                             blend_over(&mut pr, &mut pg, &mut pb, &mut pa, gr, gg, gb, 1.0);
                         }
 
@@ -821,9 +804,9 @@ pub fn render_hud_styled(
                             let (dr, dg, db) = if vi {
                                 (16.0, 185.0, 129.0) // Clean Emerald
                             } else if style.light_theme {
-                                (148.0, 163.0, 184.0)
+                                (161.0, 161.0, 170.0)
                             } else {
-                                (108.0, 119.0, 139.0)
+                                (113.0, 113.0, 122.0)
                             };
                             blend_over(&mut pr, &mut pg, &mut pb, &mut pa, dr, dg, db, 1.0);
                         }

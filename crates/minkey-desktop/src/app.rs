@@ -53,7 +53,8 @@ use crate::updater::{
     extract_short_summary, is_portable_runtime, launch_staged_update,
 };
 use crate::views;
-use crate::widgets::bento::{PillTone, glass_nav_rail, status_pill, tip};
+use crate::widgets::bento::{PillTone, bold_font, status_pill, tip, top_nav_tabs};
+use crate::widgets::liquid_orb::brand_emblem;
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../packaging/icons/32x32.png");
 pub const COMMAND_PALETTE_INPUT_ID: &str = "minkey-command-palette-input";
@@ -98,16 +99,14 @@ pub enum NavTab {
 }
 
 impl NavTab {
-    pub const RAIL_PRIMARY: [(NavTab, IconKind, &'static str); 5] = [
+    pub const ALL_TABS: [(NavTab, IconKind, &'static str); 6] = [
         (NavTab::Control, IconKind::Sliders, "Điều khiển"),
         (NavTab::Engine, IconKind::Cpu, "Bộ gõ"),
         (NavTab::Apps, IconKind::AppsGrid, "Ứng dụng"),
         (NavTab::Snippets, IconKind::Snippets, "Gõ tắt"),
         (NavTab::Ai, IconKind::Sparkles, "AI"),
+        (NavTab::System, IconKind::Settings, "Hệ thống"),
     ];
-
-    pub const RAIL_BOTTOM: (NavTab, IconKind, &'static str) =
-        (NavTab::System, IconKind::Settings, "Hệ thống");
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1090,8 +1089,8 @@ impl MinKeyApp {
 
         let icon = window::icon::from_file_data(APP_ICON_PNG, None).ok();
         let settings = window::Settings {
-            size: Size::new(900.0, 556.0),
-            min_size: Some(Size::new(820.0, 510.0)),
+            size: Size::new(880.0, 570.0),
+            min_size: Some(Size::new(820.0, 500.0)),
             position: window::Position::Centered,
             resizable: true,
             decorations: false,
@@ -3695,31 +3694,40 @@ impl MinKeyApp {
             IconKind::Sparkles
         };
 
-        // 1. Clean Floating Left Frosted Glass Rail
-        let left_rail = glass_nav_rail(
-            p,
-            &NavTab::RAIL_PRIMARY,
-            NavTab::RAIL_BOTTOM,
-            self.active_tab,
-            Message::SelectTab,
-            Message::DragWindow(id),
-        );
+        // 1. Compact Precision Utility Top Chrome Bar (MinLogo v2.0 + Top Segmented Tabs + Window Controls)
+        let brand_drag = mouse_area(
+            row![
+                brand_emblem(p, 22.0),
+                iced::widget::text("MinKey")
+                    .size(14.0)
+                    .font(bold_font())
+                    .color(p.text_primary),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .on_press(Message::DragWindow(id));
 
-        // 2. Whisper-quiet minimal top-right window strip (full-height drag zone — `BUG-17`, toast moved to floating overlay — `BUG-19`)
-        let mut top_controls = row![
-            mouse_area(
-                container(space::horizontal())
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-            )
-            .on_press(Message::DragWindow(id)),
-        ]
-        .spacing(3)
-        .align_y(Alignment::Center)
-        .height(Length::Fill);
+        let nav_tabs = top_nav_tabs(p, &NavTab::ALL_TABS, self.active_tab, Message::SelectTab);
+
+        let left_drag = mouse_area(
+            container(space::horizontal())
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .on_press(Message::DragWindow(id));
+
+        let right_drag = mouse_area(
+            container(space::horizontal())
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .on_press(Message::DragWindow(id));
+
+        let mut right_controls = row![].spacing(2).align_y(Alignment::Center);
 
         if let Some(upd) = &self.available_update {
-            top_controls = top_controls.push(
+            right_controls = right_controls.push(
                 button(status_pill(
                     p,
                     PillTone::Ok,
@@ -3727,7 +3735,7 @@ impl MinKeyApp {
                 ))
                 .padding(0)
                 .on_press(Message::OpenUpdateModal)
-                .style(ghost_button_style(p, 999.0)),
+                .style(ghost_button_style(p, 6.0)),
             );
         }
 
@@ -3740,30 +3748,30 @@ impl MinKeyApp {
         let perf_btn = tip(
             button(icon(
                 perf_icon,
-                13.5,
+                13.0,
                 if self.is_lite() { p.ok } else { subtle_icon_color },
             ))
             .padding(Padding::from([5, 6]))
             .on_press(Message::CyclePerformanceMode)
-            .style(ghost_button_style(p, 8.0)),
+            .style(ghost_button_style(p, 6.0)),
             perf_tip,
             p,
         );
 
         let hook_btn = tip(
-            button(icon(IconKind::Refresh, 13.0, subtle_icon_color))
+            button(icon(IconKind::Refresh, 12.5, subtle_icon_color))
                 .padding(Padding::from([5, 6]))
                 .on_press(Message::ReinstallHook)
-                .style(ghost_button_style(p, 8.0)),
+                .style(ghost_button_style(p, 6.0)),
             "Làm mới Keyboard Hook (Khắc phục kẹt phím)",
             p,
         );
 
         let cmd_btn = tip(
-            button(icon(IconKind::Search, 13.5, subtle_icon_color))
+            button(icon(IconKind::Search, 13.0, subtle_icon_color))
                 .padding(Padding::from([5, 6]))
                 .on_press(Message::ToggleCommandPalette)
-                .style(ghost_button_style(p, 8.0)),
+                .style(ghost_button_style(p, 6.0)),
             "Bảng lệnh nhanh (Ctrl+K)",
             p,
         );
@@ -3774,24 +3782,20 @@ impl MinKeyApp {
             _ => (IconKind::Moon, "Giao diện: Tối (Nhấn chuyển Sáng)"),
         };
         let theme_btn = tip(
-            button(icon(theme_icon, 14.0, subtle_icon_color))
+            button(icon(theme_icon, 13.5, subtle_icon_color))
                 .padding(Padding::from([5, 6]))
                 .on_press(Message::ToggleTheme)
-                .style(ghost_button_style(p, 8.0)),
+                .style(ghost_button_style(p, 6.0)),
             theme_tip,
             p,
         );
 
-        let win_icon_color = if p.is_dark {
-            p.text_secondary
-        } else {
-            p.text_primary
-        };
+        let win_icon_color = p.text_secondary;
         let min_btn = tip(
-            button(icon(IconKind::Minimize, 12.5, win_icon_color))
+            button(icon(IconKind::Minimize, 12.0, win_icon_color))
                 .padding(Padding::from([5, 7]))
                 .on_press(Message::MinimizeWindow(id))
-                .style(ghost_button_style(p, 8.0)),
+                .style(ghost_button_style(p, 6.0)),
             "Thu nhỏ",
             p,
         );
@@ -3803,12 +3807,12 @@ impl MinKeyApp {
                 } else {
                     IconKind::Maximize
                 },
-                12.0,
+                11.5,
                 win_icon_color,
             ))
             .padding(Padding::from([5, 7]))
             .on_press(Message::ToggleMaximizeWindow(id))
-            .style(ghost_button_style(p, 8.0)),
+            .style(ghost_button_style(p, 6.0)),
             if self.dashboard_maximized {
                 "Khôi phục kích thước"
             } else {
@@ -3818,7 +3822,7 @@ impl MinKeyApp {
         );
 
         let close_btn = tip(
-            button(icon(IconKind::Close, 13.0, win_icon_color))
+            button(icon(IconKind::Close, 12.5, win_icon_color))
                 .padding(Padding::from([5, 7]))
                 .on_press(Message::CloseDashboardToTray)
                 .style(close_window_button_style(p)),
@@ -3826,7 +3830,7 @@ impl MinKeyApp {
             p,
         );
 
-        top_controls = top_controls
+        right_controls = right_controls
             .push(perf_btn)
             .push(hook_btn)
             .push(cmd_btn)
@@ -3836,12 +3840,30 @@ impl MinKeyApp {
             .push(max_btn)
             .push(close_btn);
 
-        let top_strip = container(top_controls)
-            .width(Length::Fill)
-            .height(Length::Fixed(30.0))
-            .align_y(Alignment::Center);
+        let top_bar = container(
+            row![brand_drag, left_drag, nav_tabs, right_drag, right_controls]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(48.0))
+        .padding(Padding::from([0, 14]))
+        .style(move |_| container::Style {
+            background: Some(iced::Background::Color(p.bg_topbar)),
+            ..container::Style::default()
+        });
 
-        // 3. Main Tab Page Stage
+        let top_divider = container(space::horizontal())
+            .width(Length::Fill)
+            .height(Length::Fixed(1.0))
+            .style(move |_| container::Style {
+                background: Some(iced::Background::Color(p.border_subtle)),
+                ..container::Style::default()
+            });
+
+        // 2. Main Tab Page Stage (generous crafted whitespace, clean solid Warm Porcelain / Neutral Graphite canvas)
         let page: Element<'_, Message> = match self.active_tab {
             NavTab::Control => views::control_view::view(self, p),
             NavTab::Engine => views::engine_view::view(self, p),
@@ -3851,29 +3873,28 @@ impl MinKeyApp {
             NavTab::System => views::system_view::view(self, p),
         };
 
-        let right_stage = column![
-            top_strip,
-            container(page).width(Length::Fill).height(Length::Fill),
-        ]
-        .spacing(12)
-        .width(Length::Fill)
-        .height(Length::Fill);
+        let body_stage = container(page)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(Padding::from([16, 20]));
 
-        // 4. Atmospheric Liquid Glass Backdrop + Floating Foreground
-        let foreground = container(
-            row![left_rail, right_stage]
-                .spacing(20)
+        let is_lite = self.is_lite();
+        let root_shell = container(
+            column![top_bar, top_divider, body_stage]
                 .width(Length::Fill)
                 .height(Length::Fill),
         )
         .width(Length::Fill)
         .height(Length::Fill)
-        .padding(Padding::from([18, 20]))
         .style(move |_| container::Style {
-            background: None,
+            background: if is_lite {
+                Some(iced::Background::Color(p.bg_window))
+            } else {
+                None
+            },
             text_color: Some(p.text_primary),
             border: Border {
-                color: p.border_glass,
+                color: p.border_subtle,
                 width: 1.0,
                 radius: 0.0.into(),
             },
@@ -3881,17 +3902,16 @@ impl MinKeyApp {
         });
 
         let mut layers: Vec<Element<'_, Message>> = Vec::with_capacity(4);
-        if !p.is_lite {
+        if !is_lite {
             layers.push(
                 iced_image(self.backdrop_handle.clone())
                     .width(Length::Fill)
                     .height(Length::Fill)
-                    .content_fit(iced::ContentFit::Cover)
-                    .filter_method(iced_image::FilterMethod::Linear)
+                    .content_fit(iced::ContentFit::Fill)
                     .into(),
             );
         }
-        layers.push(foreground.into());
+        layers.push(root_shell.into());
 
         if let Some((tone, msg)) = &self.toast
             && !self.command_palette_open
@@ -4242,7 +4262,6 @@ mod tests {
         let p = PaletteTokens::build(true, AccentId::Sapphire, should_render_lite(false, true));
         assert!(p.is_lite);
         assert_eq!(p.card_shadow().blur_radius, 0.0);
-        assert_eq!(p.rail_shadow().blur_radius, 0.0);
         assert_eq!(p.popover_shadow().blur_radius, 0.0);
     }
 

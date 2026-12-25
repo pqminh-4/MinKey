@@ -10,7 +10,6 @@ description = "Native Windows low-level keyboard hook, atomic SendInput injector
 minkey-core = { path = "../minkey-core" }
 chrono.workspace = true
 serde.workspace = true
-thiserror.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

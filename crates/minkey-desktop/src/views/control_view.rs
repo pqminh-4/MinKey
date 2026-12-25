@@ -1,5 +1,5 @@
 use iced::widget::{button, column, container, row, space, text, text_input};
-use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Shadow};
+use iced::{Alignment, Background, Border, Element, Length, Padding, Shadow};
 use minkey_core::{Charset, InputMethod, Tone};
 
 use crate::app::{Message, MinKeyApp, NavTab, input_method_vn_name};
@@ -23,7 +23,7 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
     let plat = app.platform();
     let vi = eng.vietnamese_enabled;
 
-    let mut root = column![].spacing(18).width(Length::Fill).height(Length::Fill);
+    let mut root = column![].spacing(14).width(Length::Fill).height(Length::Fill);
 
     // Optional Active Bypass Warning Banner
     if let Some(reason) = &app.bypass_reason {
@@ -101,12 +101,12 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
             } else {
                 "Chế độ Tiếng Anh"
             })
-            .size(20.0)
+            .size(18.0)
             .font(bold_font())
             .color(p.text_primary),
             hero_meta_btn,
         ]
-        .spacing(4)
+        .spacing(3)
         .width(Length::Fill),
         method_control,
     ]
@@ -115,15 +115,15 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
 
     let hero_card = optical_glass_card(
         p,
-        20.0,
-        Padding::from([18, 22]),
+        14.0,
+        Padding::from([16, 18]),
         container(hero_row)
             .width(Length::Fill)
             .height(Length::Fill)
             .align_y(Alignment::Center),
     )
     .width(Length::Fill)
-    .height(Length::Fixed(118.0));
+    .height(Length::Fixed(94.0));
 
     root = root.push(hero_card);
 
@@ -165,11 +165,11 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
 
     let feature_grid = column![
         row![tile_smart_en, tile_per_app]
-            .spacing(16)
+            .spacing(12)
             .width(Length::Fill),
-        row![tile_hud, tile_game].spacing(16).width(Length::Fill),
+        row![tile_hud, tile_game].spacing(12).width(Length::Fill),
     ]
-    .spacing(16)
+    .spacing(12)
     .width(Length::Fill);
 
     root = root.push(feature_grid);
@@ -178,23 +178,15 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
     // ROW 3: Borderless Frosted Live Typing Sandbox + AST & Stats Telemetry
     // -------------------------------------------------------------------------
     let led_dot = container(space::horizontal())
-        .width(Length::Fixed(7.5))
-        .height(Length::Fixed(7.5))
+        .width(Length::Fixed(7.0))
+        .height(Length::Fixed(7.0))
         .style(move |_| container::Style {
             background: Some(Background::Color(p.ok)),
             border: Border {
                 radius: 999.0.into(),
                 ..Border::default()
             },
-            shadow: if p.is_lite {
-                Shadow::default()
-            } else {
-                Shadow {
-                    color: Color { a: 0.85, ..p.ok },
-                    offset: iced::Vector::ZERO,
-                    blur_radius: 7.0,
-                }
-            },
+            shadow: Shadow::default(),
             ..container::Style::default()
         });
 
@@ -298,8 +290,8 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
 
     let sandbox_card = optical_glass_card(
         p,
-        20.0,
-        Padding::from([18, 22]),
+        14.0,
+        Padding::from([16, 18]),
         column![
             sandbox_header,
             sandbox_input,
@@ -320,27 +312,19 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
 
 fn syllable_chip<'a>(p: PaletteTokens, label: &'a str, highlight: bool) -> Element<'a, Message> {
     let (bg, border_c, fg) = if highlight {
-        (
-            Color::from_rgba(1.0, 1.0, 1.0, if p.is_dark { 0.16 } else { 0.72 }),
-            p.border_glass,
-            p.text_primary,
-        )
+        (p.accent_soft, p.accent_border, p.accent_text)
     } else {
-        (
-            Color::from_rgba(1.0, 1.0, 1.0, if p.is_dark { 0.10 } else { 0.54 }),
-            p.border_subtle,
-            p.text_secondary,
-        )
+        (p.bg_recessed, p.border_subtle, p.text_secondary)
     };
 
-    container(text(label).size(11.5).font(semibold_font()).color(fg))
-        .padding(Padding::from([3, 10]))
+    container(text(label).size(11.0).font(semibold_font()).color(fg))
+        .padding(Padding::from([3, 8]))
         .style(move |_| container::Style {
             background: Some(Background::Color(bg)),
             border: Border {
                 color: border_c,
                 width: 1.0,
-                radius: 999.0.into(),
+                radius: 6.0.into(),
             },
             ..container::Style::default()
         })

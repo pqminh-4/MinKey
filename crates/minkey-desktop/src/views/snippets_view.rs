@@ -413,7 +413,7 @@ fn category_chip<'a>(
             .font(if active {
                 semibold_font()
             } else {
-                iced::Font::with_name("Segoe UI")
+                iced::Font::with_name("Inter")
             }),
     )
     .padding(Padding::from([4, 10]))

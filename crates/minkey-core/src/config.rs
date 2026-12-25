@@ -79,6 +79,49 @@ impl CustomKeymap {
         .iter()
         .any(|k| k.to_ascii_lowercase() == lower)
     }
+
+    /// Returns duplicate bindings where the same key (case-insensitive ASCII) is assigned
+    /// to incompatible actions (`breve_a` and `horn_ou` are intentionally allowed to share a key like `w`).
+    pub fn find_conflicts(&self) -> Vec<(char, Vec<&'static str>)> {
+        let bindings: [(&'static str, char); 12] = [
+            ("tone_sac", self.tone_sac),
+            ("tone_huyen", self.tone_huyen),
+            ("tone_hoi", self.tone_hoi),
+            ("tone_nga", self.tone_nga),
+            ("tone_nang", self.tone_nang),
+            ("remove_tone", self.remove_tone),
+            ("circumflex_a", self.circumflex_a),
+            ("circumflex_e", self.circumflex_e),
+            ("circumflex_o", self.circumflex_o),
+            ("breve_a", self.breve_a),
+            ("horn_ou", self.horn_ou),
+            ("stroke_d", self.stroke_d),
+        ];
+        let mut groups: Vec<(char, Vec<&'static str>)> = Vec::new();
+        for (name, key) in bindings {
+            let norm = key.to_ascii_lowercase();
+            if let Some((_, names)) = groups.iter_mut().find(|(k, _)| *k == norm) {
+                names.push(name);
+            } else {
+                groups.push((norm, vec![name]));
+            }
+        }
+        groups
+            .into_iter()
+            .filter(|(_, names)| {
+                if names.len() <= 1 {
+                    return false;
+                }
+                // Sharing a key exclusively among `circumflex_*` (e.g. `6` or `^`)
+                // or between `breve_a` & `horn_ou` (e.g. `w`) is valid by design.
+                let all_circumflex = names
+                    .iter()
+                    .all(|n| matches!(*n, "circumflex_a" | "circumflex_e" | "circumflex_o"));
+                let breve_and_horn_only = names.iter().all(|n| matches!(*n, "breve_a" | "horn_ou"));
+                !(all_circumflex || breve_and_horn_only)
+            })
+            .collect()
+    }
 }
 
 impl Default for CustomKeymap {

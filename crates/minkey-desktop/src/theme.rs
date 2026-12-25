@@ -1,8 +1,7 @@
-use iced::gradient::Linear;
 use iced::widget::{
     button, container, image as iced_image, pick_list, scrollable, text_editor, text_input, toggler,
 };
-use iced::{Background, Border, Color, Gradient, Radians, Shadow, Theme, Vector};
+use iced::{Background, Border, Color, Shadow, Theme, Vector};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccentId {
@@ -36,7 +35,7 @@ impl AccentId {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Sapphire => "Sapphire",
+            Self::Sapphire => "Cobalt",
             Self::Indigo => "Indigo",
             Self::Emerald => "Emerald",
             Self::Amber => "Amber",
@@ -45,15 +44,16 @@ impl AccentId {
     }
 
     pub const ALL: [AccentId; 5] = [
-        Self::Sapphire,
         Self::Indigo,
+        Self::Sapphire,
         Self::Emerald,
         Self::Amber,
         Self::Rose,
     ];
 }
 
-/// Complete optical token sheet faithfully matched to Concept A (Apple Liquid Glass / VisionOS).
+/// Crafted Studio Minimalism palette sheet for MinKey (Warm Porcelain Light · Neutral Graphite Dark).
+/// Zero neon glows, zero blue-tinted AI dark surfaces, strict WCAG AA/AAA readability.
 #[derive(Debug, Clone, Copy)]
 pub struct PaletteTokens {
     pub is_dark: bool,
@@ -61,7 +61,7 @@ pub struct PaletteTokens {
     #[allow(dead_code)]
     pub accent_id: AccentId,
 
-    // Luminous Misty Frosted Glass Surface Hierarchy
+    // Clean Neutral Surface Hierarchy
     pub bg_window: Color,
     pub bg_topbar: Color,
     pub bg_rail_top: Color,
@@ -78,8 +78,7 @@ pub struct PaletteTokens {
     pub bg_elevated: Color,
     pub bg_overlay: Color,
 
-    // Specular Cut-Glass Rim Borders (Top-Lit Fresnel)
-    pub border_glass: Color,
+    // Hairline Neutral Borders
     pub border_glass_bright: Color,
     pub border_subtle: Color,
     pub border_default: Color,
@@ -92,17 +91,16 @@ pub struct PaletteTokens {
     pub text_muted: Color,
     pub text_on_accent: Color,
 
-    // Primary Accent tones
+    // Restrained Studio Accent Tones
     pub accent: Color,
     pub accent_hover: Color,
     pub accent_deep: Color,
     pub accent_light: Color,
-    pub accent_glow: Color,
     pub accent_soft: Color,
     pub accent_border: Color,
     pub accent_text: Color,
 
-    // Signature Concept A backlit feature tints
+    // Restrained Feature Icon Tints (muted studio tones, zero neon)
     pub feat_cyan: Color,
     pub feat_violet: Color,
     pub feat_emerald: Color,
@@ -153,9 +151,9 @@ pub fn contrast_ratio(a: Color, b: Color) -> f32 {
     (hi + 0.05) / (lo + 0.05)
 }
 
-/// Picks crisp white or deep obsidian ink for highest WCAG AA/AAA readability on solid accents (`BUG-18`).
+/// Picks crisp white or deep charcoal ink for highest WCAG AA/AAA readability on solid accents.
 pub fn best_contrast_ink(bg: Color) -> Color {
-    let dark_ink = rgb8(11, 18, 32);
+    let dark_ink = rgb8(17, 18, 20);
     if contrast_ratio(Color::WHITE, bg) >= contrast_ratio(dark_ink, bg) {
         Color::WHITE
     } else {
@@ -170,245 +168,217 @@ impl PaletteTokens {
             accent_hover,
             accent_deep,
             accent_light,
-            accent_glow,
             accent_text,
             accent_soft,
             accent_border,
         ) = match (is_dark, accent_id) {
-            (true, AccentId::Sapphire) => (
-                rgb8(64, 184, 246),
-                rgb8(42, 158, 232),
-                rgb8(26, 108, 192),
-                rgb8(152, 226, 255),
-                rgb8(76, 212, 252),
-                rgb8(156, 224, 255),
-                rgba8(84, 198, 250, 0.24),
-                rgba8(158, 226, 255, 0.48),
-            ),
-            (false, AccentId::Sapphire) => (
-                rgb8(14, 104, 212),
-                rgb8(12, 86, 186),
-                rgb8(12, 68, 156),
-                rgb8(44, 134, 236),
-                rgb8(56, 174, 248),
-                rgb8(12, 82, 184),
-                rgba8(37, 134, 246, 0.14),
-                rgba8(37, 134, 246, 0.36),
-            ),
             (true, AccentId::Indigo) => (
-                rgb8(136, 142, 255),
-                rgb8(116, 122, 246),
-                rgb8(76, 70, 214),
-                rgb8(182, 192, 255),
-                rgb8(146, 154, 255),
-                rgb8(192, 202, 255),
-                rgba8(124, 128, 254, 0.24),
-                rgba8(176, 188, 255, 0.48),
+                rgb8(88, 86, 214),
+                rgb8(76, 74, 198),
+                rgb8(67, 56, 202),
+                rgb8(129, 140, 248),
+                rgb8(165, 180, 252),
+                rgba8(129, 140, 248, 0.14),
+                rgba8(129, 140, 248, 0.32),
             ),
             (false, AccentId::Indigo) => (
                 rgb8(79, 70, 229),
                 rgb8(67, 56, 202),
                 rgb8(55, 48, 163),
-                rgb8(99, 92, 240),
                 rgb8(99, 102, 241),
                 rgb8(67, 56, 202),
-                rgba8(79, 70, 229, 0.13),
-                rgba8(79, 70, 229, 0.34),
+                rgba8(79, 70, 229, 0.09),
+                rgba8(79, 70, 229, 0.26),
+            ),
+            (true, AccentId::Sapphire) => (
+                rgb8(37, 99, 235),
+                rgb8(29, 78, 216),
+                rgb8(30, 64, 175),
+                rgb8(96, 165, 250),
+                rgb8(147, 197, 253),
+                rgba8(96, 165, 250, 0.14),
+                rgba8(96, 165, 250, 0.32),
+            ),
+            (false, AccentId::Sapphire) => (
+                rgb8(37, 99, 235),
+                rgb8(29, 78, 216),
+                rgb8(30, 64, 175),
+                rgb8(59, 130, 246),
+                rgb8(29, 78, 216),
+                rgba8(37, 99, 235, 0.09),
+                rgba8(37, 99, 235, 0.26),
             ),
             (true, AccentId::Emerald) => (
-                rgb8(42, 214, 160),
-                rgb8(26, 192, 140),
-                rgb8(8, 128, 96),
-                rgb8(126, 240, 198),
-                rgb8(62, 228, 176),
-                rgb8(128, 242, 200),
-                rgba8(32, 204, 152, 0.22),
-                rgba8(124, 238, 196, 0.46),
+                rgb8(16, 185, 129),
+                rgb8(52, 211, 153),
+                rgb8(4, 120, 87),
+                rgb8(52, 211, 153),
+                rgb8(110, 231, 183),
+                rgba8(52, 211, 153, 0.14),
+                rgba8(52, 211, 153, 0.32),
             ),
             (false, AccentId::Emerald) => (
-                rgb8(4, 120, 87),
-                rgb8(4, 98, 72),
-                rgb8(6, 78, 59),
-                rgb8(16, 148, 108),
-                rgb8(16, 185, 129),
-                rgb8(4, 108, 78),
-                rgba8(5, 150, 105, 0.13),
-                rgba8(5, 150, 105, 0.34),
+                rgb8(21, 128, 61),
+                rgb8(22, 101, 52),
+                rgb8(20, 83, 45),
+                rgb8(22, 163, 74),
+                rgb8(21, 128, 61),
+                rgba8(21, 128, 61, 0.09),
+                rgba8(21, 128, 61, 0.25),
             ),
             (true, AccentId::Amber) => (
-                rgb8(248, 168, 28),
-                rgb8(232, 146, 18),
-                rgb8(168, 82, 14),
-                rgb8(254, 218, 114),
-                rgb8(252, 196, 48),
-                rgb8(254, 220, 124),
-                rgba8(248, 168, 28, 0.22),
-                rgba8(253, 214, 92, 0.46),
+                rgb8(245, 158, 11),
+                rgb8(251, 191, 36),
+                rgb8(180, 83, 9),
+                rgb8(251, 191, 36),
+                rgb8(252, 211, 77),
+                rgba8(245, 158, 11, 0.14),
+                rgba8(245, 158, 11, 0.32),
             ),
             (false, AccentId::Amber) => (
-                rgb8(168, 76, 4),
-                rgb8(142, 62, 4),
+                rgb8(180, 83, 9),
+                rgb8(146, 64, 14),
                 rgb8(120, 53, 15),
-                rgb8(194, 96, 10),
-                rgb8(245, 158, 11),
-                rgb8(154, 68, 6),
-                rgba8(217, 119, 6, 0.13),
-                rgba8(217, 119, 6, 0.34),
+                rgb8(217, 119, 6),
+                rgb8(146, 64, 14),
+                rgba8(180, 83, 9, 0.09),
+                rgba8(180, 83, 9, 0.26),
             ),
             (true, AccentId::Rose) => (
-                rgb8(252, 98, 128),
-                rgb8(242, 76, 108),
-                rgb8(164, 22, 60),
-                rgb8(254, 164, 182),
-                rgb8(252, 122, 144),
-                rgb8(254, 182, 196),
-                rgba8(246, 76, 108, 0.22),
-                rgba8(252, 134, 156, 0.46),
+                rgb8(225, 29, 72),
+                rgb8(190, 18, 60),
+                rgb8(159, 18, 57),
+                rgb8(251, 113, 133),
+                rgb8(253, 164, 175),
+                rgba8(244, 63, 94, 0.14),
+                rgba8(244, 63, 94, 0.32),
             ),
             (false, AccentId::Rose) => (
-                rgb8(204, 22, 64),
-                rgb8(178, 16, 56),
-                rgb8(148, 14, 50),
-                rgb8(226, 46, 86),
-                rgb8(244, 63, 94),
-                rgb8(180, 18, 58),
-                rgba8(225, 29, 72, 0.12),
-                rgba8(225, 29, 72, 0.32),
+                rgb8(190, 18, 60),
+                rgb8(159, 18, 57),
+                rgb8(136, 19, 55),
+                rgb8(225, 29, 72),
+                rgb8(159, 18, 57),
+                rgba8(190, 18, 60, 0.09),
+                rgba8(190, 18, 60, 0.26),
             ),
         };
 
         let text_on_accent = best_contrast_ink(accent);
 
-        let lite_window_bg = match (is_dark, accent_id) {
-            (true, AccentId::Sapphire) => rgb8(28, 48, 76),
-            (true, AccentId::Indigo) => rgb8(32, 40, 74),
-            (true, AccentId::Emerald) => rgb8(24, 52, 66),
-            (true, AccentId::Amber) => rgb8(40, 38, 60),
-            (true, AccentId::Rose) => rgb8(42, 34, 62),
-            (false, AccentId::Sapphire) => rgb8(219, 234, 250),
-            (false, AccentId::Indigo) => rgb8(224, 230, 251),
-            (false, AccentId::Emerald) => rgb8(218, 242, 238),
-            (false, AccentId::Amber) => rgb8(244, 237, 228),
-            (false, AccentId::Rose) => rgb8(244, 232, 242),
-        };
-
         let mut tokens = if is_dark {
-            // Matched 1:1 to Concept A Demo — Airy Luminous Frosted Slate-Sapphire Glass
+            // macOS Sequoia / Arc Dark Slate-Graphite (soft 2-tone wash shines through 84% glass cards)
             Self {
                 is_dark: true,
                 is_lite,
                 accent_id,
-                bg_window: if is_lite { lite_window_bg } else { rgb8(24, 42, 66) },
-                bg_topbar: rgba8(28, 48, 74, 0.28),
-                bg_rail_top: rgba8(116, 148, 182, 0.22),
-                bg_rail_bottom: rgba8(56, 84, 116, 0.28),
-                bg_glass_top: rgba8(214, 234, 250, 0.165),
-                bg_glass_bottom: rgba8(158, 194, 226, 0.085),
-                bg_glass_hover_top: rgba8(226, 242, 255, 0.225),
-                bg_glass_hover_bottom: rgba8(178, 212, 242, 0.125),
-                bg_bento_hover: rgba8(120, 158, 196, 0.28),
-                bg_recessed: rgba8(20, 36, 58, 0.34),
-                bg_pill_track: rgba8(22, 38, 62, 0.26),
-                bg_pill_active_top: rgba8(225, 242, 255, 0.28),
-                bg_pill_active_bottom: rgba8(168, 212, 246, 0.15),
-                bg_elevated: rgba8(116, 152, 188, 0.28),
-                bg_overlay: rgb8(24, 40, 64),
-                border_glass: rgba8(230, 244, 255, 0.24),
-                border_glass_bright: rgba8(242, 250, 255, 0.42),
-                border_subtle: rgba8(218, 236, 252, 0.16),
-                border_default: rgba8(226, 242, 255, 0.24),
-                border_strong: rgba8(240, 250, 255, 0.40),
-                dwm_border_rgb: (106, 138, 172),
-                text_primary: rgb8(246, 250, 255),
-                text_secondary: rgb8(214, 228, 244),
-                text_muted: rgb8(188, 208, 228),
+                bg_window: rgb8(17, 19, 24),             // #111318
+                bg_topbar: rgba8(20, 22, 28, 0.80),      // Translucent Sequoia chrome
+                bg_rail_top: rgba8(20, 22, 28, 0.82),
+                bg_rail_bottom: rgba8(18, 20, 26, 0.86),
+                bg_glass_top: rgba8(31, 34, 42, 0.84),   // 84% soft glass top
+                bg_glass_bottom: rgba8(24, 26, 33, 0.87),// 2.5% vertical satin depth
+                bg_glass_hover_top: rgba8(40, 44, 54, 0.88),
+                bg_glass_hover_bottom: rgba8(33, 36, 45, 0.90),
+                bg_bento_hover: rgba8(40, 44, 54, 0.88),
+                bg_recessed: rgba8(17, 19, 24, 0.68),
+                bg_pill_track: rgba8(16, 18, 23, 0.64),
+                bg_pill_active_top: rgba8(44, 48, 60, 0.94),
+                bg_pill_active_bottom: rgba8(36, 40, 50, 0.94),
+                bg_elevated: rgba8(34, 37, 46, 0.94),
+                bg_overlay: rgba8(28, 31, 39, 0.96),
+                border_glass_bright: rgba8(255, 255, 255, 0.14),
+                border_subtle: rgba8(255, 255, 255, 0.085),
+                border_default: rgba8(255, 255, 255, 0.125),
+                border_strong: rgba8(255, 255, 255, 0.20),
+                dwm_border_rgb: (46, 50, 62),
+                text_primary: rgb8(244, 246, 250),
+                text_secondary: rgb8(180, 186, 198),
+                text_muted: rgb8(142, 149, 164),
                 text_on_accent,
                 accent,
                 accent_hover,
                 accent_deep,
                 accent_light,
-                accent_glow,
                 accent_soft,
                 accent_border,
                 accent_text,
-                feat_cyan: rgb8(68, 204, 250),
-                feat_violet: rgb8(130, 122, 255),
-                feat_emerald: rgb8(56, 222, 154),
-                feat_amber: rgb8(245, 168, 42),
-                ok: rgb8(64, 228, 162),
-                ok_bg: rgba8(28, 204, 144, 0.20),
-                ok_border: rgba8(88, 236, 180, 0.42),
-                warn: rgb8(252, 202, 68),
-                warn_bg: rgba8(245, 168, 20, 0.20),
-                warn_border: rgba8(252, 202, 68, 0.42),
-                err: rgb8(254, 142, 160),
-                err_bg: rgba8(244, 63, 94, 0.20),
-                err_border: rgba8(254, 142, 160, 0.44),
-                toggle_off_bg: rgba8(204, 224, 244, 0.24),
-                toggle_off_knob: rgb8(232, 242, 252),
+                // macOS System Settings semantic muted tones
+                feat_cyan: rgb8(96, 165, 250),    // Cobalt Sapphire
+                feat_violet: rgb8(129, 140, 248), // Soft Periwinkle Indigo
+                feat_emerald: rgb8(45, 212, 191), // Sequoia Teal
+                feat_amber: rgb8(251, 191, 36),   // Warm Amber
+                ok: rgb8(52, 211, 153),
+                ok_bg: rgba8(16, 185, 129, 0.14),
+                ok_border: rgba8(52, 211, 153, 0.30),
+                warn: rgb8(251, 191, 36),
+                warn_bg: rgba8(245, 158, 11, 0.14),
+                warn_border: rgba8(251, 191, 36, 0.30),
+                err: rgb8(248, 113, 113),
+                err_bg: rgba8(239, 68, 68, 0.14),
+                err_border: rgba8(248, 113, 113, 0.30),
+                toggle_off_bg: rgb8(52, 56, 67),
+                toggle_off_knob: rgb8(220, 224, 232),
             }
         } else {
-            // Luminous Frosted Glacial Glass Light Twin
+            // macOS Sequoia / Arc Light Mist (2-tone gentle cobalt-porcelain wash through 85% glass cards)
             Self {
                 is_dark: false,
                 is_lite,
                 accent_id,
-                bg_window: if is_lite { lite_window_bg } else { rgb8(226, 238, 252) },
-                bg_topbar: rgba8(255, 255, 255, 0.42),
-                bg_rail_top: rgba8(255, 255, 255, 0.72),
-                bg_rail_bottom: rgba8(238, 246, 255, 0.56),
-                bg_glass_top: rgba8(255, 255, 255, 0.80),
-                bg_glass_bottom: rgba8(240, 247, 255, 0.58),
-                bg_glass_hover_top: rgba8(255, 255, 255, 0.90),
-                bg_glass_hover_bottom: rgba8(246, 250, 255, 0.74),
-                bg_bento_hover: rgba8(255, 255, 255, 0.86),
-                bg_recessed: rgba8(210, 226, 246, 0.46),
-                bg_pill_track: rgba8(206, 222, 244, 0.44),
+                bg_window: rgb8(245, 246, 250),          // #F5F6FA
+                bg_topbar: rgba8(250, 250, 253, 0.78),   // Translucent frosted top chrome
+                bg_rail_top: rgba8(248, 249, 252, 0.80),
+                bg_rail_bottom: rgba8(244, 245, 249, 0.84),
+                bg_glass_top: rgba8(255, 255, 255, 0.88),// 88% airy frosted card top
+                bg_glass_bottom: rgba8(252, 253, 255, 0.82),
+                bg_glass_hover_top: rgba8(255, 255, 255, 0.96),
+                bg_glass_hover_bottom: rgba8(246, 248, 253, 0.92),
+                bg_bento_hover: rgba8(255, 255, 255, 0.95),
+                bg_recessed: rgba8(236, 239, 246, 0.66),
+                bg_pill_track: rgba8(229, 233, 242, 0.72),
                 bg_pill_active_top: rgba8(255, 255, 255, 0.96),
-                bg_pill_active_bottom: rgba8(240, 248, 255, 0.84),
-                bg_elevated: rgba8(255, 255, 255, 0.82),
-                bg_overlay: rgb8(246, 250, 255),
-                border_glass: rgba8(255, 255, 255, 0.90),
-                border_glass_bright: Color::WHITE,
-                border_subtle: rgba8(148, 176, 214, 0.34),
-                border_default: rgba8(136, 164, 204, 0.46),
-                border_strong: rgba8(96, 128, 176, 0.62),
-                dwm_border_rgb: (196, 214, 236),
-                text_primary: rgb8(15, 23, 42),
-                text_secondary: rgb8(46, 62, 86),
-                text_muted: rgb8(70, 88, 114),
+                bg_pill_active_bottom: rgba8(250, 251, 254, 0.94),
+                bg_elevated: rgba8(255, 255, 255, 0.95),
+                bg_overlay: rgba8(255, 255, 255, 0.97),
+                border_glass_bright: rgba8(255, 255, 255, 0.92),
+                border_subtle: rgba8(28, 36, 56, 0.085),
+                border_default: rgba8(28, 36, 56, 0.13),
+                border_strong: rgba8(28, 36, 56, 0.21),
+                dwm_border_rgb: (214, 219, 230),
+                text_primary: rgb8(20, 23, 31),
+                text_secondary: rgb8(71, 78, 94),
+                text_muted: rgb8(97, 105, 122),
                 text_on_accent,
                 accent,
                 accent_hover,
                 accent_deep,
                 accent_light,
-                accent_glow,
                 accent_soft,
                 accent_border,
                 accent_text,
-                feat_cyan: rgb8(14, 140, 214),
-                feat_violet: rgb8(92, 82, 228),
-                feat_emerald: rgb8(10, 152, 104),
-                feat_amber: rgb8(194, 96, 8),
-                ok: rgb8(4, 120, 84),
-                ok_bg: rgba8(16, 185, 129, 0.14),
-                ok_border: rgba8(16, 185, 129, 0.34),
-                warn: rgb8(164, 72, 6),
-                warn_bg: rgba8(245, 158, 11, 0.14),
-                warn_border: rgba8(217, 119, 6, 0.34),
-                err: rgb8(186, 18, 58),
-                err_bg: rgba8(244, 63, 94, 0.12),
-                err_border: rgba8(225, 29, 72, 0.36),
-                toggle_off_bg: rgba8(148, 168, 198, 0.42),
+                // macOS System Settings semantic muted tones (Light high-contrast)
+                feat_cyan: rgb8(37, 99, 235),     // Cobalt Sapphire
+                feat_violet: rgb8(79, 70, 229),   // Studio Indigo
+                feat_emerald: rgb8(13, 148, 136), // Deep Teal
+                feat_amber: rgb8(217, 119, 6),    // Warm Amber
+                ok: rgb8(15, 118, 110),
+                ok_bg: rgba8(13, 148, 136, 0.10),
+                ok_border: rgba8(13, 148, 136, 0.26),
+                warn: rgb8(180, 83, 9),
+                warn_bg: rgba8(180, 83, 9, 0.10),
+                warn_border: rgba8(180, 83, 9, 0.26),
+                err: rgb8(185, 28, 28),
+                err_bg: rgba8(220, 38, 38, 0.09),
+                err_border: rgba8(220, 38, 38, 0.26),
+                toggle_off_bg: rgb8(206, 211, 222),
                 toggle_off_knob: Color::WHITE,
             }
         };
 
-        // In Lite (`tiny-skia` CPU) mode, pre-composite translucent card/rail/row fills over
-        // `bg_window` into 100% opaque RGB colors so `tiny-skia` uses its fast SIMD overwrite
-        // path instead of reading & alpha-blending destination pixels on every card and row.
         if is_lite {
             let bg = tokens.bg_window;
+            let card = tokens.bg_glass_top;
             tokens.bg_topbar = preblend_opaque(tokens.bg_topbar, bg);
             tokens.bg_rail_top = preblend_opaque(tokens.bg_rail_top, bg);
             tokens.bg_rail_bottom = preblend_opaque(tokens.bg_rail_bottom, bg);
@@ -417,17 +387,16 @@ impl PaletteTokens {
             tokens.bg_glass_hover_top = preblend_opaque(tokens.bg_glass_hover_top, bg);
             tokens.bg_glass_hover_bottom = preblend_opaque(tokens.bg_glass_hover_bottom, bg);
             tokens.bg_bento_hover = preblend_opaque(tokens.bg_bento_hover, bg);
-            let card_mid = preblend_opaque(tokens.bg_glass_top, bg);
-            tokens.bg_recessed = preblend_opaque(tokens.bg_recessed, card_mid);
-            tokens.bg_pill_track = preblend_opaque(tokens.bg_pill_track, card_mid);
-            tokens.bg_pill_active_top = preblend_opaque(tokens.bg_pill_active_top, card_mid);
-            tokens.bg_pill_active_bottom = preblend_opaque(tokens.bg_pill_active_bottom, card_mid);
+            tokens.bg_recessed = preblend_opaque(tokens.bg_recessed, card);
+            tokens.bg_pill_track = preblend_opaque(tokens.bg_pill_track, card);
+            tokens.bg_pill_active_top = preblend_opaque(tokens.bg_pill_active_top, card);
+            tokens.bg_pill_active_bottom = preblend_opaque(tokens.bg_pill_active_bottom, card);
             tokens.bg_elevated = preblend_opaque(tokens.bg_elevated, bg);
-            tokens.accent_soft = preblend_opaque(tokens.accent_soft, card_mid);
-            tokens.ok_bg = preblend_opaque(tokens.ok_bg, card_mid);
-            tokens.warn_bg = preblend_opaque(tokens.warn_bg, card_mid);
-            tokens.err_bg = preblend_opaque(tokens.err_bg, card_mid);
-            tokens.toggle_off_bg = preblend_opaque(tokens.toggle_off_bg, card_mid);
+            tokens.accent_soft = preblend_opaque(tokens.accent_soft, card);
+            tokens.ok_bg = preblend_opaque(tokens.ok_bg, card);
+            tokens.warn_bg = preblend_opaque(tokens.warn_bg, card);
+            tokens.err_bg = preblend_opaque(tokens.err_bg, card);
+            tokens.toggle_off_bg = preblend_opaque(tokens.toggle_off_bg, card);
         }
 
         tokens
@@ -436,9 +405,9 @@ impl PaletteTokens {
     pub fn iced_theme(self) -> Theme {
         Theme::custom(
             if self.is_dark {
-                "MinKey Liquid Glass Dark".to_string()
+                "MinKey Graphite Dark".to_string()
             } else {
-                "MinKey Liquid Glass Light".to_string()
+                "MinKey Porcelain Light".to_string()
             },
             iced::theme::Palette {
                 background: self.bg_window,
@@ -456,33 +425,15 @@ impl PaletteTokens {
             Shadow::default()
         } else if self.is_dark {
             Shadow {
-                color: rgba8(6, 14, 28, 0.28),
-                offset: Vector::new(0.0, 8.0),
-                blur_radius: 22.0,
+                color: rgba8(0, 0, 0, 0.24),
+                offset: Vector::new(0.0, 2.0),
+                blur_radius: 8.0,
             }
         } else {
             Shadow {
-                color: rgba8(24, 52, 104, 0.085),
-                offset: Vector::new(0.0, 6.0),
-                blur_radius: 18.0,
-            }
-        }
-    }
-
-    pub fn rail_shadow(self) -> Shadow {
-        if self.is_lite {
-            Shadow::default()
-        } else if self.is_dark {
-            Shadow {
-                color: rgba8(4, 12, 26, 0.32),
-                offset: Vector::new(0.0, 10.0),
-                blur_radius: 26.0,
-            }
-        } else {
-            Shadow {
-                color: rgba8(24, 52, 104, 0.10),
-                offset: Vector::new(0.0, 8.0),
-                blur_radius: 22.0,
+                color: rgba8(24, 24, 27, 0.045),
+                offset: Vector::new(0.0, 2.0),
+                blur_radius: 8.0,
             }
         }
     }
@@ -492,23 +443,17 @@ impl PaletteTokens {
             Shadow::default()
         } else if self.is_dark {
             Shadow {
-                color: rgba8(2, 8, 20, 0.56),
-                offset: Vector::new(0.0, 14.0),
-                blur_radius: 34.0,
+                color: rgba8(0, 0, 0, 0.55),
+                offset: Vector::new(0.0, 12.0),
+                blur_radius: 30.0,
             }
         } else {
             Shadow {
-                color: rgba8(15, 30, 68, 0.18),
-                offset: Vector::new(0.0, 12.0),
-                blur_radius: 28.0,
+                color: rgba8(24, 24, 27, 0.14),
+                offset: Vector::new(0.0, 10.0),
+                blur_radius: 26.0,
             }
         }
-    }
-
-    /// Lightweight Liquid Glass backdrop background for `tiny-skia` CPU mode.
-    /// Uses opaque `bg_window` (already cleared in one `BlendMode::Source` pass by `tiny-skia`).
-    pub fn window_backdrop_solid(self) -> Background {
-        Background::Color(self.bg_window)
     }
 }
 
@@ -523,168 +468,62 @@ fn preblend_opaque(fg: Color, bg: Color) -> Color {
 }
 
 /* ============================================================================
-   Cached Misty Atmospheric Backdrop Generator (200 x 125 RGBA)
-   Faithfully reproduces Concept A's luminous twilight cobalt + misty teal sheen
+   macOS Sequoia / Arc Calm 2-Tone Ambient Wash (Zero Neon Orbs)
    ============================================================================ */
 
-pub const BACKDROP_W: u32 = 200;
-pub const BACKDROP_H: u32 = 125;
-
-type BackdropOrb = (f32, f32, f32, f32, f32, f32, f32);
+pub const BACKDROP_W: u32 = 160;
+pub const BACKDROP_H: u32 = 104;
 
 pub fn generate_liquid_glass_backdrop_bytes(is_dark: bool, accent: AccentId) -> Vec<u8> {
     let w = BACKDROP_W as usize;
     let h = BACKDROP_H as usize;
     let mut pixels = vec![0u8; w * h * 4];
 
-    // Brighter, mistier twilight slate-cobalt + luminous silvery-teal diagonal wash (matches Concept A!)
-    let (base_top, base_bot, orbs): ([f32; 3], [f32; 3], [BackdropOrb; 5]) =
-        match (is_dark, accent) {
-            (true, AccentId::Sapphire) => (
-                [30.0, 48.0, 74.0],
-                [26.0, 42.0, 68.0],
-                [
-                    (0.84, 0.18, 0.72, 74.0, 134.0, 166.0, 0.58), // luminous misty teal top-right wash
-                    (0.18, 0.30, 0.62, 52.0, 108.0, 178.0, 0.46), // glowing cobalt behind rail & VI orb
-                    (0.24, 0.86, 0.64, 86.0, 124.0, 166.0, 0.44), // soft silvery-slate mist bottom-left
-                    (0.76, 0.78, 0.60, 64.0, 114.0, 156.0, 0.38), // misty twilight cyan bottom-right
-                    (0.52, 0.48, 0.46, 36.0, 56.0, 90.0, 0.30),   // subtle deep center contrast pool
-                ],
-            ),
-            (true, AccentId::Indigo) => (
-                [32.0, 38.0, 72.0],
-                [26.0, 32.0, 64.0],
-                [
-                    (0.84, 0.18, 0.72, 86.0, 124.0, 186.0, 0.54),
-                    (0.18, 0.30, 0.62, 98.0, 96.0, 204.0, 0.46),
-                    (0.24, 0.86, 0.64, 112.0, 98.0, 178.0, 0.42),
-                    (0.76, 0.78, 0.60, 76.0, 108.0, 168.0, 0.36),
-                    (0.52, 0.48, 0.46, 36.0, 44.0, 84.0, 0.28),
-                ],
-            ),
-            (true, AccentId::Emerald) => (
-                [24.0, 50.0, 64.0],
-                [20.0, 42.0, 56.0],
-                [
-                    (0.84, 0.18, 0.72, 66.0, 152.0, 158.0, 0.54),
-                    (0.18, 0.30, 0.62, 42.0, 146.0, 128.0, 0.46),
-                    (0.24, 0.86, 0.64, 72.0, 132.0, 142.0, 0.42),
-                    (0.76, 0.78, 0.60, 56.0, 134.0, 124.0, 0.36),
-                    (0.52, 0.48, 0.46, 26.0, 58.0, 72.0, 0.28),
-                ],
-            ),
-            (true, AccentId::Amber) => (
-                [44.0, 40.0, 58.0],
-                [34.0, 34.0, 52.0],
-                [
-                    (0.84, 0.18, 0.72, 104.0, 124.0, 158.0, 0.50),
-                    (0.18, 0.30, 0.62, 164.0, 114.0, 68.0, 0.38),
-                    (0.24, 0.86, 0.64, 134.0, 104.0, 94.0, 0.38),
-                    (0.76, 0.78, 0.60, 96.0, 106.0, 142.0, 0.34),
-                    (0.52, 0.48, 0.46, 46.0, 44.0, 66.0, 0.26),
-                ],
-            ),
-            (true, AccentId::Rose) => (
-                [46.0, 34.0, 62.0],
-                [36.0, 30.0, 56.0],
-                [
-                    (0.84, 0.18, 0.72, 102.0, 122.0, 174.0, 0.50),
-                    (0.18, 0.30, 0.62, 166.0, 78.0, 122.0, 0.40),
-                    (0.24, 0.86, 0.64, 134.0, 92.0, 148.0, 0.38),
-                    (0.76, 0.78, 0.60, 96.0, 102.0, 154.0, 0.34),
-                    (0.52, 0.48, 0.46, 48.0, 38.0, 70.0, 0.26),
-                ],
-            ),
-            // Light Frosted Glacial Glass backdrops
-            (false, AccentId::Sapphire) => (
-                [218.0, 234.0, 250.0],
-                [230.0, 240.0, 252.0],
-                [
-                    (0.84, 0.18, 0.72, 148.0, 220.0, 244.0, 0.48),
-                    (0.18, 0.26, 0.64, 140.0, 198.0, 254.0, 0.44),
-                    (0.22, 0.86, 0.60, 184.0, 204.0, 252.0, 0.38),
-                    (0.78, 0.80, 0.60, 248.0, 252.0, 255.0, 0.54),
-                    (0.50, 0.50, 0.45, 224.0, 236.0, 250.0, 0.25),
-                ],
-            ),
-            (false, AccentId::Indigo) => (
-                [226.0, 230.0, 252.0],
-                [236.0, 238.0, 252.0],
-                [
-                    (0.84, 0.18, 0.72, 162.0, 212.0, 250.0, 0.44),
-                    (0.18, 0.26, 0.64, 174.0, 178.0, 254.0, 0.44),
-                    (0.22, 0.86, 0.60, 202.0, 186.0, 254.0, 0.36),
-                    (0.78, 0.80, 0.60, 248.0, 250.0, 255.0, 0.52),
-                    (0.50, 0.50, 0.45, 228.0, 234.0, 252.0, 0.24),
-                ],
-            ),
-            (false, AccentId::Emerald) => (
-                [218.0, 244.0, 240.0],
-                [230.0, 246.0, 244.0],
-                [
-                    (0.84, 0.18, 0.72, 152.0, 224.0, 240.0, 0.46),
-                    (0.18, 0.26, 0.64, 138.0, 228.0, 198.0, 0.42),
-                    (0.22, 0.86, 0.60, 172.0, 232.0, 222.0, 0.36),
-                    (0.78, 0.80, 0.60, 248.0, 254.0, 252.0, 0.54),
-                    (0.50, 0.50, 0.45, 224.0, 242.0, 240.0, 0.24),
-                ],
-            ),
-            (false, AccentId::Amber) => (
-                [246.0, 238.0, 228.0],
-                [248.0, 242.0, 236.0],
-                [
-                    (0.84, 0.18, 0.72, 188.0, 218.0, 246.0, 0.40),
-                    (0.18, 0.26, 0.64, 252.0, 210.0, 154.0, 0.42),
-                    (0.22, 0.86, 0.60, 248.0, 214.0, 184.0, 0.36),
-                    (0.78, 0.80, 0.60, 255.0, 252.0, 248.0, 0.54),
-                    (0.50, 0.50, 0.45, 244.0, 238.0, 232.0, 0.24),
-                ],
-            ),
-            (false, AccentId::Rose) => (
-                [246.0, 232.0, 240.0],
-                [246.0, 238.0, 246.0],
-                [
-                    (0.84, 0.18, 0.72, 180.0, 212.0, 250.0, 0.42),
-                    (0.18, 0.26, 0.64, 252.0, 182.0, 208.0, 0.42),
-                    (0.22, 0.86, 0.60, 224.0, 194.0, 248.0, 0.36),
-                    (0.78, 0.80, 0.60, 255.0, 250.0, 254.0, 0.54),
-                    (0.50, 0.50, 0.45, 244.0, 236.0, 244.0, 0.24),
-                ],
-            ),
+    // Curated 2-tone diagonal corner washes (subtle, organic, zero circular glow blobs)
+    let (base, wash_a, wash_b): ([f32; 3], [f32; 3], [f32; 3]) = if is_dark {
+        let base = [16.0, 18.0, 22.0];
+        let pair = match accent {
+            AccentId::Indigo => ([36.0, 34.0, 62.0], [22.0, 34.0, 48.0]),
+            AccentId::Emerald => ([18.0, 44.0, 40.0], [20.0, 30.0, 46.0]),
+            AccentId::Amber => ([46.0, 36.0, 24.0], [26.0, 28.0, 40.0]),
+            AccentId::Rose => ([46.0, 26.0, 36.0], [26.0, 26.0, 44.0]),
+            AccentId::Sapphire => ([22.0, 36.0, 60.0], [32.0, 30.0, 56.0]), // Cobalt + Periwinkle
         };
-
-    const BAYER: [[f32; 2]; 2] = [[-0.375, 0.125], [0.375, -0.125]];
+        (base, pair.0, pair.1)
+    } else {
+        let base = [246.0, 246.0, 249.0];
+        let pair = match accent {
+            AccentId::Indigo => ([232.0, 234.0, 250.0], [244.0, 238.0, 248.0]),
+            AccentId::Emerald => ([228.0, 245.0, 238.0], [234.0, 242.0, 248.0]),
+            AccentId::Amber => ([251.0, 242.0, 228.0], [243.0, 240.0, 234.0]),
+            AccentId::Rose => ([250.0, 234.0, 238.0], [242.0, 238.0, 248.0]),
+            AccentId::Sapphire => ([227.0, 237.0, 252.0], [238.0, 236.0, 250.0]), // Soft Cobalt Mist + Periwinkle
+        };
+        (base, pair.0, pair.1)
+    };
 
     for y in 0..h {
-        let ny = y as f32 / (h - 1) as f32;
+        let v = y as f32 / (h.saturating_sub(1).max(1) as f32);
+        let top_w = (1.0 - v).powf(1.25);
         for x in 0..w {
-            let nx = x as f32 / (w - 1) as f32;
-            let mut r = base_top[0] + (base_bot[0] - base_top[0]) * ny;
-            let mut g = base_top[1] + (base_bot[1] - base_top[1]) * ny;
-            let mut b = base_top[2] + (base_bot[2] - base_top[2]) * ny;
+            let u = x as f32 / (w.saturating_sub(1).max(1) as f32);
+            // Smooth 2-tone wash concentrated softly along top-left & top-right, settling into clean neutral below
+            let w1 = top_w * (1.0 - u) * 0.72 + (1.0 - v) * 0.14;
+            let w2 = top_w * u * 0.65 + v * u * 0.18;
+            let sum = (w1 + w2).min(0.88);
+            let wb = 1.0 - sum;
 
-            for &(cx, cy, rad, cr, cg, cb, strength) in &orbs {
-                let dx = (nx - cx) * 1.12;
-                let dy = ny - cy;
-                let dist = (dx * dx + dy * dy).sqrt() / rad;
-                if dist < 1.0 {
-                    let w_orb = ((1.0 + (std::f32::consts::PI * dist).cos()) * 0.5).powf(1.35)
-                        * strength;
-                    r += (cr - r) * w_orb;
-                    g += (cg - g) * w_orb;
-                    b += (cb - b) * w_orb;
-                }
-            }
+            let r = (base[0] * wb + wash_a[0] * w1 + wash_b[0] * w2).clamp(0.0, 255.0) as u8;
+            let g = (base[1] * wb + wash_a[1] * w1 + wash_b[1] * w2).clamp(0.0, 255.0) as u8;
+            let b = (base[2] * wb + wash_a[2] * w1 + wash_b[2] * w2).clamp(0.0, 255.0) as u8;
 
-            let d = BAYER[y & 1][x & 1];
             let idx = (y * w + x) * 4;
-            pixels[idx] = (r + d).clamp(0.0, 255.0) as u8;
-            pixels[idx + 1] = (g + d).clamp(0.0, 255.0) as u8;
-            pixels[idx + 2] = (b + d).clamp(0.0, 255.0) as u8;
+            pixels[idx] = r;
+            pixels[idx + 1] = g;
+            pixels[idx + 2] = b;
             pixels[idx + 3] = 255;
         }
     }
-
     pixels
 }
 
@@ -694,42 +533,45 @@ pub fn generate_liquid_glass_backdrop(is_dark: bool, accent: AccentId) -> iced_i
 }
 
 /* ============================================================================
-   Reusable Liquid Glass Widget Style Constructors
+   macOS Sequoia / Arc Tactile Glass & Satin Widget Styles
    ============================================================================ */
 
-pub fn glass_gradient(top: Color, bottom: Color) -> Background {
-    Background::Gradient(Gradient::Linear(
-        Linear::new(Radians(std::f32::consts::PI))
+pub fn satin_vertical(top: Color, bottom: Color) -> Background {
+    Background::Gradient(iced::Gradient::Linear(
+        iced::gradient::Linear::new(iced::Radians(std::f32::consts::PI))
             .add_stop(0.0, top)
             .add_stop(1.0, bottom),
     ))
 }
 
-/// Uses a GPU linear gradient in Quality mode and a fast SIMD single-color frosted blend
-/// in Lite (`tiny-skia`) mode to eliminate per-pixel CPU gradient math on every card/button.
-pub fn glass_fill(p: PaletteTokens, top: Color, bottom: Color) -> Background {
-    if p.is_lite {
-        let t = 0.42;
-        Background::Color(Color {
-            r: top.r + (bottom.r - top.r) * t,
-            g: top.g + (bottom.g - top.g) * t,
-            b: top.b + (bottom.b - top.b) * t,
-            a: top.a + (bottom.a - top.a) * t,
-        })
-    } else {
-        glass_gradient(top, bottom)
-    }
+pub fn satin_accent_bg(base: Color, lift: f32) -> Background {
+    let top = Color {
+        r: (base.r + (1.0 - base.r) * lift).min(1.0),
+        g: (base.g + (1.0 - base.g) * lift).min(1.0),
+        b: (base.b + (1.0 - base.b) * lift).min(1.0),
+        a: base.a,
+    };
+    let bot = Color {
+        r: (base.r * (1.0 - lift * 0.65)).max(0.0),
+        g: (base.g * (1.0 - lift * 0.65)).max(0.0),
+        b: (base.b * (1.0 - lift * 0.65)).max(0.0),
+        a: base.a,
+    };
+    satin_vertical(top, bot)
 }
 
-/// Translucent Liquid Glass card container (bright top sheen -> airy mist glass).
 pub fn bento_container_style(p: PaletteTokens) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
-        background: Some(glass_fill(p, p.bg_glass_top, p.bg_glass_bottom)),
+        background: Some(if p.is_lite {
+            Background::Color(p.bg_glass_top)
+        } else {
+            satin_vertical(p.bg_glass_top, p.bg_glass_bottom)
+        }),
         text_color: Some(p.text_primary),
         border: Border {
-            color: p.border_glass,
+            color: p.border_subtle,
             width: 1.0,
-            radius: 18.0.into(),
+            radius: 12.0.into(),
         },
         shadow: p.card_shadow(),
         snap: true,
@@ -755,7 +597,7 @@ pub fn pill_track_style(p: PaletteTokens, radius: f32) -> impl Fn(&Theme) -> con
         background: Some(Background::Color(p.bg_pill_track)),
         text_color: Some(p.text_secondary),
         border: Border {
-            color: p.border_glass,
+            color: p.border_subtle,
             width: 1.0,
             radius: radius.into(),
         },
@@ -769,17 +611,25 @@ pub fn primary_button_style(
     radius: f32,
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
-        let bg = match status {
-            button::Status::Hovered => glass_fill(p, p.accent_light, p.accent),
-            button::Status::Pressed => {
-                if p.is_dark {
+        let (bg, border_c) = match status {
+            button::Status::Hovered => (
+                if p.is_lite {
                     Background::Color(p.accent_hover)
                 } else {
-                    Background::Color(p.accent_deep)
-                }
-            }
-            button::Status::Disabled => Background::Color(p.bg_elevated),
-            button::Status::Active => glass_fill(p, p.accent, p.accent_hover),
+                    satin_accent_bg(p.accent_hover, 0.08)
+                },
+                rgba8(255, 255, 255, 0.24),
+            ),
+            button::Status::Pressed => (Background::Color(p.accent_deep), Color::TRANSPARENT),
+            button::Status::Disabled => (Background::Color(p.bg_recessed), p.border_subtle),
+            button::Status::Active => (
+                if p.is_lite {
+                    Background::Color(p.accent)
+                } else {
+                    satin_accent_bg(p.accent, 0.08)
+                },
+                rgba8(255, 255, 255, 0.20),
+            ),
         };
         let txt = if matches!(status, button::Status::Disabled) {
             p.text_muted
@@ -790,15 +640,19 @@ pub fn primary_button_style(
             background: Some(bg),
             text_color: txt,
             border: Border {
-                color: if matches!(status, button::Status::Disabled) {
-                    Color::TRANSPARENT
-                } else {
-                    rgba8(255, 255, 255, if p.is_dark { 0.26 } else { 0.32 })
-                },
+                color: border_c,
                 width: 1.0,
                 radius: radius.into(),
             },
-            shadow: Shadow::default(),
+            shadow: if p.is_lite || matches!(status, button::Status::Disabled) {
+                Shadow::default()
+            } else {
+                Shadow {
+                    color: rgba8(0, 0, 0, if p.is_dark { 0.28 } else { 0.10 }),
+                    offset: Vector::new(0.0, 2.0),
+                    blur_radius: 6.0,
+                }
+            },
             snap: true,
         }
     }
@@ -810,16 +664,10 @@ pub fn secondary_button_style(
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let (bg, border_c) = match status {
-            button::Status::Hovered => (
-                glass_fill(p, p.bg_glass_hover_top, p.bg_glass_hover_bottom),
-                p.border_glass_bright,
-            ),
+            button::Status::Hovered => (Background::Color(p.bg_glass_hover_top), p.border_strong),
             button::Status::Pressed => (Background::Color(p.bg_recessed), p.border_strong),
             button::Status::Disabled => (Background::Color(p.bg_recessed), p.border_subtle),
-            button::Status::Active => (
-                glass_fill(p, p.bg_glass_top, p.bg_glass_bottom),
-                p.border_glass,
-            ),
+            button::Status::Active => (Background::Color(p.bg_glass_top), p.border_default),
         };
         button::Style {
             background: Some(bg),
@@ -845,11 +693,7 @@ pub fn ghost_button_style(
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let bg = match status {
-            button::Status::Hovered => Some(glass_fill(
-                p,
-                p.bg_glass_hover_top,
-                p.bg_glass_hover_bottom,
-            )),
+            button::Status::Hovered => Some(Background::Color(p.bg_glass_hover_top)),
             button::Status::Pressed => Some(Background::Color(p.bg_recessed)),
             _ => None,
         };
@@ -862,12 +706,8 @@ pub fn ghost_button_style(
             background: bg,
             text_color: txt,
             border: Border {
-                color: if matches!(status, button::Status::Hovered) {
-                    p.border_subtle
-                } else {
-                    Color::TRANSPARENT
-                },
-                width: 1.0,
+                color: Color::TRANSPARENT,
+                width: 0.0,
                 radius: radius.into(),
             },
             shadow: Shadow::default(),
@@ -881,21 +721,20 @@ pub fn danger_button_style(
     radius: f32,
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
-        // Keep tinted danger fill on hover/pressed so `icon(..., p.err)` stays crisp & never vanishes (`BUG-18`).
         let (bg, border_c) = match status {
             button::Status::Hovered => (
                 if p.is_dark {
-                    rgba8(244, 63, 94, 0.34)
+                    rgba8(239, 68, 68, 0.24)
                 } else {
-                    rgba8(225, 29, 72, 0.22)
+                    rgba8(220, 38, 38, 0.16)
                 },
                 p.err,
             ),
             button::Status::Pressed => (
                 if p.is_dark {
-                    rgba8(244, 63, 94, 0.44)
+                    rgba8(239, 68, 68, 0.34)
                 } else {
-                    rgba8(225, 29, 72, 0.30)
+                    rgba8(220, 38, 38, 0.22)
                 },
                 p.err,
             ),
@@ -919,18 +758,17 @@ pub fn close_window_button_style(
     p: PaletteTokens,
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| match status {
-        // Tinted crimson hover keeps `icon(Close, ..., p.text_secondary)` legible in both Dark & Light (`BUG-18`).
         button::Status::Hovered | button::Status::Pressed => button::Style {
             background: Some(Background::Color(if p.is_dark {
-                rgba8(244, 63, 94, 0.36)
+                rgba8(239, 68, 68, 0.28)
             } else {
-                rgba8(225, 29, 72, 0.18)
+                rgba8(220, 38, 38, 0.14)
             })),
             text_color: p.err,
             border: Border {
-                color: p.err_border,
-                width: 1.0,
-                radius: 8.0.into(),
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: 6.0.into(),
             },
             shadow: Shadow::default(),
             snap: true,
@@ -939,7 +777,7 @@ pub fn close_window_button_style(
             background: None,
             text_color: p.text_secondary,
             border: Border {
-                radius: 8.0.into(),
+                radius: 6.0.into(),
                 ..Border::default()
             },
             shadow: Shadow::default(),
@@ -954,7 +792,7 @@ pub fn text_editor_style(
 ) -> impl Fn(&Theme, text_editor::Status) -> text_editor::Style {
     move |_, status| {
         let border_color = match status {
-            text_editor::Status::Focused { .. } => p.accent_light,
+            text_editor::Status::Focused { .. } => p.accent,
             text_editor::Status::Hovered => p.border_strong,
             _ => p.border_subtle,
         };
@@ -978,8 +816,8 @@ pub fn text_input_style(
 ) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
     move |_, status| {
         let border_color = match status {
-            text_input::Status::Focused { .. } => p.accent_light,
-            text_input::Status::Hovered => p.border_glass_bright,
+            text_input::Status::Focused { .. } => p.accent,
+            text_input::Status::Hovered => p.border_strong,
             _ => p.border_subtle,
         };
         text_input::Style {
@@ -997,7 +835,6 @@ pub fn text_input_style(
     }
 }
 
-/// 100% Borderless crystal-clear inline typing input floating directly on the Liquid Glass Sandbox card!
 pub fn sandbox_input_style(
     p: PaletteTokens,
 ) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
@@ -1018,9 +855,9 @@ pub fn sandbox_input_style(
 pub fn pick_list_style(p: PaletteTokens) -> impl Fn(&Theme, pick_list::Status) -> pick_list::Style {
     move |_, status| {
         let border_color = match status {
-            pick_list::Status::Opened { .. } => p.accent_light,
-            pick_list::Status::Hovered => p.border_glass_bright,
-            pick_list::Status::Active => p.border_glass,
+            pick_list::Status::Opened { .. } => p.accent,
+            pick_list::Status::Hovered => p.border_strong,
+            pick_list::Status::Active => p.border_default,
         };
         pick_list::Style {
             text_color: p.text_primary,
@@ -1030,7 +867,7 @@ pub fn pick_list_style(p: PaletteTokens) -> impl Fn(&Theme, pick_list::Status) -
             border: Border {
                 color: border_color,
                 width: 1.0,
-                radius: 999.0.into(),
+                radius: 8.0.into(),
             },
         }
     }
@@ -1042,7 +879,7 @@ pub fn pick_list_menu_style(p: PaletteTokens) -> impl Fn(&Theme) -> iced::overla
         border: Border {
             color: p.border_strong,
             width: 1.0,
-            radius: 12.0.into(),
+            radius: 10.0.into(),
         },
         text_color: p.text_primary,
         selected_text_color: p.text_on_accent,
@@ -1055,7 +892,6 @@ pub fn toggler_style(p: PaletteTokens) -> impl Fn(&Theme, toggler::Status) -> to
     colored_toggler_style(p, p.accent)
 }
 
-/// Concept A luminous pill switch (Cyan / Violet / Emerald / Slate) with glowing rim sheen.
 pub fn colored_toggler_style(
     p: PaletteTokens,
     active_color: Color,
@@ -1069,12 +905,7 @@ pub fn colored_toggler_style(
         let is_hovered = matches!(status, toggler::Status::Hovered { .. });
         let bg = if is_toggled {
             if is_hovered {
-                Color {
-                    r: (active_color.r * 1.08).min(1.0),
-                    g: (active_color.g * 1.08).min(1.0),
-                    b: (active_color.b * 1.08).min(1.0),
-                    a: 1.0,
-                }
+                p.accent_hover
             } else {
                 active_color
             }
@@ -1083,12 +914,8 @@ pub fn colored_toggler_style(
         };
         toggler::Style {
             background: Background::Color(bg),
-            background_border_width: 1.0,
-            background_border_color: if is_toggled {
-                rgba8(255, 255, 255, if p.is_dark { 0.34 } else { 0.28 })
-            } else {
-                p.border_glass
-            },
+            background_border_width: 0.0,
+            background_border_color: Color::TRANSPARENT,
             foreground: Background::Color(if is_toggled {
                 Color::WHITE
             } else {
@@ -1132,7 +959,7 @@ pub fn scrollable_style(
             auto_scroll: scrollable::AutoScroll {
                 background: Background::Color(p.bg_overlay),
                 border: Border {
-                    color: p.border_glass,
+                    color: p.border_default,
                     width: 1.0,
                     radius: 8.0.into(),
                 },
@@ -1155,14 +982,12 @@ mod tests {
                 let l = PaletteTokens::build(is_dark, accent, true);
                 assert_eq!(q.accent_id, accent);
                 assert_eq!(l.card_shadow().blur_radius, 0.0);
-                assert_eq!(l.rail_shadow().blur_radius, 0.0);
                 assert_eq!(l.popover_shadow().blur_radius, 0.0);
                 assert!((l.bg_glass_top.a - 1.0).abs() < f32::EPSILON);
                 assert!((l.bg_rail_top.a - 1.0).abs() < f32::EPSILON);
                 assert!((l.bg_recessed.a - 1.0).abs() < f32::EPSILON);
                 assert!(q.card_shadow().blur_radius > 0.0);
 
-                // WCAG AA contrast matrix (`BUG-18`): >= 4.5:1 across all themes/accents/modes
                 for p in [q, l] {
                     let card_bg = preblend_opaque(p.bg_glass_top, p.bg_window);
                     let rec_bg = preblend_opaque(p.bg_recessed, card_bg);

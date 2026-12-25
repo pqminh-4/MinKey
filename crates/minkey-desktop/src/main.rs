@@ -26,6 +26,15 @@ use crate::app::{DaemonBootBridge, MinKeyApp, install_runtime_bridge};
 use crate::config_store::{PersistentStore, resolve_is_dark_theme};
 use crate::updater::{cleanup_old_portable_exe, cleanup_stale_update_installers};
 
+const FONT_INTER_REGULAR: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
+const FONT_INTER_MEDIUM: &[u8] = include_bytes!("../assets/fonts/Inter-Medium.ttf");
+const FONT_INTER_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.ttf");
+const FONT_INTER_BOLD: &[u8] = include_bytes!("../assets/fonts/Inter-Bold.ttf");
+const FONT_BVP_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/BeVietnamPro-SemiBold.ttf");
+const FONT_BVP_BOLD: &[u8] = include_bytes!("../assets/fonts/BeVietnamPro-Bold.ttf");
+const FONT_MONO_REGULAR: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
+const FONT_MONO_MEDIUM: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Medium.ttf");
+
 fn extract_arg_value(args: &[String], flag: &str) -> Option<String> {
     args.windows(2)
         .find(|pair| pair[0] == flag)
@@ -135,11 +144,14 @@ fn main() {
     // 4. Detect hardware profile & select optimal native renderer (`wgpu` GPU vs `tiny-skia` CPU 0 MB VRAM)
     let hw_profile = detect_hardware_profile();
     let effective_perf = resolve_effective_performance_mode(&store.performance_mode, &hw_profile);
-    let gpu_fallback_active = !force_quality_cli && diagnostics::check_and_record_gpu_crash_fallback();
+    let gpu_fallback_active = effective_perf != "lite"
+        && !force_quality_cli
+        && diagnostics::check_and_record_gpu_crash_fallback();
     let is_lite = effective_perf == "lite" || gpu_fallback_active;
 
     // SAFETY: called strictly on the main thread BEFORE launching any Iced worker threads or tokio runtimes.
-    // Explicitly remove inherited `ICED_BACKEND=tiny-skia` when switching Lite -> Quality (`BUG-03`)!
+    // `wgpu_booting.flag` is intentionally skipped during headless `--minimized` tray startup so Windows
+    // shutdown/reboot never triggers a false GPU crash fallback (cherry-picked from v0.7.1 d9281b8).
     if is_lite {
         unsafe {
             std::env::set_var("ICED_BACKEND", "tiny-skia");
@@ -148,7 +160,9 @@ fn main() {
         unsafe {
             std::env::remove_var("ICED_BACKEND");
         }
-        diagnostics::mark_wgpu_boot_starting();
+        if !cli_minimized {
+            diagnostics::mark_wgpu_boot_starting();
+        }
     }
 
     // 5. Initialize SharedState & start background Win32 PlatformService (`WH_KEYBOARD_LL`, AppWatcher, HUD, System Tray)
@@ -198,7 +212,15 @@ fn main() {
         .title(MinKeyApp::title)
         .theme(MinKeyApp::theme)
         .subscription(MinKeyApp::subscription)
-        .default_font(Font::with_name("Segoe UI"))
+        .font(FONT_INTER_REGULAR)
+        .font(FONT_INTER_MEDIUM)
+        .font(FONT_INTER_SEMIBOLD)
+        .font(FONT_INTER_BOLD)
+        .font(FONT_BVP_SEMIBOLD)
+        .font(FONT_BVP_BOLD)
+        .font(FONT_MONO_REGULAR)
+        .font(FONT_MONO_MEDIUM)
+        .default_font(Font::with_name("Inter"))
         .antialiasing(!is_lite)
         .run();
 

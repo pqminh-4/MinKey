@@ -18,17 +18,6 @@ impl Tone {
     pub const fn index(self) -> usize {
         self as usize
     }
-
-    pub const fn vietnamese_name(self) -> &'static str {
-        match self {
-            Self::Ngang => "Ngang",
-            Self::Sac => "Sắc",
-            Self::Huyen => "Huyền",
-            Self::Hoi => "Hỏi",
-            Self::Nga => "Ngã",
-            Self::Nang => "Nặng",
-        }
-    }
 }
 
 /// Six base Latin vowel families used in Vietnamese.
@@ -258,7 +247,11 @@ impl VnLetter {
                 uppercase,
                 ..
             } => {
-                if let Some(row) = vowel_row_index(base, modifier) {
+                let row_opt = match vowel_row_index(base, modifier) {
+                    Some(row) => Some(row),
+                    None => vowel_row_index(base, VowelMod::None),
+                };
+                if let Some(row) = row_opt {
                     if uppercase {
                         VOWEL_TABLE_UPPER[row][tone.index()]
                     } else {
@@ -308,12 +301,6 @@ impl VnLetter {
 
     pub const fn is_vowel(self) -> bool {
         matches!(self, Self::Vowel { .. })
-    }
-
-    pub const fn is_uppercase(self) -> bool {
-        match self {
-            Self::Vowel { uppercase, .. } | Self::Consonant { uppercase, .. } => uppercase,
-        }
     }
 
     pub const fn has_diacritic_modifier(self) -> bool {

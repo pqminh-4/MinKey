@@ -133,10 +133,7 @@ fn test_uppercase_and_mixed_case_sentences() {
         telex_modern("CHUWX QUOOCS NGWX VIEETJ NAM "),
         "CHỮ QUỐC NGỮ VIỆT NAM "
     );
-    assert_eq!(
-        telex_modern("DDaf Nawxng Vieetj Nam "),
-        "Đà Nẵng Việt Nam "
-    );
+    assert_eq!(telex_modern("DDaf Nawxng Vieetj Nam "), "Đà Nẵng Việt Nam ");
     // Standard Telex double-key escape (`gass` -> `gas`, `tass` -> `tas`)
     assert_eq!(telex_modern("gass tass "), "gas tas ");
 }
@@ -381,7 +378,8 @@ fn test_backspace_recovery_across_digits_typos_and_spaces() {
 
 #[test]
 fn test_bidirectional_charsets_and_toolkit() {
-    let sample = "Trăm năm trong cõi người ta, chữ tài chữ mệnh khéo là ghét nhau. Đỗ Mười ự ợ ẵ ẫ ỷ ỵ!";
+    let sample =
+        "Trăm năm trong cõi người ta, chữ tài chữ mệnh khéo là ghét nhau. Đỗ Mười ự ợ ẵ ẫ ỷ ỵ!";
 
     for charset in [
         Charset::Unicode,
@@ -450,7 +448,10 @@ fn test_dynamic_snippets_cursor_and_unikey_import() {
     });
 
     // 1. Case-adaptive built-in snippets (`ko` -> `không`, `Ko` -> `Không`, `KO` -> `KHÔNG`)
-    assert_eq!(engine.feed_str("ko Ko KO vn "), "không Không KHÔNG Việt Nam ");
+    assert_eq!(
+        engine.feed_str("ko Ko KO vn "),
+        "không Không KHÔNG Việt Nam "
+    );
 
     // 2. Cursor positioning (`{{cursor}}` types right inside the template!)
     // Typing `mail ` expands to `"Kính gửi , trân trọng! "` and moves cursor back before `", trân trọng! "`
@@ -482,19 +483,25 @@ tphcm:Thành phố Hồ Chí Minh
     let imported = engine.snippets_mut().import_unikey_format(unikey_sample);
     assert_eq!(imported, 2);
     engine.reset();
-    assert_eq!(
-        engine.feed_str("tphcm "),
-        "Thành phố Hồ Chí Minh "
-    );
+    assert_eq!(engine.feed_str("tphcm "), "Thành phố Hồ Chí Minh ");
 }
 
 #[test]
 fn test_authentic_vni_windows_compatibility() {
     // Real VNI-Windows (VNI-Times / UniKey) strings decoded to Unicode and re-encoded back
     let authentic_pairs = [
-        ("Coäng hoaø xaõ hoäi chuû nghóa Vieät Nam", "Cộng hoà xã hội chủ nghĩa Việt Nam"),
-        ("ñöôïc ñaët taïi maët baèng naéng thaúng saün toå", "được đặt tại mặt bằng nắng thẳng sẵn tổ"),
-        ("CÖÛA TOÅ ÑAËT SAÜN THAÚNG VIEÄT", "CỬA TỔ ĐẶT SẴN THẲNG VIỆT"),
+        (
+            "Coäng hoaø xaõ hoäi chuû nghóa Vieät Nam",
+            "Cộng hoà xã hội chủ nghĩa Việt Nam",
+        ),
+        (
+            "ñöôïc ñaët taïi maët baèng naéng thaúng saün toå",
+            "được đặt tại mặt bằng nắng thẳng sẵn tổ",
+        ),
+        (
+            "CÖÛA TOÅ ÑAËT SAÜN THAÚNG VIEÄT",
+            "CỬA TỔ ĐẶT SẴN THẲNG VIỆT",
+        ),
         ("kî chò chí chæ chòu löïa", "kỵ chị chí chỉ chịu lựa"),
     ];
 
@@ -506,7 +513,10 @@ fn test_authentic_vni_windows_compatibility() {
             false,
             TextCaseTransform::Keep,
         );
-        assert_eq!(decoded, unicode, "Authentic VNI-Windows decode failed for {vni_win:?}");
+        assert_eq!(
+            decoded, unicode,
+            "Authentic VNI-Windows decode failed for {vni_win:?}"
+        );
 
         let reencoded = convert_text(
             unicode,
@@ -515,7 +525,10 @@ fn test_authentic_vni_windows_compatibility() {
             false,
             TextCaseTransform::Keep,
         );
-        assert_eq!(reencoded, vni_win, "Authentic VNI-Windows encode failed for {unicode:?}");
+        assert_eq!(
+            reencoded, vni_win,
+            "Authentic VNI-Windows encode failed for {unicode:?}"
+        );
     }
 
     // Legacy 2-byte `y` + `0xEF` (`kyï`) also decodes cleanly to `kỵ`
@@ -549,7 +562,10 @@ fn test_custom_keymap_distinct_and_symbol_keys() {
         ..Default::default()
     };
     let mut engine = Engine::new(cfg);
-    assert_eq!(engine.feed_str("taqm tie^'ng co6' ta(ng du+o+ng "), "tâm tiếng cố tăng dương ");
+    assert_eq!(
+        engine.feed_str("taqm tie^'ng co6' ta(ng du+o+ng "),
+        "tâm tiếng cố tăng dương "
+    );
 }
 
 #[test]
@@ -625,11 +641,17 @@ fn test_snippet_safety_clipboard_casing_and_raw_fallback() {
     };
 
     // Malformed `{{date:%}}` must NEVER panic
-    let bad = engine.snippets().expand("badfmt", &ctx).expect("should expand safely");
+    let bad = engine
+        .snippets()
+        .expand("badfmt", &ctx)
+        .expect("should expand safely");
     assert_eq!(bad.text, "Test {{date:%}} {{date:%Q}}");
 
     // Uppercase trigger `URL` uppercases static text, NOT `{{clipboard}}` URL!
-    let url = engine.snippets().expand("URL", &ctx).expect("should expand url");
+    let url = engine
+        .snippets()
+        .expand("URL", &ctx)
+        .expect("should expand url");
     assert_eq!(url.text, "LINK: https://example.com/AbCdEf");
 
     // Snippet trigger colliding with Telex tone key (`as` -> `á` before fallback) still expands!
@@ -671,7 +693,11 @@ fn test_v031_english_backspace_uu_diphthong_and_multibyte_backspace() {
     assert_eq!(viqr.feed_str("luu+ cuu+' "), "lưu cứu ");
 
     // 3. P1: Backspacing last letter in multi-codepoint charsets leaves ZERO zombie chars
-    for charset in [Charset::VniWindows, Charset::Cp1258, Charset::UnicodeComposite] {
+    for charset in [
+        Charset::VniWindows,
+        Charset::Cp1258,
+        Charset::UnicodeComposite,
+    ] {
         let mut e = Engine::new(EngineConfig {
             charset,
             snippets_enabled: false,
@@ -724,10 +750,7 @@ fn test_v031_viqr_simpletelex_custom_and_english_double_tone() {
         snippets_enabled: false,
         ..Default::default()
     });
-    assert_eq!(
-        simple.feed_str("[1, 2] {tieengs} w "),
-        "[1, 2] {tiếng} w "
-    );
+    assert_eq!(simple.feed_str("[1, 2] {tieengs} w "), "[1, 2] {tiếng} w ");
 
     // 3. P1: CustomKeymap with 2 shared circumflex keys & custom circumflex_o double undo
     use minkey_core::CustomKeymap;
@@ -769,7 +792,10 @@ fn test_v031_viqr_simpletelex_custom_and_english_double_tone() {
         telex_modern("nginx giis quus worm worn AWS laws dud "),
         "nginx giis quus worm worn AWS laws dud "
     );
-    assert_eq!(telex_modern("waw giwaw wiw twnw Ww "), "waw giwaw wiw twnw W ");
+    assert_eq!(
+        telex_modern("waw giwaw wiw twnw Ww "),
+        "waw giwaw wiw twnw W "
+    );
     assert_eq!(telex_modern("xooo\u{0008}k "), "xok ");
 
     let mut no_restore = Engine::new(EngineConfig {
@@ -819,7 +845,10 @@ fn test_v031_viqr_simpletelex_custom_and_english_double_tone() {
     let cc = engine.snippets().expand("cc", &ctx).unwrap();
     assert_eq!(cc.text, "Code: foo {{cursor}} bar");
     assert_eq!(cc.cursor_move_left, 0);
-    assert_eq!(engine.snippets().expand("brace", &ctx).unwrap().text, "{2026}");
+    assert_eq!(
+        engine.snippets().expand("brace", &ctx).unwrap().text,
+        "{2026}"
+    );
 
     engine.snippets_mut().upsert(SnippetEntry {
         trigger: "#sig".to_string(),
@@ -913,9 +942,9 @@ fn test_v060_english_telex_vni_viqr_and_phonotactics_fixes() {
 
     // 2. BUG-21: Tightened phonotactics (`ng`/`c`/`ch`/`nh`, open `â`, `gyms`, `ddr`, `wars`, `quick_end`)
     for w in [
-        "things ", "rings ", "sings ", "kings ", "pings ", "pics ", "mics ", "tics ",
-        "techs ", "lochs ", "moochs ", "SaaS ", "PaaS ", "BaaS ", "gyms ", "ddr ", "ddns ",
-        "ddxyz ", "wars ", "wons ", "wongs ", "wom ",
+        "things ", "rings ", "sings ", "kings ", "pings ", "pics ", "mics ", "tics ", "techs ",
+        "lochs ", "moochs ", "SaaS ", "PaaS ", "BaaS ", "gyms ", "ddr ", "ddns ", "ddxyz ",
+        "wars ", "wons ", "wongs ", "wom ",
     ] {
         assert_eq!(telex_modern(w), w, "Phonotactic false negative for {w:?}");
     }
@@ -929,7 +958,10 @@ fn test_v060_english_telex_vni_viqr_and_phonotactics_fixes() {
         snippets_enabled: false,
         ..Default::default()
     });
-    assert_eq!(quick_end.feed_str("big bak oak books looks "), "big bak oak books looks ");
+    assert_eq!(
+        quick_end.feed_str("big bak oak books looks "),
+        "big bak oak books looks "
+    );
 
     // 3. BUG-15: VNI unapplicable digits & non-adjacent `9` after `đ`
     let mut vni = Engine::new(EngineConfig {
@@ -941,10 +973,7 @@ fn test_v060_english_telex_vni_viqr_and_phonotactics_fixes() {
         vni.feed_str("ngay28 mai18 bao17 tieu617 toan17 chao27 vie65t2 ho5c3 ca1c2 "),
         "ngày8 mái8 báo7 tiếu7 toán7 chào7 việt2 học3 các2 "
     );
-    assert_eq!(
-        vni.feed_str("d9e629 d9o659 d9u7o75c9 "),
-        "đề9 độ9 được9 "
-    );
+    assert_eq!(vni.feed_str("d9e629 d9o659 d9u7o75c9 "), "đề9 độ9 được9 ");
 
     // 4. BUG-15: VIQR sentence punctuation on Nặng/Hỏi & `\` escape (empty buffer, C:\doc, Backspace)
     let mut viqr = Engine::new(EngineConfig {
@@ -964,7 +993,10 @@ fn test_v060_english_telex_vni_viqr_and_phonotactics_fixes() {
 
     // 5. BUG-22 & BUG-33: Standalone-`w` undo (`wuw`/`woww`), `thuowngr\b\b`, `dduow\b`, `wW`, `[w`, `coooo`
     assert_eq!(telex_modern("wuw cwuw woww giwoww "), "wuw cwuw wow giwow ");
-    assert_eq!(telex_modern("thuowngr\u{0008}\u{0008} huowng\u{0008}\u{0008} "), "thuở huơ ");
+    assert_eq!(
+        telex_modern("thuowngr\u{0008}\u{0008} huowng\u{0008}\u{0008} "),
+        "thuở huơ "
+    );
     assert_eq!(telex_modern("dduow\u{0008}k "), "dduwk ");
     assert_eq!(telex_modern("wW [w ]w coooo "), "w [w ]w coooo ");
 
@@ -1032,7 +1064,10 @@ fn test_v060_esc_restore_snippet_undo_url_protection_auto_cap_and_detect_charset
         enabled: true,
         case_sensitive: false,
     });
-    assert_eq!(eng.feed_str("#sig t2 my_sig "), "Quốc Minh Thứ Hai MinKey Team ");
+    assert_eq!(
+        eng.feed_str("#sig t2 my_sig "),
+        "Quốc Minh Thứ Hai MinKey Team "
+    );
 
     // 4. FEAT-01: `Esc` (`restore_raw_word`) reverts valid-Vietnamese English collisions (`test`, `moon`, `rust`)
     let mut esc_eng = Engine::new(EngineConfig {
@@ -1125,17 +1160,314 @@ fn test_v060_esc_restore_snippet_undo_url_protection_auto_cap_and_detect_charset
         Charset::Tcvn3,
         Charset::Cp1258,
     ] {
-        let encoded = convert_text(
-            sample,
-            Charset::Unicode,
-            cs,
-            false,
-            TextCaseTransform::Keep,
-        );
+        let encoded = convert_text(sample, Charset::Unicode, cs, false, TextCaseTransform::Keep);
         assert_eq!(
             detect_charset(&encoded),
             cs,
             "Failed to auto-detect charset {cs:?}"
         );
     }
+}
+
+#[test]
+fn test_v073_detect_charset_latin1_nfc_and_non_vn_ranges() {
+    use minkey_core::detect_charset;
+
+    // BUG-C1: Standard Unicode NFC phrases using ONLY Latin-1 accented Vietnamese letters
+    // must NEVER be misclassified as TCVN3, VNI-Windows, or CP1258!
+    for phrase in [
+        "Cô giáo",
+        "Bánh mì",
+        "Mùa hè",
+        "Tôi yêu em quá",
+        "Con cá",
+        "Con chó",
+        "Chú tôi",
+        "Bán cá",
+        "toán học",
+        "Chào bạn",
+        "",
+        "Pure ASCII text 123",
+        "über naïve café",
+    ] {
+        assert_eq!(
+            detect_charset(phrase),
+            Charset::Unicode,
+            "Unicode phrase misclassified: {phrase:?}"
+        );
+    }
+
+    // Genuine legacy encodings MUST still be detected accurately
+    let tcvn_phrase = convert_text(
+        "Cô giáo dạy Tiếng Việt rất hay",
+        Charset::Unicode,
+        Charset::Tcvn3,
+        false,
+        TextCaseTransform::Keep,
+    );
+    assert_eq!(detect_charset(&tcvn_phrase), Charset::Tcvn3);
+
+    let vni_phrase = convert_text(
+        "Tôi yêu Tiếng Việt lắm",
+        Charset::Unicode,
+        Charset::VniWindows,
+        false,
+        TextCaseTransform::Keep,
+    );
+    assert_eq!(detect_charset(&vni_phrase), Charset::VniWindows);
+
+    let cp1258_phrase = convert_text(
+        "Tiếng Việt Nam",
+        Charset::Unicode,
+        Charset::Cp1258,
+        false,
+        TextCaseTransform::Keep,
+    );
+    assert_eq!(detect_charset(&cp1258_phrase), Charset::Cp1258);
+}
+
+#[test]
+fn test_v073_triple_o_vni_viqr_snippets_user_vn_words_and_code_tokens() {
+    // 1. BUG-C2: Telex triple-`o` escape (`tooo`, `rooom`, `booom`, `loook`) restores 2 `o`s,
+    // while `xoong`/`boong` and 4-`o` `coooo` still work and `b-o-s-o-o` restores `bosoo`!
+    assert_eq!(
+        telex_modern("tooo rooom booom loook xooong booong coooo bosoo "),
+        "too room boom look xoong boong coooo bosoo "
+    );
+
+    // 2. BUG-C3: Non-alpha snippet triggers work in VNI, VIQR, Custom, and accented triggers
+    let mut vni = Engine::new(EngineConfig {
+        input_method: InputMethod::Vni,
+        snippets_enabled: true,
+        ..Default::default()
+    });
+    vni.snippets_mut().upsert(SnippetEntry {
+        trigger: "t2".to_string(),
+        expansion: "Thứ Hai".to_string(),
+        category: "Test".to_string(),
+        enabled: true,
+        case_sensitive: false,
+    });
+    vni.snippets_mut().upsert(SnippetEntry {
+        trigger: "q1".to_string(),
+        expansion: "Quận 1".to_string(),
+        category: "Test".to_string(),
+        enabled: true,
+        case_sensitive: false,
+    });
+    assert_eq!(vni.feed_str("t2 q1 "), "Thứ Hai Quận 1 ");
+
+    let mut viqr_snip = Engine::new(EngineConfig {
+        input_method: InputMethod::Viqr,
+        snippets_enabled: true,
+        ..Default::default()
+    });
+    viqr_snip.snippets_mut().upsert(SnippetEntry {
+        trigger: ".sig".to_string(),
+        expansion: "Trân trọng".to_string(),
+        category: "Test".to_string(),
+        enabled: true,
+        case_sensitive: false,
+    });
+    viqr_snip.snippets_mut().upsert(SnippetEntry {
+        trigger: "?help".to_string(),
+        expansion: "Hướng dẫn".to_string(),
+        category: "Test".to_string(),
+        enabled: true,
+        case_sensitive: false,
+    });
+    assert_eq!(viqr_snip.feed_str(".sig ?help "), "Trân trọng Hướng dẫn ");
+
+    let mut accented_snip = Engine::default();
+    accented_snip.snippets_mut().upsert(SnippetEntry {
+        trigger: "á_1".to_string(),
+        expansion: "Mục 1".to_string(),
+        category: "Test".to_string(),
+        enabled: true,
+        case_sensitive: false,
+    });
+    assert_eq!(accented_snip.feed_str("as_1 "), "Mục 1 ");
+
+    // 3. BUG-C4: `user_vietnamese_words` exempts early-rejected words (`Đăk`, `gêm`, `fở`, `zời`, `cê`, `bíng`)
+    let mut vn_wl = Engine::new(EngineConfig {
+        snippets_enabled: false,
+        user_vietnamese_words: vec![
+            "Đăk".to_string(),
+            "gêm".to_string(),
+            "fở".to_string(),
+            "zời".to_string(),
+            "cê".to_string(),
+            "bíng".to_string(),
+        ],
+        ..Default::default()
+    });
+    assert_eq!(
+        vn_wl.feed_str("Ddawk geem fowr zowif cee bings "),
+        "Đăk gêm fở zời cê bíng "
+    );
+
+    // 4. BUG-C5: `code_token_locked` survives Backspace & resets on operators/delimiters
+    let mut code = Engine::new(EngineConfig {
+        snippets_enabled: false,
+        ..Default::default()
+    });
+    assert_eq!(code.feed_str("my_tieenk\u{0008} "), "my_tieen ");
+    assert_eq!(
+        code.feed_str("my_var=tooi foo_bar-vieetj (my_var),tooi "),
+        "my_var=tôi foo_bar-việt (my_var),tôi "
+    );
+
+    // 5. BUG-C6: Valid Vietnamese words `quỵu`, `loẻng xoẻng`, `oéc`, `toéc`, delayed-d `đàn`/`đòn`
+    assert_eq!(
+        telex_modern("quyuj loengr xoengr oecs toecs dandf dondf "),
+        "quỵu loẻng xoẻng oéc toéc đàn đòn "
+    );
+
+    // 6. BUG-C7: VIQR mid-word `\d` preserves prior diacritics; `\0` removes tone; Esc clears pending `\`
+    let mut viqr = Engine::new(EngineConfig {
+        input_method: InputMethod::Viqr,
+        snippets_enabled: false,
+        ..Default::default()
+    });
+    assert_eq!(viqr.feed_str("ddi\\d ta'\\d "), "đid tád ");
+    assert_eq!(
+        viqr.feed_str("tie^'ng\\0 ba'\\0 Vie^.t\\0' "),
+        "tiêng ba Viết "
+    );
+    assert_eq!(viqr.feed_str("ddi\\ "), "đi\\ ");
+
+    // 7. BUG-C7: Long >64-char token stays untouched mid-word and resumes Vietnamese after Space
+    let long_tok = format!("{}tieengs ", "bcdfghjk".repeat(9));
+    assert_eq!(
+        telex_modern(&format!("{long_tok}vieetj ")),
+        format!("{long_tok}việt ")
+    );
+}
+
+#[test]
+fn test_v073_features_uo_switch_en_autocap_nfd_cursor_and_snippet_fixes() {
+    // 1. `ươ` -> `uô` modifier switch (`c-u-o-w-o-n` -> `cuôn`)
+    assert_eq!(telex_modern("cuowon "), "cuôn ");
+
+    // 2. `auto_capitalize` in English mode + opening quotes/parentheses
+    let mut en_cap = Engine::new(EngineConfig {
+        vietnamese_enabled: false,
+        auto_capitalize: true,
+        snippets_enabled: false,
+        ..Default::default()
+    });
+    assert_eq!(
+        en_cap.feed_str("hello. world! \"quoted\"? (paren)\nnext "),
+        "hello. World! \"Quoted\"? (Paren)\nNext "
+    );
+
+    let mut vi_cap = Engine::new(EngineConfig {
+        vietnamese_enabled: true,
+        auto_capitalize: true,
+        snippets_enabled: false,
+        ..Default::default()
+    });
+    assert_eq!(
+        vi_cap.feed_str("xin chaof. \"tooi\"! (vieetj) "),
+        "xin chào. \"Tôi\"! (Việt) "
+    );
+
+    // 3. `allow_foreign_consonants = true`
+    let mut foreign = Engine::new(EngineConfig {
+        allow_foreign_consonants: true,
+        snippets_enabled: false,
+        ..Default::default()
+    });
+    assert_eq!(foreign.feed_str("fowr zowif "), "fở zời ");
+
+    // 4. NFD (`Charset::UnicodeComposite`) with `{{cursor}}` snippet in `feed_str`
+    let mut nfd_snip = Engine::new(EngineConfig {
+        charset: Charset::UnicodeComposite,
+        snippets_enabled: true,
+        ..Default::default()
+    });
+    nfd_snip.snippets_mut().upsert(SnippetEntry {
+        trigger: "mail".to_string(),
+        expansion: "Kính gửi {{cursor}}, trân trọng!".to_string(),
+        category: "Email".to_string(),
+        enabled: true,
+        case_sensitive: false,
+    });
+    let expected_nfd = convert_text(
+        "Kính gửi Anh Minh, trân trọng! ",
+        Charset::Unicode,
+        Charset::UnicodeComposite,
+        false,
+        TextCaseTransform::Keep,
+    );
+    assert_eq!(nfd_snip.feed_str("mail Anh Minh"), expected_nfd);
+
+    // 5. Expanded English double-tone stems (`baffle`, `raffle`, `truss`, `sierra`, `garrison`)
+    for w in [
+        "baffle ",
+        "raffle ",
+        "daffodil ",
+        "gaffe ",
+        "truss ",
+        "chaff ",
+        "riff ",
+        "sierra ",
+        "garrison ",
+        "guerrilla ",
+    ] {
+        assert_eq!(telex_modern(w), w, "Corrupted English word: {w:?}");
+    }
+
+    // 6. UniKey import skips comment lines containing `:` (`; Author: Minh`, `# Date: ...`)
+    // and export ignores triggers with `:` / newlines
+    let mut store = minkey_core::SnippetStore::new();
+    let count = store.import_unikey_format(
+        ";DO NOT DELETE\n; Author: Minh\n# Date: 2026-12-22\n#sig:MinKey\n;hi:Xin chào\n",
+    );
+    assert_eq!(count, 2);
+    assert!(store.entries().iter().any(|e| e.trigger == "#sig"));
+    assert!(store.entries().iter().any(|e| e.trigger == ";hi"));
+    assert!(!store.entries().iter().any(|e| e.trigger.contains("Author")));
+
+    // 7. Extended date format tokens (`yyyy`, `dd`, `M`, `D`, `H`) without corrupting English words
+    let ctx = SnippetContext {
+        timestamp: chrono::Local.with_ymd_and_hms(2026, 5, 3, 9, 4, 7).unwrap(),
+        clipboard_text: String::new(),
+    };
+    store.upsert(SnippetEntry {
+        trigger: "dt".to_string(),
+        expansion: "{{date:dd/M/yyyy H:mm:ss}} {{date:May Day}}".to_string(),
+        category: "Test".to_string(),
+        enabled: true,
+        case_sensitive: false,
+    });
+    assert_eq!(
+        store.expand("dt", &ctx).unwrap().text,
+        "03/5/2026 9:04:07 May Day"
+    );
+
+    // 8. `boundary_backup` restores sentence-cap & intra-token flags when deleting `.` or `_`
+    let mut bkp = Engine::new(EngineConfig {
+        auto_capitalize: true,
+        snippets_enabled: false,
+        ..Default::default()
+    });
+    assert_eq!(bkp.feed_str("hello.\u{0008} world "), "hello world ");
+
+    // 9. `CustomKeymap::find_conflicts` detects invalid duplicate keys while permitting shared `w` and `^`
+    use minkey_core::CustomKeymap;
+    assert!(CustomKeymap::default().find_conflicts().is_empty());
+    let shared_circ = CustomKeymap {
+        circumflex_a: '^',
+        circumflex_e: '^',
+        circumflex_o: '^',
+        ..CustomKeymap::default()
+    };
+    assert!(shared_circ.find_conflicts().is_empty());
+    let conflicted = CustomKeymap {
+        tone_sac: 'f',
+        tone_huyen: 'f',
+        ..CustomKeymap::default()
+    };
+    assert_eq!(conflicted.find_conflicts().len(), 1);
 }

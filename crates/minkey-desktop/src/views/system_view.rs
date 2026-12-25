@@ -195,16 +195,16 @@ fn view_perf_theme<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Mess
                 theme_mode_card(
                     p,
                     IconKind::Moon,
-                    "Tối · Cobalt",
-                    "Kính mờ sapphire sâu, êm mắt ban đêm",
+                    "Tối · Graphite",
+                    "Bề mặt than chì trung tính, tập trung ban đêm",
                     theme_mode == "dark",
                     "dark",
                 ),
                 theme_mode_card(
                     p,
                     IconKind::Sun,
-                    "Sáng · Glacial",
-                    "Kính mờ sương băng trong trẻo ban ngày",
+                    "Sáng · Porcelain",
+                    "Nền sứ ấm thanh sạch, tương phản cao ban ngày",
                     theme_mode == "light",
                     "light",
                 ),
@@ -972,7 +972,7 @@ fn accent_swatches_row<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, 
                     .font(if selected {
                         semibold_font()
                     } else {
-                        iced::Font::with_name("Segoe UI")
+                        iced::Font::with_name("Inter")
                     })
                     .color(if selected {
                         swatch_pal.accent_text

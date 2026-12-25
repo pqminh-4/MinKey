@@ -1,15 +1,15 @@
 use windows::Win32::Foundation::{COLORREF, HWND};
 use windows::Win32::Graphics::Dwm::{
-    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
+    DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMSBT_MAINWINDOW, DWMWCP_ROUND, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
 };
 
-/// Applies authentic Windows 11 rounded corners, native drop shadow, immersive dark mode flag,
-/// and crisp hairline border color onto a borderless opaque Win32/Iced window.
-/// Falls back to attribute 19 on Windows 10 1903/1909 and safely no-ops unsupported attributes.
+/// Applies authentic Windows 11 rounded corners, immersive dark mode flag, subtle Mica backdrop hint,
+/// and crisp hairline border color onto a borderless native Win32/Iced window.
 pub fn style_native_frameless_window(hwnd_raw: isize, is_dark: bool, border_rgb: Option<(u8, u8, u8)>) {
     if hwnd_raw == 0 {
         return;
@@ -25,7 +25,6 @@ pub fn style_native_frameless_window(hwnd_raw: isize, is_dark: bool, border_rgb:
         )
         .is_err()
         {
-            // Fallback for Windows 10 1903/1909 (undocumented pre-20H1 attribute ID 19)
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWINDOWATTRIBUTE(19),
@@ -40,6 +39,14 @@ pub fn style_native_frameless_window(hwnd_raw: isize, is_dark: bool, border_rgb:
             DWMWA_WINDOW_CORNER_PREFERENCE,
             &corner as *const DWM_WINDOW_CORNER_PREFERENCE as *const core::ffi::c_void,
             std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+
+        let backdrop: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_MAINWINDOW;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &backdrop as *const DWM_SYSTEMBACKDROP_TYPE as *const core::ffi::c_void,
+            std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
         );
 
         if let Some((r, g, b)) = border_rgb {

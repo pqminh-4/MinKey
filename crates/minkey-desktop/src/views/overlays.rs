@@ -148,7 +148,7 @@ pub fn command_palette_modal<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Elemen
                 .font(if is_selected {
                     semibold_font()
                 } else {
-                    iced::Font::with_name("Segoe UI")
+                    iced::Font::with_name("Inter")
                 })
                 .color(if is_selected {
                     p.accent_text

@@ -1,8 +1,7 @@
 use iced::widget::{
-    button, column, container, image as iced_image, mouse_area, row, scrollable, space, stack,
-    text, text_editor, text_input,
+    button, column, container, mouse_area, row, scrollable, space, text, text_editor, text_input,
 };
-use iced::{Alignment, Background, Border, Color, Element, Length, Padding, window};
+use iced::{Alignment, Background, Border, Element, Length, Padding, window};
 use minkey_ai::AiQuickAction;
 
 use crate::app::{Message, MinKeyApp, provider_display_name};
@@ -37,7 +36,7 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
             button(text(label).size(10.0).font(if active {
                 semibold_font()
             } else {
-                iced::Font::with_name("Segoe UI")
+                iced::Font::with_name("Inter")
             }))
             .padding(Padding::from([3, 6]))
             .on_press(Message::SetAiProvider(pid.to_string()))
@@ -455,7 +454,7 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
             ..container::Style::default()
         });
 
-    let panel = container(column![
+    container(column![
         header,
         divider,
         container(body_col)
@@ -466,37 +465,16 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
     .width(Length::Fill)
     .height(Length::Fill)
     .style(move |_| container::Style {
-        background: Some(if p.is_lite {
-            p.window_backdrop_solid()
-        } else {
-            Background::Color(Color {
-                a: if p.is_dark { 0.42 } else { 0.56 },
-                ..p.bg_window
-            })
-        }),
+        background: Some(Background::Color(p.bg_window)),
         text_color: Some(p.text_primary),
         border: Border {
-            color: p.border_glass_bright,
+            color: p.border_strong,
             width: 1.0,
             radius: 0.0.into(),
         },
         ..container::Style::default()
-    });
-
-    if p.is_lite {
-        return panel.into();
-    }
-
-    let backdrop = iced_image(app.backdrop_handle.clone())
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .content_fit(iced::ContentFit::Cover)
-        .filter_method(iced_image::FilterMethod::Linear);
-
-    stack![backdrop, panel]
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+    })
+    .into()
 }
 
 fn quick_action_btn<'a>(

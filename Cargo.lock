@@ -2099,8 +2099,6 @@ version = "0.6.2"
 dependencies = [
  "chrono",
  "serde",
- "serde_json",
- "thiserror 2.0.21",
  "unicode-normalization",
 ]
 
@@ -2134,7 +2132,6 @@ dependencies = [
  "minkey-core",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
  "windows",
 ]
 
