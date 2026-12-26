@@ -202,7 +202,7 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
         let mut preset_row = row![text("Preset:").size(10.5).color(p.text_muted)]
             .spacing(5)
             .align_y(Alignment::Center);
-        for pr in ai.presets.iter().take(6) {
+        for pr in &ai.presets {
             preset_row = preset_row.push(
                 button(text(pr.name.as_str()).size(10.5))
                     .padding(Padding::from([3, 8]))
@@ -425,7 +425,7 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
             let mut hist_row = row![text("Gần đây:").size(10.5).color(p.text_muted)]
                 .spacing(5)
                 .align_y(Alignment::Center);
-            for (idx, (label, _)) in app.ai_bar_history.iter().take(5).enumerate() {
+            for (idx, (label, _)) in app.ai_bar_history.iter().enumerate() {
                 hist_row = hist_row.push(
                     button(text(label.as_str()).size(10.5))
                         .padding(Padding::from([3, 8]))
@@ -433,7 +433,14 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
                         .style(secondary_button_style(p, 999.0)),
                 );
             }
-            idle_col = idle_col.push(hist_row);
+            idle_col = idle_col.push(
+                scrollable(hist_row)
+                    .direction(scrollable::Direction::Horizontal(
+                        scrollable::Scrollbar::new().width(3).scroller_width(3),
+                    ))
+                    .width(Length::Fill)
+                    .style(scrollable_style(p)),
+            );
         }
 
         body_col = body_col.push(

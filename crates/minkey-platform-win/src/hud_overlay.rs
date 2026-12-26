@@ -612,53 +612,79 @@ struct HudAccentPalette {
     sub_light: (f32, f32, f32),
 }
 
-/// Accent RGB palette for the 5 MinKey accents.
+/// Accent RGB palette for the 5 MinKey accents (all primary badge fills satisfy WCAG AA >= 4.5:1).
 fn accent_palette(accent_id: u8) -> HudAccentPalette {
     match accent_id {
         1 => HudAccentPalette {
-            // Indigo Linear
-            primary: (99.0, 102.0, 241.0),
+            // Studio Indigo (#4F46E5 — 6.29:1 vs white)
+            primary: (79.0, 70.0, 229.0),
             highlight: (129.0, 140.0, 248.0),
             sub_dark: (165.0, 180.0, 252.0),
-            sub_light: (79.0, 70.0, 229.0),
+            sub_light: (67.0, 56.0, 202.0),
         },
         2 => HudAccentPalette {
-            // Emerald Jade
-            primary: (16.0, 185.0, 129.0),
+            // Emerald Jade (#047857 — 5.48:1 vs white)
+            primary: (4.0, 120.0, 87.0),
             highlight: (52.0, 211.0, 153.0),
             sub_dark: (110.0, 231.0, 183.0),
-            sub_light: (5.0, 150.0, 105.0),
+            sub_light: (15.0, 118.0, 110.0),
         },
         3 => HudAccentPalette {
-            // Warm Amber
-            primary: (217.0, 119.0, 6.0),
+            // Warm Amber (#B45309 — 5.04:1 vs white)
+            primary: (180.0, 83.0, 9.0),
             highlight: (245.0, 158.0, 11.0),
             sub_dark: (252.0, 211.0, 77.0),
-            sub_light: (180.0, 83.0, 9.0),
+            sub_light: (146.0, 64.0, 14.0),
         },
         4 => HudAccentPalette {
-            // Coral Rose
-            primary: (225.0, 29.0, 72.0),
+            // Coral Rose (#BE123C — 6.60:1 vs white)
+            primary: (190.0, 18.0, 60.0),
             highlight: (244.0, 63.0, 94.0),
             sub_dark: (253.0, 164.0, 175.0),
-            sub_light: (190.0, 18.0, 60.0),
+            sub_light: (159.0, 18.0, 57.0),
         },
         _ => HudAccentPalette {
-            // Sapphire Fluent (default)
-            primary: (37.0, 99.0, 235.0),
-            highlight: (59.0, 130.0, 246.0),
-            sub_dark: (147.0, 197.0, 253.0),
-            sub_light: (37.0, 99.0, 235.0),
+            // Cobalt Sapphire (#2E5ED6 — 5.70:1 vs white) + Soft Periwinkle (#7B8CDE)
+            primary: (46.0, 94.0, 214.0),
+            highlight: (123.0, 140.0, 222.0),
+            sub_dark: (152.0, 178.0, 250.0),
+            sub_light: (37.0, 79.0, 188.0),
         },
     }
 }
 
-/// Backwards-compatible default Dark Quality HUD renderer.
-pub fn render_spatial_glass_hud(vi: bool, method: InputMethod, dpi: i32) -> RenderedHudFrame {
-    render_hud_styled(vi, method, dpi, HudVisualStyle::default())
+fn srgb_to_linear_u8(c: f32) -> f32 {
+    let s = (c / 255.0).clamp(0.0, 1.0);
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
 }
 
-/// Renders the Fluent Modern Floating Caret HUD synced with Dark/Light theme, Accent, and Lite performance mode.
+fn rgb_contrast_ratio(a: (f32, f32, f32), b: (f32, f32, f32)) -> f32 {
+    let lum = |c: (f32, f32, f32)| {
+        0.2126 * srgb_to_linear_u8(c.0)
+            + 0.7152 * srgb_to_linear_u8(c.1)
+            + 0.0722 * srgb_to_linear_u8(c.2)
+    };
+    let la = lum(a);
+    let lb = lum(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn best_monogram_ink(bg: (f32, f32, f32)) -> (f32, f32, f32) {
+    let white = (255.0, 255.0, 255.0);
+    let dark = (17.0, 18.0, 20.0);
+    if rgb_contrast_ratio(white, bg) >= rgb_contrast_ratio(dark, bg) {
+        white
+    } else {
+        dark
+    }
+}
+
+/// Renders the Sequoia Floating Caret HUD synced with Dark/Light theme, Accent, and Lite performance mode.
 pub fn render_hud_styled(
     vi: bool,
     method: InputMethod,
@@ -817,12 +843,15 @@ pub fn render_hud_styled(
                     let m_pri = f32::from(primary_mask[s_idx]) / 255.0;
                     if m_pri > 0.004 {
                         let (tr, tg, tb) = if fx < gem_text_split_x {
-                            // Gem monogram (`V`/`E`)
-                            if !vi && style.light_theme {
-                                (30.0, 41.0, 59.0)
+                            // Gem monogram (`V`/`E`) — automatic WCAG AA ink on any accent or neutral badge
+                            let gem_bg = if vi {
+                                (acc_r1, acc_g1, acc_b1)
+                            } else if style.light_theme {
+                                (236.0, 235.0, 231.0)
                             } else {
-                                (255.0, 255.0, 255.0)
-                            }
+                                (43.0, 45.0, 50.0)
+                            };
+                            best_monogram_ink(gem_bg)
                         } else if style.light_theme {
                             (17.0, 24.0, 39.0)
                         } else {
@@ -1082,4 +1111,39 @@ unsafe fn render_single_mask_pass<F: FnOnce(windows::Win32::Graphics::Gdi::HDC)>
         let _ = ReleaseDC(None, screen_dc);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_hud_palette_wcag_aa_contrast_all_accents() {
+        let dark_card = (24.0, 25.0, 28.0);
+        let light_card = (255.0, 255.0, 255.0);
+        for accent_id in 0..=4u8 {
+            let pal = accent_palette(accent_id);
+            let ink = best_monogram_ink(pal.primary);
+            assert!(
+                rgb_contrast_ratio(ink, pal.primary) >= 4.5,
+                "HUD VI monogram contrast failed for accent_id={accent_id} ({:.2})",
+                rgb_contrast_ratio(ink, pal.primary)
+            );
+            assert!(
+                rgb_contrast_ratio(pal.sub_dark, dark_card) >= 4.5,
+                "HUD dark subtitle contrast failed for accent_id={accent_id} ({:.2})",
+                rgb_contrast_ratio(pal.sub_dark, dark_card)
+            );
+            assert!(
+                rgb_contrast_ratio(pal.sub_light, light_card) >= 4.5,
+                "HUD light subtitle contrast failed for accent_id={accent_id} ({:.2})",
+                rgb_contrast_ratio(pal.sub_light, light_card)
+            );
+        }
+        // EN neutral gem badges (light and dark)
+        for bg in [(236.0, 235.0, 231.0), (43.0, 45.0, 50.0)] {
+            let ink = best_monogram_ink(bg);
+            assert!(rgb_contrast_ratio(ink, bg) >= 7.0);
+        }
+    }
 }

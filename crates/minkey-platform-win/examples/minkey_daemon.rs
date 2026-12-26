@@ -18,7 +18,7 @@ fn main() {
     println!("  MinKey Windows System-Wide IME Daemon (Phase 2 Test Runner)");
     println!("==================================================================");
     println!("🚀 Đã kích hoạt bộ gõ tiếng Việt toàn hệ thống trên Windows!");
-    println!("   • Huy hiệu [V] màu xanh Aurora đã xuất hiện dưới System Tray.");
+    println!("   • Huy hiệu [V] màu xanh Cobalt đã xuất hiện dưới System Tray.");
     println!("   • Phím tắt chuyển Việt / Anh : Ctrl + Shift  hoặc  Alt + Z");
     println!("   • Click chuột trái vào Icon  : Đổi nhanh V <-> E");
     println!("   • Click chuột phải vào Icon  : Mở Menu chọn Telex / VNI / Bảng mã / Thoát");

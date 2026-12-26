@@ -739,7 +739,7 @@ fn view_windows_updates<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a,
             brand_emblem(p, 38.0),
             column![
                 text(format!(
-                    "MinKey v{} — Liquid Glass Studio (100% Native Rust)",
+                    "MinKey v{} — Crafted Studio (100% Native Rust)",
                     env!("CARGO_PKG_VERSION")
                 ))
                 .size(13.5)
@@ -996,6 +996,8 @@ fn accent_swatches_row<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, 
             };
             let border_c = if selected {
                 swatch_pal.accent_border
+            } else if matches!(status, button::Status::Hovered) {
+                p.border_strong
             } else {
                 p.border_subtle
             };

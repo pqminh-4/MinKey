@@ -61,7 +61,6 @@ pub struct AiAssistantConfig {
     pub provider: String,
     pub model: String,
     pub endpoint_url: String,
-    pub hotkey_label: String,
     /// Masked indicator whether an API key is stored in Credential Manager
     pub has_api_key: bool,
     /// Per-provider remembered `(model, endpoint_url)` slots (`FEAT-10`).
@@ -77,7 +76,6 @@ impl Default for AiAssistantConfig {
             provider: "gemini_web".to_string(),
             model: "default".to_string(),
             endpoint_url: String::new(),
-            hotkey_label: "Ctrl + Shift + Space".to_string(),
             has_api_key: false,
             provider_slots: HashMap::new(),
             presets: vec![
@@ -391,6 +389,10 @@ impl PersistentStore {
                 prof.name = format!("Hồ sơ {}", idx + 1);
             }
             prof.ai.sync_active_slot();
+            // Keep `ai.enabled` and `platform.ai_hotkey.enabled` synchronized on load/import.
+            let ai_on = prof.ai.enabled && prof.platform.ai_hotkey.enabled;
+            prof.ai.enabled = ai_on;
+            prof.platform.ai_hotkey.enabled = ai_on;
         }
         if !self.profiles.iter().any(|p| p.id == self.active_profile_id) {
             self.active_profile_id = self.profiles[0].id.clone();

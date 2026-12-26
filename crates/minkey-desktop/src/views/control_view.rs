@@ -45,7 +45,7 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
     }
 
     // -------------------------------------------------------------------------
-    // ROW 1: Single-Row Serene Liquid Glass Hero Card (~118px)
+    // ROW 1: Single-Row Sequoia Tactile Hero Card (94px)
     // -------------------------------------------------------------------------
     let orb = liquid_vi_orb(vi, p, Message::ToggleVietnamese);
 
@@ -128,7 +128,7 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
     root = root.push(hero_card);
 
     // -------------------------------------------------------------------------
-    // ROW 2: 2x2 Backlit Luminous Frosted Feature Cards
+    // ROW 2: 2x2 Semantic Muted Feature Cards
     // -------------------------------------------------------------------------
     let tile_smart_en = glass_feature_tile(
         p,
@@ -175,7 +175,7 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
     root = root.push(feature_grid);
 
     // -------------------------------------------------------------------------
-    // ROW 3: Borderless Frosted Live Typing Sandbox + AST & Stats Telemetry
+    // ROW 3: Live Typing Sandbox + AST & Stats Telemetry
     // -------------------------------------------------------------------------
     let led_dot = container(space::horizontal())
         .width(Length::Fixed(7.0))

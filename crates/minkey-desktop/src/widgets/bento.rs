@@ -1,4 +1,4 @@
-use iced::widget::{button, column, container, row, text, toggler, tooltip};
+use iced::widget::{button, column, container, row, space, text, toggler, tooltip};
 use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding, Shadow};
 
 use crate::icons::{IconKind, icon};
@@ -30,43 +30,113 @@ pub fn mono_font() -> Font {
     Font::with_name("JetBrains Mono")
 }
 
-/// Crisp surface card container used across settings & views.
+/// 1px top specular catchlight hairline for translucent glass cards (skipped in Lite mode).
+fn top_specular_hairline<'a, Message: 'static>(
+    p: PaletteTokens,
+    radius: f32,
+) -> Element<'a, Message> {
+    let peak = p.border_glass_bright;
+    let edge = Color { a: 0.0, ..peak };
+    let inset = (radius * 0.85).max(8.0);
+    container(
+        container(space::horizontal())
+            .width(Length::Fill)
+            .height(Length::Fixed(1.0))
+            .style(move |_| container::Style {
+                background: Some(Background::Gradient(iced::Gradient::Linear(
+                    iced::gradient::Linear::new(iced::Radians(std::f32::consts::FRAC_PI_2))
+                        .add_stop(0.0, edge)
+                        .add_stop(0.18, peak)
+                        .add_stop(0.82, peak)
+                        .add_stop(1.0, edge),
+                ))),
+                ..container::Style::default()
+            }),
+    )
+    .width(Length::Fill)
+    .padding(Padding {
+        top: 0.0,
+        right: inset,
+        bottom: 0.0,
+        left: inset,
+    })
+    .into()
+}
+
+/// Crisp surface card container with 1px top specular hairline (opaque flat surface in Lite mode).
 pub fn bento_card<'a, Message: 'static>(
     p: PaletteTokens,
     content: impl Into<Element<'a, Message>>,
 ) -> container::Container<'a, Message> {
-    container(content)
-        .padding(15)
-        .style(bento_container_style(p))
+    if p.is_lite {
+        return container(content)
+            .padding(15)
+            .style(bento_container_style(p));
+    }
+
+    let inner = column![
+        top_specular_hairline(p, 12.0),
+        container(content)
+            .width(Length::Fill)
+            .padding(Padding {
+                top: 14.0,
+                right: 15.0,
+                bottom: 15.0,
+                left: 15.0,
+            }),
+    ]
+    .width(Length::Fill);
+
+    container(inner).style(bento_container_style(p))
 }
 
-/// Clean elevated studio card (replaces Fresnel cut-glass stack).
+/// Airy frosted studio card with 1px top specular hairline (auto-switches to crisp solid surface in Lite mode).
 pub fn optical_glass_card<'a, Message: 'static>(
     p: PaletteTokens,
     radius: f32,
     padding: Padding,
     content: impl Into<Element<'a, Message>>,
 ) -> container::Container<'a, Message> {
-    container(content)
-        .padding(padding)
-        .style(move |_| container::Style {
-            background: Some(if p.is_lite {
-                Background::Color(p.bg_glass_top)
-            } else {
-                satin_vertical(p.bg_glass_top, p.bg_glass_bottom)
-            }),
-            text_color: Some(p.text_primary),
-            border: Border {
-                color: p.border_subtle,
-                width: 1.0,
-                radius: radius.into(),
-            },
-            shadow: p.card_shadow(),
-            snap: true,
-        })
+    let card_style = move |_: &iced::Theme| container::Style {
+        background: Some(if p.is_lite {
+            Background::Color(p.bg_glass_top)
+        } else {
+            satin_vertical(p.bg_glass_top, p.bg_glass_bottom)
+        }),
+        text_color: Some(p.text_primary),
+        border: Border {
+            color: p.border_subtle,
+            width: 1.0,
+            radius: radius.into(),
+        },
+        shadow: p.card_shadow(),
+        snap: true,
+    };
+
+    if p.is_lite {
+        return container(content).padding(padding).style(card_style);
+    }
+
+    let adjusted = Padding {
+        top: (padding.top - 1.0).max(0.0),
+        right: padding.right,
+        bottom: padding.bottom,
+        left: padding.left,
+    };
+    let inner = column![
+        top_specular_hairline(p, radius),
+        container(content)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(adjusted),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    container(inner).style(card_style)
 }
 
-/// Calm precision toggle card (no glowing halos, clean icon square + label + flat switch).
+/// Calm precision toggle card (semantic icon tile + label + flat switch + 1px top specular hairline).
 pub fn glass_feature_tile<'a, Message: Clone + 'static>(
     p: PaletteTokens,
     icon_kind: IconKind,
@@ -94,10 +164,36 @@ pub fn glass_feature_tile<'a, Message: Clone + 'static>(
     .spacing(12)
     .align_y(Alignment::Center);
 
-    let clickable = button(body)
+    let tile_content: Element<'a, Message> = if p.is_lite {
+        container(body)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(Padding::from([12, 15]))
+            .align_y(Alignment::Center)
+            .into()
+    } else {
+        column![
+            top_specular_hairline(p, 12.0),
+            container(body)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(Padding {
+                    top: 11.0,
+                    right: 15.0,
+                    bottom: 12.0,
+                    left: 15.0,
+                })
+                .align_y(Alignment::Center),
+        ]
         .width(Length::Fill)
         .height(Length::Fill)
-        .padding(Padding::from([12, 15]))
+        .into()
+    };
+
+    let clickable = button(tile_content)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(0)
         .on_press(toggle_msg)
         .style(move |_, status| {
             let (bg, border_c) = match status {

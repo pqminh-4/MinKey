@@ -21,7 +21,6 @@ iced = { version = "0.14.0", default-features = false, features = [
     "advanced-shaping",
     "tokio",
     "svg",
-    "canvas",
     "image",
 ] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }

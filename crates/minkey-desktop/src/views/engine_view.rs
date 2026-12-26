@@ -260,7 +260,7 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
 
     // 4. Custom Dictionaries Card (`FEAT-04`)
     let mut en_chips = row![].spacing(6).align_y(Alignment::Center);
-    for word in eng.user_english_whitelist.iter().take(12) {
+    for word in &eng.user_english_whitelist {
         en_chips = en_chips.push(removable_word_chip(
             p,
             word,
@@ -268,7 +268,7 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
         ));
     }
     let mut vn_chips = row![].spacing(6).align_y(Alignment::Center);
-    for word in eng.user_vietnamese_words.iter().take(12) {
+    for word in &eng.user_vietnamese_words {
         vn_chips = vn_chips.push(removable_word_chip(
             p,
             word,
@@ -571,7 +571,7 @@ fn option_card<'a>(
         let border_c = if selected {
             p.accent_border
         } else if matches!(status, button::Status::Hovered) {
-            p.border_glass_bright
+            p.border_strong
         } else {
             p.border_subtle
         };

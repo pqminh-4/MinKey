@@ -1,7 +1,7 @@
 <div align="center">
   <img src="docs/assets/minkey-logo.png" alt="MinKey Logo" width="128" height="128" />
   <h1>MinKey — Bộ gõ Tiếng Việt Thế hệ Mới (100% Native Rust)</h1>
-  <p><strong>Hiệu năng lõi Rust thuần túy · Giao diện Liquid Glass Studio Không WebView · Trợ lý AI Streaming Tại chỗ</strong></p>
+  <p><strong>Hiệu năng lõi Rust thuần túy · Giao diện Sequoia Tactile Craft Không WebView · Trợ lý AI Streaming Tại chỗ</strong></p>
   <p>Thiết kế &amp; Phát triển bởi <strong>Quốc Minh</strong></p>
 
   <p>
@@ -20,16 +20,16 @@
 ---
 
 <p align="center">
-  <img src="docs/assets/dashboard-preview.png" alt="MinKey Liquid Glass Studio — 100% Native Rust UI" width="880" />
+  <img src="docs/assets/dashboard-preview.png" alt="MinKey — 100% Native Rust UI" width="880" />
 </p>
 
 ## Tính năng Nổi bật (v0.6.2)
 
-### 1. Giao diện 100% Native Rust — Liquid Glass Studio (Không dùng WebView)
+### 1. Giao diện 100% Native Rust — macOS Sequoia / Arc Tactile Craft (Không dùng WebView)
 - **Loại bỏ hoàn toàn WebView2 / Chromium / Node.js**: Toàn bộ giao diện được dựng thuần bằng **Rust (`iced 0.14`)**, khởi động tức thì, kéo thả cửa sổ siêu mượt và tiết kiệm **80–90% RAM** so với các ứng dụng nền trình duyệt.
-- **Thiết kế Liquid Glass Studio chuẩn tương phản WCAG AA (`900×556`)**:
-  - **Floating Left Frosted Glass Rail**, viền kính khúc xạ sáng cạnh trên (*Top-Lit Fresnel Rim*), quả cầu kính Fresnel `VI / EN` trong suốt với quầng sáng **GPU Gaussian SDF Blur**, và ô gõ thử trực tiếp kèm phân tách âm tiết theo thời gian thực.
-  - Hỗ trợ **Chế độ Tối (*Cobalt*)**, **Chế độ Sáng (*Glacial*)**, **Tự động theo Windows 11 (*System Theme*)** và **5 màu nhấn Accent** (*Sapphire, Indigo, Emerald, Amber, Rose*) đồng bộ cả AI Command Bar, Floating Caret HUD & System Tray Dark Mode.
+- **Thiết kế Sequoia / Arc Tactile Craft chuẩn tương phản WCAG AA (`880×570`)**:
+  - **Thanh điều hướng phân đoạn gọn trên đỉnh**, bề mặt kính mờ thoáng (`84–90%` opacity) kèm viền bắt sáng đỉnh `1px` (*top specular hairline*), nút `VI / EN` chất liệu **Satin macOS**, icon tính năng sắc trầm có chủ đích và ô gõ thử trực tiếp kèm phân tách âm tiết theo thời gian thực.
+  - Hỗ trợ **Chế độ Tối (*Graphite Dark `#12141A`*)**, **Chế độ Sáng (*Warm Porcelain `#F5F6F9`*)**, **Tự động theo Windows 11 (*System Theme*)** và **5 màu nhấn Accent** (*Cobalt Sapphire + Soft Periwinkle, Indigo, Emerald, Amber, Rose*) đồng bộ cả AI Command Bar, Floating Caret HUD & System Tray Dark Mode.
 - **Chế độ Hiệu năng 3 mức (`Tự động` / `Đẹp đầy đủ` / `Siêu nhẹ cho Máy yếu`) & Auto-Fallback**:
   - Tự đo phần cứng (RAM, CPU, Windows 10/11, RDP) để chọn **`wgpu` GPU (DX12/DX11)** hoặc **`tiny-skia` CPU (0 MB VRAM)**, đồng thời tự động chuyển an toàn sang `tiny-skia` nếu driver GPU gặp lỗi.
   - Tích hợp **Thống kê gõ phím**, **Trình xem & xuất báo cáo chẩn đoán** và chế độ **Portable Local Config** (lưu cấu hình cạnh `.exe`).

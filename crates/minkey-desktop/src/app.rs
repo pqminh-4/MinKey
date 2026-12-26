@@ -45,8 +45,7 @@ use crate::config_store::{
 use crate::diagnostics;
 use crate::icons::{IconKind, icon};
 use crate::theme::{
-    AccentId, PaletteTokens, close_window_button_style, generate_liquid_glass_backdrop,
-    ghost_button_style,
+    AccentId, PaletteTokens, close_window_button_style, ghost_button_style,
 };
 use crate::updater::{
     UpdateInfo, UpdateProgress, check_for_updates, download_and_verify_update,
@@ -54,7 +53,9 @@ use crate::updater::{
 };
 use crate::views;
 use crate::widgets::bento::{PillTone, bold_font, status_pill, tip, top_nav_tabs};
-use crate::widgets::liquid_orb::brand_emblem;
+use crate::widgets::liquid_orb::{
+    ambient_wash_backdrop, brand_emblem, generate_ambient_wash_backdrop,
+};
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../packaging/icons/32x32.png");
 pub const COMMAND_PALETTE_INPUT_ID: &str = "minkey-command-palette-input";
@@ -279,32 +280,65 @@ impl fmt::Display for AppRuleOpt {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HotkeyPresetOpt {
-    pub idx: usize,
-    pub label: &'static str,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HotkeyPresetOpt {
+    Preset { idx: usize, label: &'static str },
+    Custom(String),
 }
 
 impl fmt::Display for HotkeyPresetOpt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.label)
+        match self {
+            Self::Preset { label, .. } => f.write_str(label),
+            Self::Custom(label) => f.write_str(label),
+        }
     }
 }
 
 pub const AI_HOTKEY_PRESETS: [HotkeyPresetOpt; 5] = [
-    HotkeyPresetOpt { idx: 0, label: "Ctrl + Shift + Space (Mặc định)" },
-    HotkeyPresetOpt { idx: 1, label: "Ctrl + Alt + Space" },
-    HotkeyPresetOpt { idx: 2, label: "Alt + Space" },
-    HotkeyPresetOpt { idx: 3, label: "Ctrl + Shift + A" },
-    HotkeyPresetOpt { idx: 4, label: "Tắt phím tắt toàn cục" },
+    HotkeyPresetOpt::Preset {
+        idx: 0,
+        label: "Ctrl + Shift + Space (Mặc định)",
+    },
+    HotkeyPresetOpt::Preset {
+        idx: 1,
+        label: "Ctrl + Alt + Space",
+    },
+    HotkeyPresetOpt::Preset {
+        idx: 2,
+        label: "Alt + Space",
+    },
+    HotkeyPresetOpt::Preset {
+        idx: 3,
+        label: "Ctrl + Shift + A",
+    },
+    HotkeyPresetOpt::Preset {
+        idx: 4,
+        label: "Tắt phím tắt toàn cục",
+    },
 ];
 
 pub const QUICK_CONVERT_PRESETS: [HotkeyPresetOpt; 5] = [
-    HotkeyPresetOpt { idx: 0, label: "Ctrl + Shift + F6 (UniKey)" },
-    HotkeyPresetOpt { idx: 1, label: "Ctrl + Alt + F6" },
-    HotkeyPresetOpt { idx: 2, label: "Ctrl + Shift + F9" },
-    HotkeyPresetOpt { idx: 3, label: "Ctrl + Alt + C" },
-    HotkeyPresetOpt { idx: 4, label: "Tắt phím tắt toàn cục" },
+    HotkeyPresetOpt::Preset {
+        idx: 0,
+        label: "Ctrl + Shift + F6 (UniKey)",
+    },
+    HotkeyPresetOpt::Preset {
+        idx: 1,
+        label: "Ctrl + Alt + F6",
+    },
+    HotkeyPresetOpt::Preset {
+        idx: 2,
+        label: "Ctrl + Shift + F9",
+    },
+    HotkeyPresetOpt::Preset {
+        idx: 3,
+        label: "Ctrl + Alt + C",
+    },
+    HotkeyPresetOpt::Preset {
+        idx: 4,
+        label: "Tắt phím tắt toàn cục",
+    },
 ];
 
 pub fn ai_hotkey_from_preset(idx: usize) -> CustomHotkey {
@@ -319,14 +353,16 @@ pub fn ai_hotkey_from_preset(idx: usize) -> CustomHotkey {
 
 pub fn ai_hotkey_to_preset(hk: &CustomHotkey) -> HotkeyPresetOpt {
     if !hk.enabled {
-        return AI_HOTKEY_PRESETS[4];
+        return AI_HOTKEY_PRESETS[4].clone();
     }
     for preset in &AI_HOTKEY_PRESETS[..4] {
-        if ai_hotkey_from_preset(preset.idx) == *hk {
-            return *preset;
+        if let HotkeyPresetOpt::Preset { idx, .. } = preset
+            && ai_hotkey_from_preset(*idx) == *hk
+        {
+            return preset.clone();
         }
     }
-    AI_HOTKEY_PRESETS[0]
+    HotkeyPresetOpt::Custom(format!("Tuỳ chỉnh ({})", hk.display_label()))
 }
 
 pub fn quick_convert_from_preset(idx: usize) -> CustomHotkey {
@@ -341,14 +377,16 @@ pub fn quick_convert_from_preset(idx: usize) -> CustomHotkey {
 
 pub fn quick_convert_to_preset(hk: &CustomHotkey) -> HotkeyPresetOpt {
     if !hk.enabled {
-        return QUICK_CONVERT_PRESETS[4];
+        return QUICK_CONVERT_PRESETS[4].clone();
     }
     for preset in &QUICK_CONVERT_PRESETS[..4] {
-        if quick_convert_from_preset(preset.idx) == *hk {
-            return *preset;
+        if let HotkeyPresetOpt::Preset { idx, .. } = preset
+            && quick_convert_from_preset(*idx) == *hk
+        {
+            return preset.clone();
         }
     }
-    QUICK_CONVERT_PRESETS[0]
+    HotkeyPresetOpt::Custom(format!("Tuỳ chỉnh ({})", hk.display_label()))
 }
 
 pub fn input_method_vn_name(m: InputMethod) -> &'static str {
@@ -411,7 +449,7 @@ pub struct MinKeyApp {
     pub dashboard_maximized: bool,
     pub ai_bar_id: Option<window::Id>,
 
-    // Cached Liquid Glass atmospheric mesh backdrop (rebuilt only on Theme/Accent change)
+    // Cached 160×104 2-tone diagonal ambient wash backdrop (rebuilt only on Theme/Accent change)
     pub backdrop_handle: iced_image::Handle,
 
     // Navigation & overlays
@@ -776,7 +814,7 @@ impl MinKeyApp {
         let capture_dir = bridge.capture_preview_dir;
         let initial_dark = resolve_is_dark_theme(&store.ui_theme, windows_uses_light);
         let initial_backdrop =
-            generate_liquid_glass_backdrop(initial_dark, AccentId::from_str_name(&store.ui_accent));
+            generate_ambient_wash_backdrop(initial_dark, AccentId::from_str_name(&store.ui_accent));
 
         let mut app = Self {
             shared: bridge.shared,
@@ -967,7 +1005,7 @@ impl MinKeyApp {
     }
 
     fn refresh_backdrop(&mut self) {
-        self.backdrop_handle = generate_liquid_glass_backdrop(self.is_dark(), self.accent_id());
+        self.backdrop_handle = generate_ambient_wash_backdrop(self.is_dark(), self.accent_id());
     }
 
     fn show_toast(&mut self, tone: ToastTone, msg: impl Into<String>) -> Task<Message> {
@@ -985,7 +1023,7 @@ impl MinKeyApp {
 
     fn sync_hud_prefs(&self) {
         self.shared.set_hud_visual_prefs(
-            self.is_lite(),
+            self.render_lite(),
             !self.is_dark(),
             accent_name_to_id(&self.store.ui_accent),
         );
@@ -1954,19 +1992,30 @@ impl MinKeyApp {
                 Task::none()
             }
             Message::SetAiHotkeyPreset(preset) => {
-                let hk = ai_hotkey_from_preset(preset.idx);
-                let label = hk.display_label();
+                let HotkeyPresetOpt::Preset { idx, .. } = preset else {
+                    return Task::none();
+                };
                 let prof = self.store.active_profile_mut();
-                prof.platform.ai_hotkey = hk;
-                prof.ai.hotkey_label = label;
+                if idx == 4 {
+                    prof.platform.ai_hotkey.enabled = false;
+                    prof.ai.enabled = false;
+                } else {
+                    prof.platform.ai_hotkey = ai_hotkey_from_preset(idx);
+                    prof.ai.enabled = true;
+                }
+                let ai_on = prof.ai.enabled;
+                self.shared.set_ai_hotkey_enabled(ai_on);
                 self.sync_platform_and_save();
                 Task::none()
             }
             Message::SetQuickConvertHotkeyPreset(preset) => {
+                let HotkeyPresetOpt::Preset { idx, .. } = preset else {
+                    return Task::none();
+                };
                 self.store
                     .active_profile_mut()
                     .platform
-                    .quick_convert_hotkey = quick_convert_from_preset(preset.idx);
+                    .quick_convert_hotkey = quick_convert_from_preset(idx);
                 self.sync_platform_and_save();
                 Task::none()
             }
@@ -2369,9 +2418,15 @@ impl MinKeyApp {
 
             /* ---------------- AI Settings & Floating AI Bar ---------------- */
             Message::SetAiEnabled(v) => {
-                self.store.active_profile_mut().ai.enabled = v;
+                let prof = self.store.active_profile_mut();
+                prof.ai.enabled = v;
+                if v && prof.platform.ai_hotkey.vk == 0 {
+                    prof.platform.ai_hotkey = CustomHotkey::default_ai_bar();
+                } else {
+                    prof.platform.ai_hotkey.enabled = v;
+                }
                 self.shared.set_ai_hotkey_enabled(v);
-                self.persist_store();
+                self.sync_platform_and_save();
                 Task::none()
             }
             Message::SetAiProvider(provider) => {
@@ -2757,7 +2812,7 @@ impl MinKeyApp {
             }
             Message::SetPerformanceMode(mode) => {
                 self.store.performance_mode = normalize_performance_mode(&mode);
-                if self.store.performance_mode == "quality" {
+                if self.store.performance_mode != "lite" {
                     diagnostics::clear_gpu_fallback_flag();
                 }
                 self.sync_hud_prefs();
@@ -2787,6 +2842,9 @@ impl MinKeyApp {
                         "Không xác định được đường dẫn thực thi của MinKey.",
                     );
                 };
+                if !self.is_lite() {
+                    diagnostics::clear_gpu_fallback_flag();
+                }
                 self.persist_store();
                 self.shutdown_platform_service();
                 // Explicitly remove `ICED_BACKEND` so child inherits clean renderer selection (`BUG-03`).
@@ -3262,7 +3320,6 @@ impl MinKeyApp {
                 self.update_installing = true;
                 self.update_error = None;
                 self.update_progress = Some(UpdateProgress {
-                    stage: "downloading".to_string(),
                     downloaded_bytes: 0,
                     total_bytes: None,
                     percent: 0.0,
@@ -3281,7 +3338,6 @@ impl MinKeyApp {
                             Ok(staged) => {
                                 let _ = sender
                                     .send(Message::UpdateDownloadProgress(UpdateProgress {
-                                        stage: "installing".to_string(),
                                         downloaded_bytes: 0,
                                         total_bytes: None,
                                         percent: 100.0,
@@ -3502,7 +3558,7 @@ impl MinKeyApp {
                     1 => {
                         self.capture_step = 2;
                         window::screenshot(dash_id).map(|s| {
-                            Message::CapturePreviewSaved("liquid_glass_dark.png".to_string(), s)
+                            Message::CapturePreviewSaved("crafted_studio_dark.png".to_string(), s)
                         })
                     }
                     2 => {
@@ -3521,14 +3577,14 @@ impl MinKeyApp {
                     3 => {
                         self.capture_step = 4;
                         window::screenshot(dash_id).map(|s| {
-                            Message::CapturePreviewSaved("liquid_glass_light.png".to_string(), s)
+                            Message::CapturePreviewSaved("crafted_studio_light.png".to_string(), s)
                         })
                     }
                     4 => {
                         self.store.ui_theme = "dark".to_string();
+                        self.store.performance_mode = "lite".to_string();
                         self.refresh_backdrop();
-                        self.active_tab = NavTab::System;
-                        self.system_sub_tab = SystemSubTab::PerformanceTheme;
+                        self.active_tab = NavTab::Control;
                         self.capture_step = 5;
                         Task::batch([
                             self.apply_dwm_style(dash_id),
@@ -3541,7 +3597,28 @@ impl MinKeyApp {
                     5 => {
                         self.capture_step = 6;
                         window::screenshot(dash_id).map(|s| {
-                            Message::CapturePreviewSaved("liquid_glass_system.png".to_string(), s)
+                            Message::CapturePreviewSaved("crafted_studio_lite.png".to_string(), s)
+                        })
+                    }
+                    6 => {
+                        self.store.ui_theme = "dark".to_string();
+                        self.store.performance_mode = "quality".to_string();
+                        self.refresh_backdrop();
+                        self.active_tab = NavTab::System;
+                        self.system_sub_tab = SystemSubTab::PerformanceTheme;
+                        self.capture_step = 7;
+                        Task::batch([
+                            self.apply_dwm_style(dash_id),
+                            Task::perform(
+                                async { tokio::time::sleep(Duration::from_millis(350)).await },
+                                |()| Message::CapturePreviewTick,
+                            ),
+                        ])
+                    }
+                    7 => {
+                        self.capture_step = 8;
+                        window::screenshot(dash_id).map(|s| {
+                            Message::CapturePreviewSaved("crafted_studio_system.png".to_string(), s)
                         })
                     }
                     _ => self.update(Message::QuitApp),
@@ -3878,7 +3955,7 @@ impl MinKeyApp {
             .height(Length::Fill)
             .padding(Padding::from([16, 20]));
 
-        let is_lite = self.is_lite();
+        let render_lite = self.render_lite();
         let root_shell = container(
             column![top_bar, top_divider, body_stage]
                 .width(Length::Fill)
@@ -3887,7 +3964,7 @@ impl MinKeyApp {
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_| container::Style {
-            background: if is_lite {
+            background: if render_lite {
                 Some(iced::Background::Color(p.bg_window))
             } else {
                 None
@@ -3902,14 +3979,8 @@ impl MinKeyApp {
         });
 
         let mut layers: Vec<Element<'_, Message>> = Vec::with_capacity(4);
-        if !is_lite {
-            layers.push(
-                iced_image(self.backdrop_handle.clone())
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .content_fit(iced::ContentFit::Fill)
-                    .into(),
-            );
+        if !render_lite {
+            layers.push(ambient_wash_backdrop(self.backdrop_handle.clone()));
         }
         layers.push(root_shell.into());
 
@@ -4291,5 +4362,42 @@ mod tests {
         let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
         utf8_bom.extend_from_slice(sample.as_bytes());
         assert_eq!(decode_text_bytes_utf8_or_utf16(&utf8_bom).unwrap(), sample);
+
+        // Custom non-preset hotkeys must NOT misreport as PRESETS[0]
+        let custom_ai = CustomHotkey {
+            enabled: true,
+            ctrl: true,
+            shift: false,
+            alt: true,
+            win: false,
+            vk: 0x4B, // Ctrl+Alt+K
+        };
+        assert_eq!(
+            ai_hotkey_to_preset(&custom_ai),
+            HotkeyPresetOpt::Custom("Tuỳ chỉnh (Ctrl+Alt+K)".to_string())
+        );
+        let custom_qc = CustomHotkey {
+            enabled: true,
+            ctrl: true,
+            shift: true,
+            alt: false,
+            win: false,
+            vk: 0x77, // Ctrl+Shift+F8
+        };
+        assert_eq!(
+            quick_convert_to_preset(&custom_qc),
+            HotkeyPresetOpt::Custom("Tuỳ chỉnh (Ctrl+Shift+F8)".to_string())
+        );
+        assert_eq!(
+            ai_hotkey_to_preset(&CustomHotkey::default_ai_bar()),
+            AI_HOTKEY_PRESETS[0]
+        );
+        assert_eq!(
+            ai_hotkey_to_preset(&CustomHotkey {
+                enabled: false,
+                ..custom_ai
+            }),
+            AI_HOTKEY_PRESETS[4]
+        );
     }
 }

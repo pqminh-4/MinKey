@@ -88,16 +88,18 @@ fn test_real_windows_exe_icon_extraction_and_hud_clamping() {
         );
     }
 
-    // Verify 4x supersampled Spatial Glass HUD rendering for both VI and EN
-    let vi_hud = minkey_platform_win::render_spatial_glass_hud(
+    // Verify 4x supersampled Sequoia Floating HUD rendering for both VI and EN
+    let vi_hud = minkey_platform_win::render_hud_styled(
         true,
         minkey_core::InputMethod::Telex,
         144,
+        minkey_platform_win::HudVisualStyle::default(),
     );
-    let en_hud = minkey_platform_win::render_spatial_glass_hud(
+    let en_hud = minkey_platform_win::render_hud_styled(
         false,
         minkey_core::InputMethod::Telex,
         144,
+        minkey_platform_win::HudVisualStyle::default(),
     );
     assert_eq!(vi_hud.pixels.len(), (vi_hud.width * vi_hud.height) as usize);
     assert_eq!(en_hud.pixels.len(), (en_hud.width * en_hud.height) as usize);

@@ -77,6 +77,9 @@ fn main() {
     } else if force_quality_cli {
         store.performance_mode = "quality".to_string();
         diagnostics::clear_gpu_fallback_flag();
+    } else if wait_relaunch {
+        // Clear any stale GPU fallback marker on explicit relaunch so `"auto"` mode never loops forever.
+        diagnostics::clear_gpu_fallback_flag();
     }
 
     // 2. Auto-elevate on cold manual launch when installed in Program Files and `auto_elevate_admin` is enabled
@@ -167,12 +170,13 @@ fn main() {
 
     // 5. Initialize SharedState & start background Win32 PlatformService (`WH_KEYBOARD_LL`, AppWatcher, HUD, System Tray)
     let initial_profile = store.active_profile().clone();
+    let ai_enabled = initial_profile.ai.enabled && initial_profile.platform.ai_hotkey.enabled;
     let shared = Arc::new(SharedState::new(
         initial_profile.engine,
         initial_profile.platform,
     ));
     shared.set_snippets(initial_profile.snippets);
-    shared.set_ai_hotkey_enabled(initial_profile.ai.enabled);
+    shared.set_ai_hotkey_enabled(ai_enabled);
     let win_uses_light = query_windows_apps_use_light_theme();
     let is_dark = resolve_is_dark_theme(&store.ui_theme, win_uses_light);
     shared.set_hud_visual_prefs(is_lite, !is_dark, accent_name_to_id(&store.ui_accent));

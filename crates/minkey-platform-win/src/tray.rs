@@ -143,7 +143,7 @@ unsafe fn destroy_cached_tray_icons() {
     TRAY_ICON_SIZE.with(|c| c.set(0));
 }
 
-/// Runs the native Win32 System Tray icon (`V` / `E` Aurora badge) and right-click quick menu.
+/// Runs the native Win32 System Tray icon (`V` / `E` Sequoia Cobalt / Graphite badge) and right-click quick menu.
 pub struct SystemTrayRunner {
     hwnd_raw: Arc<AtomicIsize>,
     stopped: Arc<AtomicBool>,
@@ -1074,7 +1074,7 @@ unsafe fn show_context_menu(hwnd: HWND, state: &SharedState) {
     }
 }
 
-/// Renders a crisp 4x-supersampled Glass Keycap squircle badge (`V` in Aurora Indigo-Cyan, `E` in Obsidian Slate)
+/// Renders a crisp 4x-supersampled Tactile Keycap squircle badge (`V` in Sequoia Cobalt, `E` in Graphite)
 /// with TrueType `Segoe UI Variable Display` typography. Returns premultiplied BGRA pixels (`size * size`).
 pub fn render_tray_badge_bgra(vietnamese: bool, size: i32) -> Vec<u32> {
     let visual = if vietnamese {
@@ -1101,7 +1101,7 @@ fn render_tray_badge_visual_bgra(visual: TrayBadgeVisual, size: i32) -> Vec<u32>
     };
     let glyph_alpha = unsafe { rasterize_tray_glyph_alpha(glyph_text, hi as i32) };
 
-    // 2. Render 4x supersampled Frosted Aurora Glass Keycap matching MinKey's official icon
+    // 2. Render 4x supersampled Sequoia Tactile Keycap matching MinKey's Cobalt / Graphite identity
     let mut hi_rgba = vec![[0.0_f32; 4]; hi * hi];
     let half = hi_f * 0.465;
     let cx = hi_f * 0.5;
@@ -1134,62 +1134,62 @@ fn render_tray_badge_visual_bgra(visual: TrayBadgeVisual, size: i32) -> Vec<u32>
             // Diagonal backdrop gradient
             let diag = (tx * 0.55 + ty * 0.45).clamp(0.0, 1.0);
             let (mut r, mut g, mut b) = if paused {
-                // Warm Amber-Bronze for Game/Per-App Bypass (`FEAT-06`)
+                // Deep Warm Amber (#B45309 -> #92400E) for Game/Per-App Bypass (`FEAT-06`)
                 (
-                    180.0 + (217.0 - 180.0) * diag,
-                    83.0 + (119.0 - 83.0) * diag,
-                    9.0 + (6.0 - 9.0) * diag,
+                    180.0 + (146.0 - 180.0) * diag,
+                    83.0 + (64.0 - 83.0) * diag,
+                    9.0 + (14.0 - 9.0) * diag,
                 )
             } else if vietnamese {
-                // Royal Indigo (#3B2FC9) -> Violet (#6366F1) -> Cyber Cyan (#06B6D4)
+                // Sequoia Cobalt Sapphire (#3B6EE8 -> #2E5ED6 -> #2346A8)
                 if diag < 0.5 {
                     let t = diag * 2.0;
                     (
-                        59.0 + (99.0 - 59.0) * t,
-                        47.0 + (102.0 - 47.0) * t,
-                        201.0 + (241.0 - 201.0) * t,
+                        59.0 + (46.0 - 59.0) * t,
+                        110.0 + (94.0 - 110.0) * t,
+                        232.0 + (214.0 - 232.0) * t,
                     )
                 } else {
                     let t = (diag - 0.5) * 2.0;
                     (
-                        99.0 + (6.0 - 99.0) * t,
-                        102.0 + (182.0 - 102.0) * t,
-                        241.0 + (212.0 - 241.0) * t,
+                        46.0 + (35.0 - 46.0) * t,
+                        94.0 + (70.0 - 94.0) * t,
+                        214.0 + (168.0 - 214.0) * t,
                     )
                 }
             } else {
-                // Sleek Obsidian Slate (#334155 -> #0F172A)
+                // Sequoia Graphite Slate (#3B3F4C -> #1E212B)
                 (
-                    52.0 + (15.0 - 52.0) * diag,
-                    65.0 + (23.0 - 65.0) * diag,
-                    86.0 + (42.0 - 86.0) * diag,
+                    59.0 + (30.0 - 59.0) * diag,
+                    63.0 + (33.0 - 63.0) * diag,
+                    76.0 + (43.0 - 76.0) * diag,
                 )
             };
 
-            // Subtle outer glass rim highlight
+            // Subtle outer rim highlight
             if outer_dist > -hi_f * 0.032 {
                 let rim_t = ((outer_dist + hi_f * 0.032) / (hi_f * 0.032)).clamp(0.0, 1.0);
                 let top_bias = (1.0 - ty * 0.65).clamp(0.2, 1.0);
-                let boost = rim_t * top_bias * if vietnamese { 58.0 } else { 42.0 };
+                let boost = rim_t * top_bias * if vietnamese { 52.0 } else { 38.0 };
                 r = (r + boost).min(255.0);
                 g = (g + boost).min(255.0);
-                b = (b + boost * 1.1).min(255.0);
+                b = (b + boost * 1.06).min(255.0);
             }
 
-            // Inner sculpted frosted glass keycap layer
+            // Inner sculpted satin keycap layer
             let k_dx = (px - cx).abs() - (key_half - key_r);
             let key_dist = k_dx.max(0.0).hypot(k_dy.max(0.0)) + k_dx.max(k_dy).min(0.0) - key_r;
             if key_dist < 2.0 {
                 let key_a = ((1.5 - key_dist) / 3.0).clamp(0.0, 1.0);
-                // Translucent frosted glass tint over the Aurora / Obsidian backdrop
+                // Translucent satin tint over the Sequoia Cobalt / Graphite backdrop
                 let frost = if vietnamese {
-                    0.22 + 0.10 * (1.0 - ty)
+                    0.18 + 0.08 * (1.0 - ty)
                 } else {
-                    0.12 + 0.07 * (1.0 - ty)
+                    0.10 + 0.06 * (1.0 - ty)
                 };
-                let fr = if vietnamese { 232.0 } else { 203.0 };
-                let fg = if vietnamese { 238.0 } else { 213.0 };
-                let fb = if vietnamese { 255.0 } else { 225.0 };
+                let fr = if vietnamese { 228.0 } else { 212.0 };
+                let fg = if vietnamese { 235.0 } else { 217.0 };
+                let fb = if vietnamese { 255.0 } else { 228.0 };
                 let blend = key_a * frost;
                 r = r * (1.0 - blend) + fr * blend;
                 g = g * (1.0 - blend) + fg * blend;
@@ -1199,7 +1199,7 @@ fn render_tray_badge_visual_bgra(visual: TrayBadgeVisual, size: i32) -> Vec<u32>
                 let bevel_w = hi_f * 0.028;
                 if key_dist > -bevel_w {
                     let bt = 1.0 - (key_dist.abs() / bevel_w).clamp(0.0, 1.0);
-                    let spec = bt * key_a * if ty < 0.5 { 0.58 } else { 0.28 };
+                    let spec = bt * key_a * if ty < 0.5 { 0.50 } else { 0.22 };
                     r = r * (1.0 - spec) + 255.0 * spec;
                     g = g * (1.0 - spec) + 255.0 * spec;
                     b = b * (1.0 - spec) + 255.0 * spec;
@@ -1218,13 +1218,13 @@ fn render_tray_badge_visual_bgra(visual: TrayBadgeVisual, size: i32) -> Vec<u32>
                 }
             }
 
-            // Foreground crisp TrueType glyph ('V' pure white, 'E' cool luminous slate-white)
+            // Foreground crisp TrueType glyph ('V'/'P' pure white, 'E' crisp porcelain-slate white)
             let ga = glyph_alpha[y * hi + x];
             if ga > 0.004 {
-                let (gr, gg, gb) = if vietnamese {
+                let (gr, gg, gb) = if vietnamese || paused {
                     (255.0, 255.0, 255.0)
                 } else {
-                    (226.0, 232.0, 240.0)
+                    (238.0, 241.0, 248.0)
                 };
                 r = r * (1.0 - ga) + gr * ga;
                 g = g * (1.0 - ga) + gg * ga;

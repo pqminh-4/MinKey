@@ -44,8 +44,6 @@ pub struct UpdateInfo {
 
 #[derive(Debug, Clone)]
 pub struct UpdateProgress {
-    #[allow(dead_code)]
-    pub stage: String,
     pub downloaded_bytes: u64,
     pub total_bytes: Option<u64>,
     pub percent: f32,
@@ -281,7 +279,6 @@ where
         let sig_url = format!("{}.sig", info.download_url);
         validate_trusted_update_url(&sig_url)?;
         on_progress(UpdateProgress {
-            stage: "downloading".to_string(),
             downloaded_bytes: 0,
             total_bytes: None,
             percent: 0.0,
@@ -311,7 +308,6 @@ where
 
     // 2. Stream download binary
     on_progress(UpdateProgress {
-        stage: "downloading".to_string(),
         downloaded_bytes: 0,
         total_bytes: None,
         percent: 0.0,
@@ -359,7 +355,6 @@ where
         {
             last_emit = Instant::now();
             on_progress(UpdateProgress {
-                stage: "downloading".to_string(),
                 downloaded_bytes: dl,
                 total_bytes,
                 percent: pct,
@@ -371,7 +366,6 @@ where
     // 3. Cryptographic Ed25519 + version binding check BEFORE writing executable to disk!
     let final_len = buffer.len() as u64;
     on_progress(UpdateProgress {
-        stage: "verifying".to_string(),
         downloaded_bytes: final_len,
         total_bytes: Some(final_len),
         percent: 99.5,

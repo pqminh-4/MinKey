@@ -33,7 +33,7 @@ pub use hook::{
     MOD_RWIN, STALE_MODIFIER_GRACE_MS, current_mouse_click_seq, reconcile_modifier_mask,
     reconcile_modifier_state_from_os,
 };
-pub use hud_overlay::{FloatingHudRunner, HudVisualStyle, render_hud_styled, render_spatial_glass_hud};
+pub use hud_overlay::{FloatingHudRunner, HudVisualStyle, render_hud_styled};
 pub use icon_extractor::get_app_icon_data_url;
 pub use injector::{
     InjectionMode, MINKEY_EXTRA_INFO, inject_replacement, inject_replacement_with_context,

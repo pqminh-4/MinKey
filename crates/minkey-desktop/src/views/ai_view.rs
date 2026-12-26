@@ -48,12 +48,12 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
             switch_row(
                 p,
                 "Bật phím tắt toàn cục gọi AI Command Bar",
-                if hotkey_label == "Đã tắt" {
-                    "Phím tắt hiện đang tắt trong tab Bộ gõ — hãy chọn tổ hợp phím để gọi nhanh"
+                if !ai.enabled || !app.platform().ai_hotkey.enabled {
+                    "Phím tắt AI đang tắt — bật công tắc này hoặc chọn tổ hợp phím trong tab Bộ gõ"
                 } else {
                     "Bôi đen đoạn văn bản ở bất kỳ ứng dụng nào rồi nhấn phím tắt để sửa dấu, dịch hoặc viết lại"
                 },
-                ai.enabled,
+                ai.enabled && app.platform().ai_hotkey.enabled,
                 Message::SetAiEnabled,
             ),
             row![
@@ -330,7 +330,7 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
             .spacing(6)
             .align_y(Alignment::Center);
 
-            for m in app.ollama_models.iter().take(6) {
+            for m in &app.ollama_models {
                 let is_cur = ai.model == *m;
                 ollama_row = ollama_row.push(
                     button(text(m.as_str()).size(11.0).font(mono_font()))
@@ -579,7 +579,7 @@ fn provider_card<'a>(
         let border_c = if selected {
             p.accent_border
         } else if matches!(status, button::Status::Hovered) {
-            p.border_glass_bright
+            p.border_strong
         } else {
             p.border_subtle
         };
