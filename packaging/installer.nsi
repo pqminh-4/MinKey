@@ -1,5 +1,5 @@
-﻿; MinKey NSIS Installer Script (100% Native Rust Desktop — 64-bit perMachine into Program Files)
-; Usage: makensis /DAPP_VERSION=0.6.2 /DBIN_PATH=..\target\release\minkey-app.exe packaging\installer.nsi
+; MinKey NSIS Installer Script (100% Native Rust Desktop — 64-bit perMachine into Program Files)
+; Usage: makensis /DAPP_VERSION=0.7.2 /DAPP_VI_VERSION=0.7.2.0 /DBIN_PATH=..\target\release\minkey-app.exe packaging\installer.nsi
 
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
@@ -8,13 +8,16 @@
 !include "nsis\hooks.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.6.2"
+  !define APP_VERSION "0.8.0"
+!endif
+!ifndef APP_VI_VERSION
+  !define APP_VI_VERSION "0.8.0.0"
 !endif
 !ifndef BIN_PATH
   !define BIN_PATH "..\target\release\minkey-app.exe"
 !endif
 !ifndef OUT_FILE
-  !define OUT_FILE "..\target\release\bundle\nsis\MinKey_${APP_VERSION}_x64-setup.exe"
+  !define OUT_FILE "..\dist-release\MinKey_${APP_VERSION}_x64-setup.exe"
 !endif
 
 !define APP_NAME "MinKey"
@@ -26,9 +29,17 @@ Unicode True
 Name "${APP_NAME} ${APP_VERSION}"
 OutFile "${OUT_FILE}"
 InstallDir "$PROGRAMFILES64\MinKey"
-InstallDirRegKey HKLM "${UNINST_KEY}" "InstallLocation"
 RequestExecutionLevel admin
 SetCompressor /SOLID lzma
+
+; Native Windows PE Version Metadata for SmartScreen & Properties dialog
+VIProductVersion "${APP_VI_VERSION}"
+VIAddVersionKey "ProductName" "${APP_NAME} — Native Rust Vietnamese IME"
+VIAddVersionKey "CompanyName" "${APP_PUBLISHER}"
+VIAddVersionKey "LegalCopyright" "Copyright (c) Quoc Minh (MIT License)"
+VIAddVersionKey "FileDescription" "${APP_NAME} 64-bit Installer"
+VIAddVersionKey "FileVersion" "${APP_VERSION}"
+VIAddVersionKey "ProductVersion" "${APP_VERSION}"
 
 ; Branded Installer UI (uses generated BMPs & multi-size icon.ico)
 !define MUI_ICON "icons\icon.ico"
@@ -37,7 +48,8 @@ SetCompressor /SOLID lzma
 !define MUI_HEADERIMAGE_BITMAP "icons\installer-header.bmp"
 !define MUI_WELCOMEFINISHPAGE_BITMAP "icons\installer-sidebar.bmp"
 !define MUI_UNWELCOMEFINISHPAGE_BITMAP "icons\installer-sidebar.bmp"
-!define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
+!define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_FUNCTION "LaunchAppUnelevated"
 !define MUI_FINISHPAGE_RUN_TEXT "$(LANG_LAUNCH_APP)"
 
 !insertmacro MUI_PAGE_WELCOME
@@ -54,15 +66,32 @@ SetCompressor /SOLID lzma
 
 LangString LANG_LAUNCH_APP ${LANG_ENGLISH} "Launch MinKey immediately after installation"
 LangString LANG_LAUNCH_APP ${LANG_VIETNAMESE} "Khởi chạy MinKey ngay sau khi cài đặt"
-LangString LANG_REMOVE_USER_DATA ${LANG_ENGLISH} "Do you also want to remove your MinKey profiles, snippets, and diagnostic logs?"
-LangString LANG_REMOVE_USER_DATA ${LANG_VIETNAMESE} "Bạn có muốn xoá luôn cấu hình hồ sơ, gõ tắt và nhật ký chẩn đoán của MinKey không?"
+LangString LANG_REMOVE_USER_DATA ${LANG_ENGLISH} "Do you also want to remove your MinKey profiles, snippets, diagnostic logs, and saved AI Vault keys?"
+LangString LANG_REMOVE_USER_DATA ${LANG_VIETNAMESE} "Bạn có muốn xoá luôn cấu hình hồ sơ, gõ tắt, nhật ký chẩn đoán và API Key đã lưu trong Windows Vault không?"
+LangString LANG_ERR_64BIT ${LANG_ENGLISH} "MinKey requires 64-bit Windows 10 or Windows 11."
+LangString LANG_ERR_64BIT ${LANG_VIETNAMESE} "MinKey yêu cầu Windows 10 hoặc Windows 11 phiên bản 64-bit."
+LangString LANG_ERR_WRITE_EXE ${LANG_ENGLISH} "Could not replace minkey-app.exe because it is locked by another process. Please close MinKey and try again."
+LangString LANG_ERR_WRITE_EXE ${LANG_VIETNAMESE} "Không thể ghi đè minkey-app.exe vì tệp đang bị khoá. Vui lòng đóng MinKey rồi thử lại."
 
 Var UpdateMode
+Var PrevInstallDir
+Var WriteRetries
 
 Function .onInit
-  ; Force native 64-bit registry & All Users shell folders (`BUG-10`)
+  ; Require 64-bit Windows before touching registry/files
+  ${IfNot} ${RunningX64}
+    MessageBox MB_OK|MB_ICONSTOP "$(LANG_ERR_64BIT)"
+    Abort
+  ${EndIf}
+
+  ; Force native 64-bit registry & All Users shell folders BEFORE reading previous InstallLocation!
   SetRegView 64
   SetShellVarContext all
+
+  ReadRegStr $PrevInstallDir HKLM "${UNINST_KEY}" "InstallLocation"
+  ${If} $PrevInstallDir != ""
+    StrCpy $INSTDIR $PrevInstallDir
+  ${EndIf}
 
   StrCpy $UpdateMode 0
   ${GetParameters} $R0
@@ -72,6 +101,11 @@ Function .onInit
   ${GetOptions} $R0 "/P" $R1
   IfErrors +2 0
     StrCpy $UpdateMode 1
+FunctionEnd
+
+Function LaunchAppUnelevated
+  ; Launch via explorer.exe so MinKey starts under the user's Standard (Medium-IL) desktop token
+  Exec '"$WINDIR\explorer.exe" "$INSTDIR\${APP_EXE}"'
 FunctionEnd
 
 Function un.onInit
@@ -92,15 +126,35 @@ Section "MinKey Core" SecCore
   SetRegView 64
   SetShellVarContext all
 
-  ; Stop any running MinKey instance ONLY once installation actually starts (never in `.onInit` — `BUG-10`)
-  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /IM ${APP_EXE}'
+  ; 1. Gracefully ask running MinKey to close first (cleanly unhooks WH_KEYBOARD_LL & flushes config)
+  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /IM ${APP_EXE}'
   Pop $0
-  Sleep 250
+  Sleep 400
+  ; Fallback force kill only if still running
+  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /T /IM ${APP_EXE}'
+  Pop $0
+  Sleep 300
 
   SetOutPath "$INSTDIR"
-  File "/oname=${APP_EXE}" "${BIN_PATH}"
-  File "icons\icon.ico"
 
+  ; 2. Overwrite main executable with retry loop and explicit error verification
+  StrCpy $WriteRetries 0
+  retry_write_exe:
+    ClearErrors
+    File "/oname=${APP_EXE}" "${BIN_PATH}"
+    IfErrors 0 write_exe_ok
+      IntOp $WriteRetries $WriteRetries + 1
+      ${If} $WriteRetries < 4
+        nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /T /IM ${APP_EXE}'
+        Pop $0
+        Sleep 500
+        Goto retry_write_exe
+      ${EndIf}
+      MessageBox MB_OK|MB_ICONSTOP "$(LANG_ERR_WRITE_EXE)"
+      Abort
+  write_exe_ok:
+
+  File "icons\icon.ico"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
   ; Start Menu & Desktop shortcuts (All Users)
@@ -114,6 +168,10 @@ Section "MinKey Core" SecCore
   DeleteRegKey HKLM "${UNINST_KEY}"
   SetRegView 64
 
+  ; Compute installed directory size (KB) for Windows Apps & Features
+  ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
+  IntFmt $0 "0x%08X" $0
+
   ; Add/Remove Programs registration (native 64-bit HKLM)
   WriteRegStr HKLM "${UNINST_KEY}" "DisplayName" "${APP_NAME} — Next-Gen Vietnamese IME"
   WriteRegStr HKLM "${UNINST_KEY}" "DisplayVersion" "${APP_VERSION}"
@@ -122,11 +180,12 @@ Section "MinKey Core" SecCore
   WriteRegStr HKLM "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\icon.ico"
   WriteRegStr HKLM "${UNINST_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
   WriteRegStr HKLM "${UNINST_KEY}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
+  WriteRegDWORD HKLM "${UNINST_KEY}" "EstimatedSize" "$0"
   WriteRegDWORD HKLM "${UNINST_KEY}" "NoModify" 1
   WriteRegDWORD HKLM "${UNINST_KEY}" "NoRepair" 1
 
   ; Relaunch MinKey ONLY when invoked silently by OTA auto-updater (`/S /UPDATE` or `/S /P`),
-  ; NOT during headless IT / CI silent deployments (`/S` alone — `BUG-10`).
+  ; NOT during headless IT / CI silent deployments (`/S` alone).
   ${If} ${Silent}
   ${AndIf} $UpdateMode == 1
     Exec '"$INSTDIR\${APP_EXE}" --relaunch'
@@ -137,7 +196,10 @@ Section "Uninstall"
   SetRegView 64
   SetShellVarContext all
 
-  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /IM ${APP_EXE}'
+  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /IM ${APP_EXE}'
+  Pop $0
+  Sleep 350
+  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /T /IM ${APP_EXE}'
   Pop $0
   Sleep 250
 
@@ -157,7 +219,14 @@ Section "Uninstall"
   DeleteRegKey HKLM "${UNINST_KEY}"
   SetRegView 64
 
-  ; Optional interactive user data cleanup (profiles & logs)
+  ; Always clean staged OTA update binaries even when user keeps profiles
+  ${If} $UpdateMode <> 1
+    SetShellVarContext current
+    RMDir /r "$LOCALAPPDATA\MinKey\updates"
+    SetShellVarContext all
+  ${EndIf}
+
+  ; Optional interactive user data & Credential Manager Vault cleanup
   ${IfNot} ${Silent}
   ${AndIf} $UpdateMode <> 1
     MessageBox MB_YESNO|MB_ICONQUESTION "$(LANG_REMOVE_USER_DATA)" IDNO skip_user_data
@@ -165,9 +234,10 @@ Section "Uninstall"
       RMDir /r "$APPDATA\MinKey"
       RMDir /r "$LOCALAPPDATA\MinKey"
       SetShellVarContext all
+      !insertmacro NSIS_HOOK_PURGE_VAULT_KEYS
     skip_user_data:
   ${EndIf}
 
-  ; Run shared post-uninstall cleanup (Task Scheduler + HKCU Run)
+  ; Run shared post-uninstall cleanup (Task Scheduler + HKCU Run + StartupApproved)
   !insertmacro NSIS_HOOK_POSTUNINSTALL
 SectionEnd

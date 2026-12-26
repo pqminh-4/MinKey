@@ -83,7 +83,8 @@ jobs:
           }
           $setup = Join-Path $outDir "MinKey_${ver}_x64-setup.exe"
           $binPath = Join-Path (Get-Location) "target/release/minkey-app.exe"
-          & $nsisExe "/DAPP_VERSION=$ver" "/DBIN_PATH=$binPath" "/DOUT_FILE=$setup" "packaging/installer.nsi"
+          $viVer = (($ver -split '-')[0]) + ".0"
+          & $nsisExe "/DAPP_VERSION=$ver" "/DAPP_VI_VERSION=$viVer" "/DBIN_PATH=$binPath" "/DOUT_FILE=$setup" "packaging/installer.nsi"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # End-to-end 64-bit NSIS silent install & uninstall smoke test (ZERO secrets in env).

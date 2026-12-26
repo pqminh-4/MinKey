@@ -71,10 +71,12 @@ try {
     $cargo = [regex]::Replace($cargo, '(?m)^version\s*=\s*"[^"]+"', "version = `"$Version`"", 1)
     Write-Utf8NoBom -Path $cargoPath -Content $cargo
 
-    # 2. packaging/installer.nsi fallback APP_VERSION
+    # 2. packaging/installer.nsi fallback APP_VERSION & APP_VI_VERSION
     $nsiPath = Join-Path $Root "packaging\installer.nsi"
     $nsi = Read-Utf8Text -Path $nsiPath
+    $viVersion = (($Version -split '-')[0]) + ".0"
     $nsi = [regex]::Replace($nsi, '(?m)!define APP_VERSION "[^"]+"', "!define APP_VERSION `"$Version`"", 1)
+    $nsi = [regex]::Replace($nsi, '(?m)!define APP_VI_VERSION "[^"]+"', "!define APP_VI_VERSION `"$viVersion`"", 1)
     Write-Utf8NoBom -Path $nsiPath -Content $nsi
 
     # 3. README.md download filenames (UTF-8 safe in Windows PowerShell 5.1!)
