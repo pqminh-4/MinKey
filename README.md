@@ -75,8 +75,10 @@ MinKey/
 ├── crates/
 │   ├── minkey-core/           # Lõi ngôn ngữ thuần Rust (Telex/VNI/VIQR, AST, Snippets, Charsets)
 │   ├── minkey-platform-win/   # Win32 Hook, Atomic SendInput, UIA/MSAA, Smart Per-App, HUD, Tray
-│   ├── minkey-ai/             # AI Inline Assistant (Streaming SSE, Web Handoff, CLI OAuth, Ollama)
-│   └── minkey-desktop/        # Giao diện 100% Native Rust (iced 0.14 · wgpu + tiny-skia), Diagnostics & OTA Updater
+│   ├── minkey-ai/             # AI Inline Assistant (Streaming SSE, CancelToken, Web Handoff, CLI OAuth, Ollama)
+│   ├── minkey-desktop/        # Giao diện 100% Native Rust (iced 0.14 · Win11 DirectComposition Glass + tiny-skia, VI/EN)
+│   └── minkey-signer/         # Công cụ ký số Ed25519 thuần Rust cho CI Release (0 phụ thuộc Node.js)
+├── patches/                   # Bản vá iced_wgpu / iced_winit độc lập cho Windows 11 DirectComposition Glass
 ├── packaging/                 # NSIS 64-bit installer script, uninstall hooks & bộ biểu tượng đa kích thước
 └── scripts/                   # Công cụ sinh asset thương hiệu & phát hành phiên bản
 ```

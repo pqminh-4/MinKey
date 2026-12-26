@@ -58,7 +58,7 @@ try {
     }
 
     $tagName = "v$Version"
-    $existingTag = (git tag -l $tagName).Trim()
+    $existingTag = ("$((git tag -l $tagName))").Trim()
     if ($existingTag -eq $tagName) {
         throw "Git tag '$tagName' already exists locally."
     }
@@ -79,11 +79,12 @@ try {
     $nsi = [regex]::Replace($nsi, '(?m)!define APP_VI_VERSION "[^"]+"', "!define APP_VI_VERSION `"$viVersion`"", 1)
     Write-Utf8NoBom -Path $nsiPath -Content $nsi
 
-    # 3. README.md download filenames (UTF-8 safe in Windows PowerShell 5.1!)
+    # 3. README.md download filenames & feature heading version (UTF-8 safe in Windows PowerShell 5.1!)
     $readmePath = Join-Path $Root "README.md"
     $readme = Read-Utf8Text -Path $readmePath
     $readme = [regex]::Replace($readme, 'MinKey_[\d.]+(?:-[0-9A-Za-z.-]+)?_x64-setup\.exe', "MinKey_${Version}_x64-setup.exe")
     $readme = [regex]::Replace($readme, 'MinKey_[\d.]+(?:-[0-9A-Za-z.-]+)?_x64_portable\.exe', "MinKey_${Version}_x64_portable.exe")
+    $readme = [regex]::Replace($readme, '(?m)^(##\s+Tính năng Nổi bật\s+\()v[\d.]+(?:-[0-9A-Za-z.-]+)?(\))$', "`${1}v${Version}`${2}")
     Write-Utf8NoBom -Path $readmePath -Content $readme
 
     # 4. Refresh Cargo.lock and NSIS installer branding BMPs
