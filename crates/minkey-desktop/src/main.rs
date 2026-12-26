@@ -3,6 +3,7 @@
 mod app;
 mod config_store;
 mod diagnostics;
+mod i18n;
 mod icons;
 mod theme;
 mod updater;
@@ -47,6 +48,11 @@ fn main() {
 
     // 0. Elevated self-helper mode (`--apply-autostart-task` / `--remove-autostart-task`)
     if let Some(exit_code) = try_handle_autostart_helper_cli(&args) {
+        std::process::exit(exit_code);
+    }
+
+    // 0b. Headless Ed25519 release signature self-verification CLI (`--verify-update-sig ...`)
+    if let Some(exit_code) = updater::try_handle_verify_update_sig_cli(&args) {
         std::process::exit(exit_code);
     }
 
@@ -179,6 +185,7 @@ fn main() {
     shared.set_ai_hotkey_enabled(ai_enabled);
     let win_uses_light = query_windows_apps_use_light_theme();
     let is_dark = resolve_is_dark_theme(&store.ui_theme, win_uses_light);
+    shared.set_ui_is_vi(store.ui_language != "en");
     shared.set_hud_visual_prefs(is_lite, !is_dark, accent_name_to_id(&store.ui_accent));
 
     let (tx, rx) = mpsc::channel();

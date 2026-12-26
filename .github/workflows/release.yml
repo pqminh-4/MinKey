@@ -1,4 +1,4 @@
-name: Release MinKey (100% Native Rust + Signed OTA)
+name: Release MinKey (100% Native Rust + Pure-Rust Ed25519 OTA)
 
 on:
   push:
@@ -16,11 +16,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - name: Setup Node.js (for pinned Ed25519 signing CLI)
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 22
+          fetch-depth: 0
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -43,8 +40,10 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -ne "v$ver") {
             throw "Git tag '$($env:GITHUB_REF_NAME)' does not match Cargo.toml version 'v$ver'"
           }
+          $isPrerelease = if ($ver -match '-') { "true" } else { "false" }
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          Write-Host "Version parity verified: v$ver" -ForegroundColor Green
+          "prerelease=$isPrerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Version parity verified: v$ver (prerelease=$isPrerelease)" -ForegroundColor Green
 
       - name: Rust Clippy (all workspace targets)
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -52,8 +51,8 @@ jobs:
       - name: Rust automated tests (all workspace crates)
         run: cargo test --workspace
 
-      - name: Build 100% Native Rust Release Binary
-        run: cargo build --release -p minkey-desktop
+      - name: Build 100% Native Rust Release Binaries (App + Pure-Rust Signer)
+        run: cargo build --release -p minkey-desktop -p minkey-signer
 
       # Isolated packaging step with ZERO signing secrets exposed to Chocolatey/NSIS (`BUG-10`).
       - name: Package 64-bit NSIS Installer & Portable .exe
@@ -121,8 +120,8 @@ jobs:
           }
           Write-Host "64-bit NSIS silent install/uninstall smoke test PASSED!" -ForegroundColor Green
 
-      # Dedicated signing step with pinned CLI version — ONLY step receiving signing private key (`BUG-10`, `FEAT-14`).
-      - name: Sign Artifacts (Ed25519) & Generate latest.json + SHA256SUMS.txt
+      # Dedicated pure-Rust Ed25519 signing step — ONLY step receiving signing private key (`BUG-10`, `FEAT-14`).
+      - name: Sign Artifacts (Pure-Rust Ed25519) & Generate latest.json + SHA256SUMS.txt
         shell: pwsh
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -133,10 +132,11 @@ jobs:
           $outDir = Join-Path (Get-Location) "dist-release"
           $setup = Join-Path $outDir "MinKey_${ver}_x64-setup.exe"
           $portable = Join-Path $outDir "MinKey_${ver}_x64_portable.exe"
+          $signerExe = Join-Path (Get-Location) "target\release\minkey-signer.exe"
 
-          npx --yes @tauri-apps/cli@2.13.0 signer sign $setup --app-version $ver
+          & $signerExe sign $setup --app-version $ver
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npx --yes @tauri-apps/cli@2.13.0 signer sign $portable --app-version $ver
+          & $signerExe sign $portable --app-version $ver
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $setupSigPath = "${setup}.sig"
@@ -147,29 +147,28 @@ jobs:
           $setupSigContent = (Get-Content $setupSigPath -Raw -Encoding UTF8).Trim()
           $portableSigContent = (Get-Content $portableSigPath -Raw -Encoding UTF8).Trim()
 
-          $notesTemplate = @'
-          ## MinKey v__VERSION__ (by Quốc Minh)
-
-          - **Khắc phục triệt để 100% lỗi rò rỉ ký tự cuối khi chuyển app / chuyển tab / click chuột (`v0.6.2` Hotfix)**:
-            - **Sửa lỗi `winit` ghi đè `RegisterRawInputDevices` làm mất toàn bộ reset click chuột**: Tách cơ chế bắt click chuột sang luồng `WH_MOUSE_LL` không khóa riêng biệt (`~50 ns` trên `WM_MOUSEMOVE`, 0 khựng chuột), hỗ trợ đầy đủ chuột, Precision Touchpad, cảm ứng và nút phụ; tự động thu hồi lại Raw Input Keyboard Watchdog (`0x01/0x06`) sau khi `iced`/`winit` khởi tạo.
-            - **Gộp rào chắn ngữ cảnh vào 1 Critical Section nguyên tử duy nhất trong `MutableCore`**: Triệt tiêu hoàn toàn race condition TOCTOU giữa `minkey-app-watcher` và `WH_KEYBOARD_LL`, đồng bộ đồng thời `(fg_hwnd, hwndFocus, hwndCaret, click_seq)` và tự hết hạn từ treo sau 8 giây không gõ.
-            - **Nhận diện chuyển tab / khung chat / ô nhập cùng `HWND` (Chrome, Edge, Zalo, Electron, VS Code, Win11 Notepad)**: Lọc vai trò MSAA trên luồng nền kèm chốt `input_key_seq` giúp xóa sạch từ cũ khi đổi ô nhập mà không làm gián đoạn gợi ý IntelliSense/Omnibox và không xóa nhầm chữ mới gõ.
-          - **Nâng cấp Lõi Gõ Tiếng Việt & Tiện ích IME (`v0.6.0`+)**:
-            - **Phím `Esc` khôi phục từ gốc & `Backspace` hoàn tác gõ tắt 1 nhịp**: Trả tức thì về từ tiếng Anh gốc khi gõ nhầm và hoàn tác snippet vừa bung ngay bằng Backspace.
-            - **Bảo vệ URL / Email / Biến Code & Từ điển ngoại lệ cá nhân**: Tự động giữ nguyên `.vn`, email, `snake_case` và cho phép thêm từ điển Tiếng Anh / Tiếng Việt tuỳ chỉnh + **Tự viết hoa đầu câu** (`Auto-Capitalize`).
-            - **Chuyển mã nhanh Clipboard toàn cục (`Ctrl+Shift+F6`) & Tự nhận diện bảng mã (`detect_charset`)**: Tự phân biệt Unicode, VNI Windows, TCVN3 (ABC), CP1258; hỗ trợ kéo-thả tệp `.txt` UniKey (UTF-8 & UTF-16) và biến động `{{weekday}}`.
-            - **System Tray mở rộng + Dark Mode menu Windows 11**: Đổi nhanh Kiểu gõ, Bảng mã, Quy tắc đặt dấu, Hồ sơ, Gõ tắt, Quy tắc ứng dụng đang mở và Kiểm tra cập nhật trực tiếp từ khay hệ thống.
-          - **Trải nghiệm AI Pro, Giao diện & Hệ thống Windows 11**:
-            - **AI Command Bar Streaming thời gian thực**: Hiển thị chữ chảy trực tiếp cho Gemini / OpenAI / Ollama, hỗ trợ Huỷ/Thử lại, Lịch sử 10 lần gần nhất, Preset tuỳ chỉnh, lưu cấu hình riêng từng Provider và tự quét model Ollama cục bộ (`/api/tags`).
-            - **Giao diện Theo Windows (`System` Theme) & Chuẩn tương phản WCAG AA**: Tự đồng bộ Sáng/Tối theo Windows 11, ô nhập đa dòng (`text_editor`), toàn bộ 7 provider trên AI Bar và Floating Toast không che nút cửa sổ.
-            - **Smart Per-App nâng cao & Caret UI Automation**: Nhận diện chính xác ứng dụng UWP (`ApplicationFrameHost`), chọn `.exe`, ghi đè Bảng mã / Kiểu gõ / Gõ tắt riêng từng ứng dụng và định vị con trỏ qua UI Automation (`IUIAutomationTextPattern2`) cho VS Code / Win11 Notepad / Discord.
-            - **Portable Local Config, Thống kê & Nhật ký Chẩn đoán**: Tùy chọn lưu cấu hình cạnh `.exe` cho bản Portable, thống kê gõ phím, trình xem & xuất báo cáo chẩn đoán kèm tự động fallback `wgpu` → `tiny-skia` an toàn.
-          - **Bảo mật & Đóng gói 64-bit chuẩn Production**:
-            - Siết chặt xác thực OTA **Ed25519** (ràng buộc đồng thời `version` & tên tệp chuẩn, chặn redirect ra ngoài kho lưu trữ chính chủ, hỗ trợ nâng quyền UAC từ Standard User & manifest `windows-x86_64-portable`).
-            - Hạ quyền bắt buộc xuống **Standard User** (COM `IShellWindows` + `CreateProcessWithTokenW` tách môi trường sạch) cho trình duyệt, Terminal OAuth và tiến trình AI CLI khi MinKey chạy quyền Administrator.
-            - Bộ cài đặt NSIS **64-bit chuẩn (`SetRegView 64` + `SetShellVarContext all`)**, tôn trọng bảo mật Clipboard của trình quản lý mật khẩu và kiểm thử cài đặt/gỡ cài đặt tự động trên CI.
-          '@
-          $notes = $notesTemplate.Replace('__VERSION__', $ver)
+          # Dynamically extract release notes from CHANGELOG.md (section `## vX.Y.Z`), falling back to git log.
+          $notesBody = ""
+          if (Test-Path "CHANGELOG.md") {
+            $changelog = (Get-Content "CHANGELOG.md" -Raw -Encoding UTF8) -replace "`r`n", "`n"
+            $escapedVer = [regex]::Escape($ver)
+            $pattern = "(?m)^##[ \t]+\[?v?${escapedVer}\]?(?:[ \t]+[^\n]*)?\n([\s\S]*?)(?=^##[ \t]+|\z)"
+            $match = [regex]::Match($changelog, $pattern)
+            if ($match.Success) {
+              $notesBody = $match.Groups[1].Value.Trim()
+            }
+          }
+          if ([string]::IsNullOrWhiteSpace($notesBody)) {
+            $prevTag = (git tag --sort=-v:refname | Where-Object { $_ -ne "v$ver" } | Select-Object -First 1)
+            $logRange = if ($prevTag) { "${prevTag}..HEAD" } else { "-n 20" }
+            $commits = @(git log $logRange --no-merges --pretty=format:"- %s (%h)")
+            if ($commits.Count -gt 0) {
+              $notesBody = ($commits -join "`n")
+            } else {
+              $notesBody = "- Release MinKey v$ver (100% Native Rust Vietnamese IME)."
+            }
+          }
+          $notes = "## MinKey v$ver (by Quốc Minh)`n`n$notesBody"
 
           $repo = $env:GITHUB_REPOSITORY
           $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
@@ -219,6 +218,25 @@ jobs:
           $fullNotes = $notes + "`n" + $footerTemplate.Replace('__VERSION__', $ver)
           [System.IO.File]::WriteAllText($notesFile, $fullNotes, $utf8NoBom)
 
+      # Secret-free cryptographic self-check: verifies both .sig files against minkey-app.exe's embedded public key!
+      - name: Self-Verify Ed25519 Signatures with Built minkey-app.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ steps.ver.outputs.version }}"
+          $outDir = Join-Path (Get-Location) "dist-release"
+          $appExe = Join-Path (Get-Location) "target\release\minkey-app.exe"
+          $setup = Join-Path $outDir "MinKey_${ver}_x64-setup.exe"
+          $portable = Join-Path $outDir "MinKey_${ver}_x64_portable.exe"
+
+          $p1 = Start-Process -FilePath $appExe -ArgumentList "--verify-update-sig", $setup, "${setup}.sig", $ver, "MinKey_${ver}_x64-setup.exe" -Wait -PassThru -NoNewWindow
+          if ($p1.ExitCode -ne 0) { throw "Embedded Ed25519 self-verification FAILED for NSIS installer (exit $($p1.ExitCode))" }
+
+          $p2 = Start-Process -FilePath $appExe -ArgumentList "--verify-update-sig", $portable, "${portable}.sig", $ver, "MinKey_${ver}_x64_portable.exe" -Wait -PassThru -NoNewWindow
+          if ($p2.ExitCode -ne 0) { throw "Embedded Ed25519 self-verification FAILED for Portable binary (exit $($p2.ExitCode))" }
+
+          Write-Host "Both NSIS and Portable Ed25519 signatures verified by minkey-app.exe!" -ForegroundColor Green
+
       - name: Create & Publish GitHub Release Atomically
         shell: pwsh
         env:
@@ -226,6 +244,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $ver = "${{ steps.ver.outputs.version }}"
+          $isPrerelease = "${{ steps.ver.outputs.prerelease }}" -eq "true"
           $tag = "v$ver"
           $outDir = Join-Path (Get-Location) "dist-release"
           $notesFile = Join-Path $outDir "RELEASE_NOTES.md"
@@ -245,10 +264,12 @@ jobs:
           $releaseExists = ($LASTEXITCODE -eq 0)
           $ErrorActionPreference = "Stop"
 
+          $publishFlags = if ($isPrerelease) { @("--draft=false", "--prerelease") } else { @("--draft=false", "--latest") }
+
           if ($releaseExists) {
             gh release upload $tag $assets --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            gh release edit $tag --title $title --notes-file $notesFile --draft=false --latest
+            gh release edit $tag --title $title --notes-file $notesFile @publishFlags
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
             gh release create $tag $assets `
@@ -257,6 +278,6 @@ jobs:
               --notes-file $notesFile
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-            gh release edit $tag --draft=false --latest
+            gh release edit $tag @publishFlags
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

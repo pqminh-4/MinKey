@@ -3,7 +3,7 @@ use thiserror::Error;
 const SERVICE_NAME: &str = "vn.minkey.ai";
 const MAX_API_KEY_BYTES: usize = 2048;
 
-#[derive(Debug, Error)]
+#[derive(Debug, Error, PartialEq, Eq)]
 pub enum CredentialError {
     #[error("Không thể truy cập Windows Credential Manager: {0}")]
     Keyring(String),
@@ -11,6 +11,24 @@ pub enum CredentialError {
     InvalidProvider(String),
     #[error("API Key vượt quá độ dài tối đa cho phép (2048 byte).")]
     SecretTooLong,
+    #[error("API Key chứa ký tự điều khiển hoặc xuống dòng không hợp lệ.")]
+    InvalidCharacters,
+}
+
+impl CredentialError {
+    pub fn to_localized_string(&self, is_vi: bool) -> String {
+        if is_vi {
+            return self.to_string();
+        }
+        match self {
+            Self::Keyring(msg) => format!("Cannot access Windows Credential Manager: {msg}"),
+            Self::InvalidProvider(p) => format!("Invalid API key provider: '{p}'."),
+            Self::SecretTooLong => "API key exceeds maximum allowed length (2048 bytes).".to_string(),
+            Self::InvalidCharacters => {
+                "API key contains invalid control characters or line breaks.".to_string()
+            }
+        }
+    }
 }
 
 fn normalize_account(provider: &str) -> Result<String, CredentialError> {
@@ -21,20 +39,32 @@ fn normalize_account(provider: &str) -> Result<String, CredentialError> {
     }
 }
 
-/// Securely stores an API key inside Windows Credential Manager (`CredWriteW`).
-pub fn save_api_key(provider: &str, secret: &str) -> Result<(), CredentialError> {
-    let account = normalize_account(provider)?;
+/// Validates and trims a raw API key input before storing in Windows Vault,
+/// rejecting embedded CR/LF/NUL or ASCII control bytes (prevents HTTP header injection).
+pub fn validate_api_key_input(secret: &str) -> Result<Option<&str>, CredentialError> {
     let trimmed = secret.trim();
     if trimmed.is_empty() {
-        return delete_api_key(provider);
+        return Ok(None);
     }
     if trimmed.len() > MAX_API_KEY_BYTES {
         return Err(CredentialError::SecretTooLong);
     }
+    if trimmed.bytes().any(|b| b < 0x21 || b == 0x7F) {
+        return Err(CredentialError::InvalidCharacters);
+    }
+    Ok(Some(trimmed))
+}
+
+/// Securely stores an API key inside Windows Credential Manager (`CredWriteW`).
+pub fn save_api_key(provider: &str, secret: &str) -> Result<(), CredentialError> {
+    let account = normalize_account(provider)?;
+    let Some(validated) = validate_api_key_input(secret)? else {
+        return delete_api_key(provider);
+    };
     let entry = keyring::Entry::new(SERVICE_NAME, &account)
         .map_err(|e| CredentialError::Keyring(e.to_string()))?;
     entry
-        .set_password(trimmed)
+        .set_password(validated)
         .map_err(|e| CredentialError::Keyring(e.to_string()))
 }
 

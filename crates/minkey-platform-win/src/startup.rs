@@ -1,5 +1,6 @@
 use std::env;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -37,9 +38,9 @@ use windows::Win32::System::TaskScheduler::{
     TASK_RUNLEVEL_HIGHEST, TASK_RUNLEVEL_TYPE, TaskScheduler,
 };
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessWithTokenW, GetCurrentProcess,
-    GetExitCodeProcess, LOGON_WITH_PROFILE, OpenProcess, OpenProcessToken,
-    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessWithTokenW,
+    GetCurrentProcess, GetExitCodeProcess, LOGON_WITH_PROFILE, OpenProcess, OpenProcessToken,
+    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread,
     STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 use windows::Win32::UI::Shell::{
@@ -219,6 +220,28 @@ fn known_folder_path(folder_id: &GUID) -> Option<PathBuf> {
         CoTaskMemFree(Some(pwstr.0.cast()));
         s.filter(|p| !p.is_empty()).map(PathBuf::from)
     }
+}
+
+/// Resolves the logged-in desktop user's real `%USERPROFILE%` directory via `explorer.exe`'s
+/// duplicated token so elevated runs still discover the active user's AI CLI installs & OAuth profiles.
+pub fn query_explorer_user_profile_dir() -> Option<PathBuf> {
+    if is_running_as_admin()
+        && let Ok(raw_token) = unsafe { duplicate_explorer_primary_token() }
+    {
+        let res =
+            unsafe { SHGetKnownFolderPath(&FOLDERID_Profile, KF_FLAG_DEFAULT, raw_token).ok() };
+        unsafe {
+            let _ = CloseHandle(raw_token);
+        }
+        if let Some(pwstr) = res {
+            let s = unsafe { pwstr.to_string().ok() };
+            unsafe { CoTaskMemFree(Some(pwstr.0.cast())) };
+            if let Some(path) = s.filter(|p| !p.is_empty()) {
+                return Some(PathBuf::from(path));
+            }
+        }
+    }
+    known_folder_path(&FOLDERID_Profile)
 }
 
 /// Verifies that `exe_path` resides inside an authentic Administrator-write-protected Program Files
@@ -612,6 +635,31 @@ pub fn spawn_unelevated_command_captured(
     stdin_bytes: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<(i32, Vec<u8>, Vec<u8>), String> {
+    spawn_unelevated_command_captured_cancellable(
+        exe_path,
+        raw_args,
+        working_dir,
+        stdin_bytes,
+        timeout,
+        None,
+    )
+}
+
+/// Cancellable variant of [`spawn_unelevated_command_captured`]. Spawns the child `CREATE_SUSPENDED`
+/// so it is assigned to the Kill-On-Close Job Object BEFORE any grandchild can spawn, then polls
+/// `cancel_flag` at 50ms cadence to terminate the entire process tree immediately on cancellation.
+pub fn spawn_unelevated_command_captured_cancellable(
+    exe_path: &Path,
+    raw_args: &str,
+    working_dir: Option<&Path>,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<(i32, Vec<u8>, Vec<u8>), String> {
+    if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+        return Err("Đã huỷ tác vụ AI CLI.".to_string());
+    }
+
     unsafe {
         let primary_token = duplicate_explorer_primary_token().map_err(|e| {
             format!(
@@ -657,7 +705,7 @@ pub fn spawn_unelevated_command_captured(
 
         let cwd_path = working_dir
             .map(Path::to_path_buf)
-            .or_else(|| known_folder_path(&FOLDERID_Profile));
+            .or_else(query_explorer_user_profile_dir);
         let cwd_w: Option<Vec<u16>> = cwd_path.map(|p| {
             format!("{}\0", p.display())
                 .encode_utf16()
@@ -682,7 +730,7 @@ pub fn spawn_unelevated_command_captured(
             ..Default::default()
         };
         let mut pi = PROCESS_INFORMATION::default();
-        let mut flags = CREATE_NO_WINDOW;
+        let mut flags = CREATE_NO_WINDOW | CREATE_SUSPENDED;
         if has_clean_env {
             flags |= CREATE_UNICODE_ENVIRONMENT;
         }
@@ -709,7 +757,6 @@ pub fn spawn_unelevated_command_captured(
             let _ = DestroyEnvironmentBlock(env_block);
         }
         let _ = CloseHandle(primary_token);
-        // Always close child pipe ends in parent immediately so EOF propagates properly
         let _ = CloseHandle(stdin_rd);
         let _ = CloseHandle(stdout_wr);
         let _ = CloseHandle(stderr_wr);
@@ -723,7 +770,7 @@ pub fn spawn_unelevated_command_captured(
             ));
         }
 
-        // Attach child to a Kill-On-Close Job Object so any leaked node/helper descendants die cleanly!
+        // Attach suspended child to Kill-On-Close Job Object BEFORE resuming so no grandchild can escape!
         let job = CreateJobObjectW(None, PCWSTR::null()).ok();
         if let Some(j) = job {
             let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -736,6 +783,7 @@ pub fn spawn_unelevated_command_captured(
             );
             let _ = AssignProcessToJobObject(j, pi.hProcess);
         }
+        let _ = ResumeThread(pi.hThread);
 
         // Spawn reader threads BEFORE writing stdin to prevent pipe buffer deadlocks
         let out_raw = stdout_rd.0 as isize;
@@ -758,12 +806,32 @@ pub fn spawn_unelevated_command_captured(
         }
         let _ = CloseHandle(stdin_wr);
 
-        let wait_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
-        let wait_res = WaitForSingleObject(pi.hProcess, wait_ms);
-        let timed_out = wait_res != WAIT_OBJECT_0;
+        let deadline = Instant::now() + timeout;
+        let mut timed_out = false;
+        let mut cancelled = false;
+        loop {
+            if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                cancelled = true;
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                timed_out = true;
+                break;
+            }
+            let slice_ms = if cancel_flag.is_some() {
+                remaining.as_millis().min(50) as u32
+            } else {
+                remaining.as_millis().min(u32::MAX as u128) as u32
+            };
+            let wait_res = WaitForSingleObject(pi.hProcess, slice_ms);
+            if wait_res == WAIT_OBJECT_0 {
+                break;
+            }
+        }
 
         let mut exit_code = 1u32;
-        if timed_out {
+        if cancelled || timed_out {
             let _ = TerminateProcess(pi.hProcess, 124);
         } else {
             let _ = GetExitCodeProcess(pi.hProcess, &mut exit_code);
@@ -799,6 +867,9 @@ pub fn spawn_unelevated_command_captured(
             Vec::new()
         };
 
+        if cancelled {
+            return Err("Đã huỷ tác vụ AI CLI.".to_string());
+        }
         if timed_out {
             return Err("AI CLI quá thời gian chờ phản hồi.".to_string());
         }

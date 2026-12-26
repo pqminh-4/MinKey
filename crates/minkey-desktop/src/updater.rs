@@ -613,6 +613,47 @@ fn base64_decode_to_utf8(input: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// Headless CLI entry point used by CI (`minkey-app.exe --verify-update-sig <file> <sig_file> <version> <canonical_filename>`)
+/// to cryptographically verify release signatures against the binary's own embedded Ed25519 public key.
+pub fn try_handle_verify_update_sig_cli(args: &[String]) -> Option<i32> {
+    let pos = args.iter().position(|a| a == "--verify-update-sig")?;
+    let (Some(file_path), Some(sig_path), Some(version), Some(canonical_name)) = (
+        args.get(pos + 1),
+        args.get(pos + 2),
+        args.get(pos + 3),
+        args.get(pos + 4),
+    ) else {
+        eprintln!(
+            "Usage: minkey-app --verify-update-sig <artifact_path> <sig_path> <version> <canonical_filename>"
+        );
+        return Some(2);
+    };
+    let bytes = match fs::read(file_path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("Failed to read artifact '{file_path}': {e}");
+            return Some(3);
+        }
+    };
+    let sig_text = match fs::read_to_string(sig_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Failed to read signature '{sig_path}': {e}");
+            return Some(4);
+        }
+    };
+    match verify_artifact_ed25519(&bytes, &sig_text, version, canonical_name) {
+        Ok(()) => {
+            println!("Ed25519 signature verified: {canonical_name} (v{version})");
+            Some(0)
+        }
+        Err(e) => {
+            eprintln!("Ed25519 verification failed: {e}");
+            Some(1)
+        }
+    }
+}
+
 pub fn verify_artifact_ed25519(
     exe_bytes: &[u8],
     sig_content: &str,

@@ -54,6 +54,21 @@ impl Default for CustomHotkey {
 }
 
 impl CustomHotkey {
+    pub const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            ctrl: false,
+            shift: false,
+            alt: false,
+            win: false,
+            vk: 0,
+        }
+    }
+
+    pub const fn is_enabled(&self) -> bool {
+        self.enabled && self.vk != 0
+    }
+
     pub fn default_ai_bar() -> Self {
         Self {
             enabled: true,
@@ -89,8 +104,7 @@ impl CustomHotkey {
 
     /// Returns `true` when this shortcut is enabled, has a valid trigger key, and matches `(vk, mods)` exactly.
     pub fn matches(&self, vk: u32, mods: ModifierSnapshot) -> bool {
-        self.enabled
-            && self.vk != 0
+        self.is_enabled()
             && vk == self.vk
             && mods.ctrl == self.ctrl
             && mods.shift == self.shift
@@ -100,8 +114,13 @@ impl CustomHotkey {
 
     /// Human-readable shortcut label (e.g. `"Ctrl+Shift+Space"` or `"Ctrl+Shift+F6"`).
     pub fn display_label(&self) -> String {
-        if !self.enabled || self.vk == 0 {
-            return "Đã tắt".to_string();
+        self.display_label_localized(true)
+    }
+
+    /// Localized human-readable shortcut label (`true` = Vietnamese, `false` = English).
+    pub fn display_label_localized(&self, is_vi: bool) -> String {
+        if !self.is_enabled() {
+            return if is_vi { "Đã tắt" } else { "Disabled" }.to_string();
         }
         let mut parts: Vec<String> = Vec::new();
         if self.ctrl {
@@ -181,6 +200,8 @@ pub enum PlatformEvent {
     QuickConvertClipboardRequested,
     /// Windows system light/dark theme changed (`WM_SETTINGCHANGE` `ImmersiveColorSet`).
     SystemThemeChanged { is_light: bool },
+    /// UI language switched between Vietnamese (`true`) and English (`false`).
+    UiLanguageChanged { is_vi: bool },
     /// Lightweight batched typing statistics update (emitted at word boundaries / snippet expansion).
     TypingStatsDelta {
         vietnamese_words: u64,
@@ -235,6 +256,9 @@ pub struct PlatformSettings {
     pub esc_restore_raw_word: bool,
     /// Play a subtle two-tone audio cue when switching between VI and EN (`FEAT-08`).
     pub sound_feedback_on_switch: bool,
+    /// Optional user-recorded custom VI/EN toggle shortcut (`Interactive Hotkey Recorder`).
+    #[serde(default)]
+    pub vi_toggle_custom_hotkey: Option<CustomHotkey>,
     /// Configurable AI Inline Assistant global shortcut (`FEAT-08`).
     pub ai_hotkey: CustomHotkey,
     /// Configurable Quick Clipboard Charset Conversion global shortcut (`FEAT-03`, `FEAT-08`).
@@ -256,6 +280,7 @@ impl Default for PlatformSettings {
             alt_shift_toggle: false,
             esc_restore_raw_word: true,
             sound_feedback_on_switch: false,
+            vi_toggle_custom_hotkey: None,
             ai_hotkey: CustomHotkey::default_ai_bar(),
             quick_convert_hotkey: CustomHotkey::default_quick_convert(),
             show_floating_hud: true,
@@ -268,21 +293,58 @@ impl Default for PlatformSettings {
 impl PlatformSettings {
     /// Combined human-readable label of active VI/EN switch shortcuts for Tray & Dashboard UI.
     pub fn vi_toggle_hotkey_summary(&self) -> String {
-        let mut parts: Vec<&'static str> = Vec::new();
+        self.vi_toggle_hotkey_summary_localized(true)
+    }
+
+    pub fn vi_toggle_hotkey_summary_localized(&self, is_vi: bool) -> String {
+        let mut parts: Vec<String> = Vec::new();
         if self.ctrl_shift_toggle {
-            parts.push("Ctrl+Shift");
+            parts.push("Ctrl+Shift".to_string());
         }
         if self.alt_z_toggle {
-            parts.push("Alt+Z");
+            parts.push("Alt+Z".to_string());
         }
         if self.alt_shift_toggle {
-            parts.push("Alt+Shift");
+            parts.push("Alt+Shift".to_string());
+        }
+        if let Some(ref custom) = self.vi_toggle_custom_hotkey
+            && custom.is_enabled()
+        {
+            parts.push(custom.display_label());
         }
         if parts.is_empty() {
-            "Chưa bật".to_string()
+            if is_vi { "Chưa bật" } else { "None" }.to_string()
         } else {
             parts.join(" / ")
         }
+    }
+
+    /// Detects any identical active global hotkeys across `alt_z`, `vi_custom`, `ai`, and `quick_convert`.
+    pub fn find_hotkey_conflicts(&self) -> Vec<(&'static str, &'static str)> {
+        let mut slots: Vec<(&'static str, CustomHotkey)> = Vec::with_capacity(4);
+        if self.alt_z_toggle {
+            slots.push(("alt_z", CustomHotkey::default_vi_alt_z()));
+        }
+        if let Some(ref c) = self.vi_toggle_custom_hotkey
+            && c.is_enabled()
+        {
+            slots.push(("vi_custom", c.clone()));
+        }
+        if self.ai_hotkey.is_enabled() {
+            slots.push(("ai", self.ai_hotkey.clone()));
+        }
+        if self.quick_convert_hotkey.is_enabled() {
+            slots.push(("quick_convert", self.quick_convert_hotkey.clone()));
+        }
+        let mut conflicts = Vec::new();
+        for i in 0..slots.len() {
+            for j in (i + 1)..slots.len() {
+                if slots[i].1 == slots[j].1 {
+                    conflicts.push((slots[i].0, slots[j].0));
+                }
+            }
+        }
+        conflicts
     }
 }
 
@@ -398,8 +460,11 @@ pub struct SharedState {
     sound_feedback_on_switch: AtomicBool,
     ai_hotkey_enabled: AtomicBool,
     /// Packed `CustomHotkey` bitfields for lock-free hook matching (`enabled|ctrl|shift|alt|win|vk`).
+    vi_toggle_custom_packed: AtomicU64,
     ai_hotkey_packed: AtomicU64,
     quick_convert_hotkey_packed: AtomicU64,
+    /// UI language preference mirrored lock-free to Tray menu and Floating Caret HUD (`true` = VI, `false` = EN).
+    ui_is_vi: AtomicBool,
     bypassed_now: AtomicBool,
     /// `true` while MinKey's own Dashboard / AI Bar window is focused (`BUG-16`).
     self_window_focused: AtomicBool,
@@ -458,6 +523,12 @@ impl SharedState {
         let as_tog = platform_settings.alt_shift_toggle;
         let esc_res = platform_settings.esc_restore_raw_word;
         let sound_fb = platform_settings.sound_feedback_on_switch;
+        let vi_custom_hk = pack_hotkey(
+            platform_settings
+                .vi_toggle_custom_hotkey
+                .as_ref()
+                .unwrap_or(&CustomHotkey::disabled()),
+        );
         let ai_hk = pack_hotkey(&platform_settings.ai_hotkey);
         let qc_hk = pack_hotkey(&platform_settings.quick_convert_hotkey);
         let base_engine_config = engine_cfg.clone();
@@ -487,8 +558,10 @@ impl SharedState {
             esc_restore_raw_word: AtomicBool::new(esc_res),
             sound_feedback_on_switch: AtomicBool::new(sound_fb),
             ai_hotkey_enabled: AtomicBool::new(true),
+            vi_toggle_custom_packed: AtomicU64::new(vi_custom_hk),
             ai_hotkey_packed: AtomicU64::new(ai_hk),
             quick_convert_hotkey_packed: AtomicU64::new(qc_hk),
+            ui_is_vi: AtomicBool::new(true),
             bypassed_now: AtomicBool::new(false),
             self_window_focused: AtomicBool::new(false),
             browser_autocomplete_focused: AtomicBool::new(false),
@@ -544,6 +617,10 @@ impl SharedState {
         self.sound_feedback_on_switch.load(Ordering::Relaxed)
     }
 
+    pub fn vi_toggle_custom_hotkey(&self) -> CustomHotkey {
+        unpack_hotkey(self.vi_toggle_custom_packed.load(Ordering::Relaxed))
+    }
+
     pub fn ai_hotkey(&self) -> CustomHotkey {
         let mut hk = unpack_hotkey(self.ai_hotkey_packed.load(Ordering::Relaxed));
         if !self.ai_hotkey_enabled.load(Ordering::Relaxed) {
@@ -554,6 +631,17 @@ impl SharedState {
 
     pub fn quick_convert_hotkey(&self) -> CustomHotkey {
         unpack_hotkey(self.quick_convert_hotkey_packed.load(Ordering::Relaxed))
+    }
+
+    pub fn is_ui_vi(&self) -> bool {
+        self.ui_is_vi.load(Ordering::Relaxed)
+    }
+
+    pub fn set_ui_is_vi(&self, is_vi: bool) {
+        let prev = self.ui_is_vi.swap(is_vi, Ordering::Relaxed);
+        if prev != is_vi {
+            self.emit(PlatformEvent::UiLanguageChanged { is_vi });
+        }
     }
 
     pub fn is_ai_hotkey_enabled(&self) -> bool {
@@ -808,6 +896,15 @@ impl SharedState {
             .store(settings.esc_restore_raw_word, Ordering::Relaxed);
         self.sound_feedback_on_switch
             .store(settings.sound_feedback_on_switch, Ordering::Relaxed);
+        self.vi_toggle_custom_packed.store(
+            pack_hotkey(
+                settings
+                    .vi_toggle_custom_hotkey
+                    .as_ref()
+                    .unwrap_or(&CustomHotkey::disabled()),
+            ),
+            Ordering::Relaxed,
+        );
         self.ai_hotkey_packed
             .store(pack_hotkey(&settings.ai_hotkey), Ordering::Relaxed);
         self.quick_convert_hotkey_packed

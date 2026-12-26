@@ -3,9 +3,11 @@ use iced::widget::{
     toggler,
 };
 use iced::{Alignment, Background, Border, Element, Length, Padding};
+use minkey_platform_win::BackdropStatus;
 
-use crate::app::{CaseOpt, CharsetOpt, Message, MinKeyApp, SystemSubTab, input_method_vn_name};
+use crate::app::{CaseOpt, CharsetOpt, Message, MinKeyApp, SystemSubTab};
 use crate::diagnostics;
+use crate::i18n::{backdrop_status_label, hotkey_display_localized, input_method_name, tr};
 use crate::icons::{IconKind, icon};
 use crate::theme::{
     AccentId, PaletteTokens, danger_button_style, pick_list_menu_style, pick_list_style,
@@ -20,9 +22,11 @@ use crate::widgets::bento::{
 use crate::widgets::liquid_orb::brand_emblem;
 
 pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
+    let is_vi = app.ui_is_vi();
+    let sub_items = SystemSubTab::items(is_vi);
     let sub_bar = segmented_bar(
         p,
-        &SystemSubTab::ITEMS,
+        &sub_items,
         app.system_sub_tab,
         Message::SelectSystemSubTab,
         true,
@@ -48,6 +52,7 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
 }
 
 fn view_perf_theme<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
+    let is_vi = app.ui_is_vi();
     let hw = &app.hw_profile;
     let ram_label = if hw.total_ram_mb == 0 {
         "— GB RAM".to_string()
@@ -56,7 +61,12 @@ fn view_perf_theme<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Mess
         format!("{gb} GB RAM")
     };
     let os_name = if hw.os_build == 0 {
-        "Windows (chưa xác định bản dựng)".to_string()
+        tr(
+            is_vi,
+            "Windows (chưa xác định bản dựng)",
+            "Windows (unknown build)",
+        )
+        .to_string()
     } else if hw.is_windows_11 {
         format!("Windows 11 (Build {})", hw.os_build)
     } else {
@@ -67,33 +77,58 @@ fn view_perf_theme<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Mess
     } else {
         "wgpu GPU (DX12 / DX11)"
     };
+    let backdrop_tone = match app.backdrop_status {
+        BackdropStatus::AcrylicActive | BackdropStatus::MicaFallback => PillTone::Ok,
+        BackdropStatus::Disabled => PillTone::Neutral,
+        BackdropStatus::OpaqueFallback => PillTone::Warn,
+    };
 
     // 1. Performance Mode 3-tier Bento Card
     let perf = app.store.performance_mode.as_str();
     let mut hw_header = row![
-        text(format!("{os_name} · {ram_label} · {} luồng CPU", hw.logical_cpus))
-            .size(12.0)
-            .font(semibold_font())
-            .color(p.text_primary),
+        text(format!(
+            "{os_name} · {ram_label} · {} {}",
+            hw.logical_cpus,
+            tr(is_vi, "luồng CPU", "CPU threads")
+        ))
+        .size(12.0)
+        .font(semibold_font())
+        .color(p.text_primary),
     ]
     .spacing(6)
     .align_y(Alignment::Center);
     if hw.is_remote_desktop {
         hw_header = hw_header.push(status_pill(p, PillTone::Warn, "Remote Desktop"));
     }
-    hw_header = hw_header.push(space::horizontal()).push(
-        text(format!("Renderer: {active_renderer}"))
+    hw_header = hw_header.push(space::horizontal()).push(status_pill(
+        p,
+        backdrop_tone,
+        backdrop_status_label(app.backdrop_status, is_vi),
+    ));
+
+    let hw_footer = row![
+        text(hw.recommendation_reason.as_str())
             .size(11.5)
+            .color(p.text_secondary)
+            .width(Length::Fill),
+        text(active_renderer)
+            .size(11.0)
             .font(mono_font())
             .color(p.accent_text),
-    );
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
 
     let mut perf_col = column![
         row![
-            text("Chế độ hiệu năng (Tối ưu cho máy cấu hình yếu)")
-                .size(13.5)
-                .font(semibold_font())
-                .color(p.text_primary),
+            text(tr(
+                is_vi,
+                "Chế độ hiệu năng (Tối ưu cho máy cấu hình yếu)",
+                "Performance mode (Optimized for low-spec PCs)",
+            ))
+            .size(13.5)
+            .font(semibold_font())
+            .color(p.text_primary),
             space::horizontal(),
             status_pill(
                 p,
@@ -106,14 +141,25 @@ fn view_perf_theme<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Mess
                 },
                 if app.renderer_restart_needed() {
                     if app.is_lite() {
-                        "Chờ khởi động lại → Siêu nhẹ".to_string()
+                        tr(is_vi, "Chờ khởi động lại → Siêu nhẹ", "Restart pending → Lite")
+                            .to_string()
                     } else {
-                        "Chờ khởi động lại → Đẹp đầy đủ".to_string()
+                        tr(
+                            is_vi,
+                            "Chờ khởi động lại → Đẹp đầy đủ",
+                            "Restart pending → Quality GPU",
+                        )
+                        .to_string()
                     }
                 } else {
                     format!(
-                        "Đang áp dụng: {}",
-                        if app.is_lite() { "Siêu nhẹ" } else { "Đẹp đầy đủ" }
+                        "{}: {}",
+                        tr(is_vi, "Đang áp dụng", "Active"),
+                        if app.is_lite() {
+                            tr(is_vi, "Siêu nhẹ", "Lite CPU")
+                        } else {
+                            tr(is_vi, "Đẹp đầy đủ", "Quality GPU")
+                        }
                     )
                 },
             ),
@@ -122,35 +168,41 @@ fn view_perf_theme<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Mess
         row![
             perf_tier_card(
                 p,
-                "Tự động",
-                "Đo phần cứng (RAM, CPU, Windows) để tự chọn mức tối ưu",
+                tr(is_vi, "Tự động", "Auto"),
+                tr(
+                    is_vi,
+                    "Đo phần cứng (RAM, CPU, Windows) để tự chọn mức tối ưu",
+                    "Detects RAM, CPU & Windows build to pick the best tier",
+                ),
                 perf == "auto",
                 "auto",
             ),
             perf_tier_card(
                 p,
-                "Đẹp đầy đủ (GPU)",
-                "wgpu tăng tốc phần cứng, đổ bóng mềm & khử răng cưa sắc nét",
+                tr(is_vi, "Đẹp đầy đủ (GPU)", "Full Quality (GPU)"),
+                tr(
+                    is_vi,
+                    "wgpu GPU + Win11 DirectComposition Glass & đổ bóng mềm",
+                    "wgpu GPU + Win11 DirectComposition Glass & soft elevation",
+                ),
                 perf == "quality",
                 "quality",
             ),
             perf_tier_card(
                 p,
-                "Siêu nhẹ (Lite CPU)",
-                "tiny-skia 0 MB VRAM, tắt đổ bóng & hiệu ứng cho máy RAM thấp",
+                tr(is_vi, "Siêu nhẹ (Lite CPU)", "Ultra-Light (Lite CPU)"),
+                tr(
+                    is_vi,
+                    "tiny-skia 0 MB VRAM, nền đặc sắc nét cho máy RAM thấp",
+                    "tiny-skia 0 MB VRAM, crisp opaque surfaces for low-RAM PCs",
+                ),
                 perf == "lite",
                 "lite",
             ),
         ]
         .spacing(8),
         container(
-            column![
-                hw_header,
-                text(hw.recommendation_reason.as_str())
-                    .size(11.5)
-                    .color(p.text_secondary),
-            ]
-            .spacing(3),
+            column![hw_header, hw_footer].spacing(4),
         )
         .width(Length::Fill)
         .padding(Padding::from([10, 12]))
@@ -163,64 +215,115 @@ fn view_perf_theme<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Mess
             p,
             PillTone::Warn,
             row![
-                text("Cần khởi động lại nhanh MinKey để chuyển hẳn giữa wgpu GPU và tiny-skia CPU (0 MB VRAM).")
-                    .size(11.5)
-                    .color(p.warn)
-                    .width(Length::Fill),
-                button(text("Khởi động lại ngay").size(11.5).font(semibold_font()))
-                    .padding(Padding::from([5, 11]))
-                    .on_press(Message::RelaunchForRenderer)
-                    .style(primary_button_style(p, 7.0)),
+                text(tr(
+                    is_vi,
+                    "Cần khởi động lại nhanh MinKey để chuyển hẳn giữa wgpu GPU và tiny-skia CPU (0 MB VRAM).",
+                    "Quick restart required to switch fully between wgpu GPU and tiny-skia CPU (0 MB VRAM).",
+                ))
+                .size(11.5)
+                .color(p.warn)
+                .width(Length::Fill),
+                button(
+                    text(tr(is_vi, "Khởi động lại ngay", "Restart Now"))
+                        .size(11.5)
+                        .font(semibold_font()),
+                )
+                .padding(Padding::from([5, 11]))
+                .on_press(Message::RelaunchForRenderer)
+                .style(primary_button_style(p, 7.0)),
             ]
             .spacing(10)
             .align_y(Alignment::Center),
         ));
     }
 
-    // 2. Theme Mode (Dark / Light / System Windows 11 — `FEAT-09`) & 5 Accent Swatches
+    // 2. Theme Mode (Dark / Light / System Windows 11), Language Switcher (VI / EN) & 5 Accent Swatches
     let theme_mode = app.store.ui_theme.as_str();
     let win_theme_sub = if app.windows_uses_light {
-        "Tự đổi theo Windows (hiện tại: Sáng)"
+        tr(
+            is_vi,
+            "Tự đổi theo Windows (hiện tại: Sáng)",
+            "Follows Windows (currently: Light)",
+        )
     } else {
-        "Tự đổi theo Windows (hiện tại: Tối)"
+        tr(
+            is_vi,
+            "Tự đổi theo Windows (hiện tại: Tối)",
+            "Follows Windows (currently: Dark)",
+        )
     };
+    let lang_items = [("vi", "Tiếng Việt"), ("en", "English")];
+    let current_lang = if is_vi { "vi" } else { "en" };
+    let lang_bar = segmented_bar(
+        p,
+        &lang_items,
+        current_lang,
+        |code| Message::SetLanguage(code.to_string()),
+        false,
+    );
+
     let theme_card = bento_card(
         p,
         column![
-            text("Giao diện & Bảng màu chủ đạo")
+            row![
+                text(tr(
+                    is_vi,
+                    "Giao diện, Ngôn ngữ & Bảng màu chủ đạo",
+                    "Appearance, Language & Accent Palette",
+                ))
                 .size(13.5)
                 .font(semibold_font())
                 .color(p.text_primary),
+                space::horizontal(),
+                text(tr(is_vi, "Ngôn ngữ:", "Language:"))
+                    .size(11.5)
+                    .color(p.text_secondary),
+                lang_bar,
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
             row![
                 theme_mode_card(
                     p,
                     IconKind::Moon,
-                    "Tối · Graphite",
-                    "Bề mặt than chì trung tính, tập trung ban đêm",
+                    tr(is_vi, "Tối · Graphite", "Dark · Graphite"),
+                    tr(
+                        is_vi,
+                        "Bề mặt than chì trung tính, tập trung ban đêm",
+                        "Neutral dark charcoal surfaces for low-light focus",
+                    ),
                     theme_mode == "dark",
                     "dark",
                 ),
                 theme_mode_card(
                     p,
                     IconKind::Sun,
-                    "Sáng · Porcelain",
-                    "Nền sứ ấm thanh sạch, tương phản cao ban ngày",
+                    tr(is_vi, "Sáng · Porcelain", "Light · Porcelain"),
+                    tr(
+                        is_vi,
+                        "Nền sứ ấm thanh sạch, tương phản cao ban ngày",
+                        "Warm porcelain surfaces with crisp daytime contrast",
+                    ),
                     theme_mode == "light",
                     "light",
                 ),
                 theme_mode_card(
                     p,
                     IconKind::Monitor,
-                    "Theo Windows",
+                    tr(is_vi, "Theo Windows", "System"),
                     win_theme_sub,
                     theme_mode == "system",
                     "system",
                 ),
             ]
             .spacing(8),
-            text("Màu nhấn (đồng bộ tức thì cả Bảng điều khiển, AI Bar & Floating Caret HUD)")
-                .size(11.5)
-                .color(p.text_secondary),
+            text(tr(
+                is_vi,
+                "Màu nhấn (đồng bộ tức thì cả Bảng điều khiển, AI Bar & Floating Caret HUD)",
+                "Accent color (syncs instantly across Dashboard, AI Bar & Floating Caret HUD)",
+            ))
+            .size(11.5)
+            .color(p.text_secondary),
             accent_swatches_row(app, p),
         ]
         .spacing(10),
@@ -239,22 +342,37 @@ fn view_perf_theme<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Mess
 }
 
 fn view_convert_profiles<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
-    let qc_label = app.platform().quick_convert_hotkey.display_label();
+    let is_vi = app.ui_is_vi();
+    let qc_label = hotkey_display_localized(&app.platform().quick_convert_hotkey, is_vi);
+    let charset_opts = CharsetOpt::all(is_vi);
+    let case_opts = CaseOpt::all(is_vi);
 
     // 1. Multi-line Charset & Case Converter Card (`BUG-05`, `FEAT-03`, `FEAT-13`)
     let mut conv_col = column![
         row![
-            text("Chuyển mã Tiếng Việt & Kiểu chữ")
-                .size(13.5)
-                .font(semibold_font())
-                .color(p.text_primary),
-            status_pill(p, PillTone::Neutral, format!("Phím tắt: {qc_label}")),
+            text(tr(
+                is_vi,
+                "Chuyển mã Tiếng Việt & Kiểu chữ",
+                "Vietnamese Charset & Case Converter",
+            ))
+            .size(13.5)
+            .font(semibold_font())
+            .color(p.text_primary),
+            status_pill(
+                p,
+                PillTone::Neutral,
+                format!("{}: {qc_label}", tr(is_vi, "Phím tắt", "Hotkey")),
+            ),
             space::horizontal(),
-            button(text("Dán & Chuyển nhanh").size(11.5).font(semibold_font()))
-                .padding(Padding::from([5, 10]))
-                .on_press(Message::ConvPasteAndRun)
-                .style(primary_button_style(p, 7.0)),
-            button(text("Sao chép kết quả").size(11.5))
+            button(
+                text(tr(is_vi, "Dán & Chuyển nhanh", "Paste & Convert"))
+                    .size(11.5)
+                    .font(semibold_font()),
+            )
+            .padding(Padding::from([5, 10]))
+            .on_press(Message::ConvPasteAndRun)
+            .style(primary_button_style(p, 7.0)),
+            button(text(tr(is_vi, "Sao chép kết quả", "Copy Result")).size(11.5))
                 .padding(Padding::from([5, 10]))
                 .on_press(Message::ConvCopyOutput)
                 .style(secondary_button_style(p, 7.0)),
@@ -263,8 +381,8 @@ fn view_convert_profiles<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a
         .align_y(Alignment::Center),
         row![
             pick_list(
-                &CharsetOpt::ALL[..],
-                Some(app.conv_source),
+                charset_opts,
+                Some(CharsetOpt::new(app.conv_source.value, is_vi)),
                 Message::ConvSourceChanged,
             )
             .text_size(12.0)
@@ -277,8 +395,8 @@ fn view_convert_profiles<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a
                 .on_press(Message::ConvSwapCharsets)
                 .style(secondary_button_style(p, 7.0)),
             pick_list(
-                &CharsetOpt::ALL[..],
-                Some(app.conv_target),
+                charset_opts,
+                Some(CharsetOpt::new(app.conv_target.value, is_vi)),
                 Message::ConvTargetChanged,
             )
             .text_size(12.0)
@@ -287,8 +405,8 @@ fn view_convert_profiles<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a
             .style(pick_list_style(p))
             .menu_style(pick_list_menu_style(p)),
             pick_list(
-                &CaseOpt::ALL[..],
-                Some(app.conv_case),
+                case_opts,
+                Some(CaseOpt::new(app.conv_case.value, is_vi)),
                 Message::ConvCaseChanged,
             )
             .text_size(12.0)
@@ -301,24 +419,32 @@ fn view_convert_profiles<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a
         .align_y(Alignment::Center),
         row![
             toggler(app.conv_strip_diacritics)
-                .label("Loại bỏ toàn bộ dấu tiếng Việt")
+                .label(tr(
+                    is_vi,
+                    "Loại bỏ toàn bộ dấu tiếng Việt",
+                    "Strip all Vietnamese diacritics",
+                ))
                 .size(17.0)
                 .text_size(11.5)
                 .on_toggle(Message::ConvStripChanged)
                 .style(toggler_style(p)),
             space::horizontal(),
-            button(text("Tự nhận diện mã").size(11.5))
+            button(text(tr(is_vi, "Tự nhận diện mã", "Auto-Detect")).size(11.5))
                 .padding(Padding::from([5, 10]))
                 .on_press(Message::ConvAutoDetect)
                 .style(secondary_button_style(p, 7.0)),
-            button(text("Xoá").size(11.5))
+            button(text(tr(is_vi, "Xoá", "Clear")).size(11.5))
                 .padding(Padding::from([5, 10]))
                 .on_press(Message::ConvClear)
                 .style(secondary_button_style(p, 7.0)),
-            button(text("Chuyển mã").size(11.5).font(semibold_font()))
-                .padding(Padding::from([5, 12]))
-                .on_press(Message::ConvRun)
-                .style(primary_button_style(p, 7.0)),
+            button(
+                text(tr(is_vi, "Chuyển mã", "Convert"))
+                    .size(11.5)
+                    .font(semibold_font()),
+            )
+            .padding(Padding::from([5, 12]))
+            .on_press(Message::ConvRun)
+            .style(primary_button_style(p, 7.0)),
         ]
         .spacing(6)
         .align_y(Alignment::Center),
@@ -332,9 +458,19 @@ fn view_convert_profiles<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a
     conv_col = conv_col.push(
         row![
             column![
-                text("Văn bản gốc (nhiều dòng)").size(11.0).color(p.text_muted),
+                text(tr(
+                    is_vi,
+                    "Văn bản gốc (nhiều dòng)",
+                    "Source text (multi-line)",
+                ))
+                .size(11.0)
+                .color(p.text_muted),
                 text_editor(&app.conv_input_content)
-                    .placeholder("Dán hoặc nhập văn bản cần chuyển mã (Unicode, VNI, TCVN3, CP1258)...")
+                    .placeholder(tr(
+                        is_vi,
+                        "Dán hoặc nhập văn bản cần chuyển mã (Unicode, VNI, TCVN3, CP1258)...",
+                        "Paste or type text to convert (Unicode, VNI, TCVN3, CP1258)...",
+                    ))
                     .on_action(Message::ConvInputAction)
                     .height(Length::Fixed(110.0))
                     .size(12.5)
@@ -344,11 +480,19 @@ fn view_convert_profiles<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a
             .spacing(4)
             .width(Length::Fill),
             column![
-                text("Kết quả (có thể bôi đen sao chép)")
-                    .size(11.0)
-                    .color(p.text_muted),
+                text(tr(
+                    is_vi,
+                    "Kết quả (có thể bôi đen sao chép)",
+                    "Output (selectable to copy)",
+                ))
+                .size(11.0)
+                .color(p.text_muted),
                 text_editor(&app.conv_output_content)
-                    .placeholder("Kết quả chuyển mã sẽ hiển thị tại đây...")
+                    .placeholder(tr(
+                        is_vi,
+                        "Kết quả chuyển mã sẽ hiển thị tại đây...",
+                        "Converted result will appear here...",
+                    ))
                     .on_action(Message::ConvOutputAction)
                     .height(Length::Fixed(110.0))
                     .size(12.5)
@@ -363,7 +507,7 @@ fn view_convert_profiles<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a
 
     let conv_card = bento_card(p, conv_col).width(Length::Fill);
 
-    // 2. Profile Manager & Backup Card (friendly Vietnamese labels + 2-step delete confirm — `BUG-20`)
+    // 2. Profile Manager & Backup Card (friendly labels + 2-step delete confirm — `BUG-20`)
     let mut prof_list = column![].spacing(6).width(Length::Fill);
     for prof in &app.store.profiles {
         let is_active = prof.id == app.store.active_profile_id;
@@ -380,18 +524,20 @@ fn view_convert_profiles<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a
                         .font(semibold_font())
                         .color(p.text_primary),
                     if is_active {
-                        status_pill(p, PillTone::Accent, "Đang dùng")
+                        status_pill(p, PillTone::Accent, tr(is_vi, "Đang dùng", "Active"))
                     } else {
-                        status_pill(p, PillTone::Neutral, "Sẵn sàng")
+                        status_pill(p, PillTone::Neutral, tr(is_vi, "Sẵn sàng", "Ready"))
                     },
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
                 text(format!(
-                    "{} · {} gõ tắt · {} quy tắc app",
-                    input_method_vn_name(prof.engine.input_method),
+                    "{} · {} {} · {} {}",
+                    input_method_name(prof.engine.input_method, is_vi),
                     prof.snippets.len(),
-                    prof.platform.per_app_rules.len()
+                    tr(is_vi, "gõ tắt", "snippets"),
+                    prof.platform.per_app_rules.len(),
+                    tr(is_vi, "quy tắc app", "app rules"),
                 ))
                 .size(11.0)
                 .color(p.text_muted),
@@ -404,26 +550,34 @@ fn view_convert_profiles<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a
 
         if !is_active {
             row_p = row_p.push(
-                button(text("Kích hoạt").size(11.5).font(semibold_font()))
-                    .padding(Padding::from([5, 10]))
-                    .on_press(Message::SwitchProfile(id_switch))
-                    .style(secondary_button_style(p, 7.0)),
+                button(
+                    text(tr(is_vi, "Kích hoạt", "Activate"))
+                        .size(11.5)
+                        .font(semibold_font()),
+                )
+                .padding(Padding::from([5, 10]))
+                .on_press(Message::SwitchProfile(id_switch))
+                .style(secondary_button_style(p, 7.0)),
             );
         }
         if app.store.profiles.len() > 1 {
             if is_confirming {
                 row_p = row_p
                     .push(
-                        button(text("Huỷ").size(11.0))
+                        button(text(tr(is_vi, "Huỷ", "Cancel")).size(11.0))
                             .padding(Padding::from([5, 8]))
                             .on_press(Message::CancelDeleteProfile)
                             .style(secondary_button_style(p, 7.0)),
                     )
                     .push(
-                        button(text("Xác nhận xoá").size(11.0).font(semibold_font()))
-                            .padding(Padding::from([5, 9]))
-                            .on_press(Message::DeleteProfile(id_del))
-                            .style(danger_button_style(p, 7.0)),
+                        button(
+                            text(tr(is_vi, "Xác nhận xoá", "Confirm delete"))
+                                .size(11.0)
+                                .font(semibold_font()),
+                        )
+                        .padding(Padding::from([5, 9]))
+                        .on_press(Message::DeleteProfile(id_del))
+                        .style(danger_button_style(p, 7.0)),
                     );
             } else {
                 row_p = row_p.push(
@@ -447,16 +601,20 @@ fn view_convert_profiles<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a
         p,
         column![
             row![
-                text("Quản lý Hồ sơ & Sao lưu (.minkey.json)")
-                    .size(13.5)
-                    .font(semibold_font())
-                    .color(p.text_primary),
+                text(tr(
+                    is_vi,
+                    "Quản lý Hồ sơ & Sao lưu (.minkey.json)",
+                    "Profiles & Backup (.minkey.json)",
+                ))
+                .size(13.5)
+                .font(semibold_font())
+                .color(p.text_primary),
                 space::horizontal(),
-                button(text("Nhập sao lưu").size(11.5))
+                button(text(tr(is_vi, "Nhập sao lưu", "Import Backup")).size(11.5))
                     .padding(Padding::from([5, 10]))
                     .on_press(Message::ImportProfileRequested)
                     .style(secondary_button_style(p, 7.0)),
-                button(text("Xuất sao lưu").size(11.5))
+                button(text(tr(is_vi, "Xuất sao lưu", "Export Backup")).size(11.5))
                     .padding(Padding::from([5, 10]))
                     .on_press(Message::ExportProfileRequested)
                     .style(secondary_button_style(p, 7.0)),
@@ -465,17 +623,28 @@ fn view_convert_profiles<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a
             .align_y(Alignment::Center),
             prof_list,
             row![
-                text_input("Tên hồ sơ mới (vd: Văn phòng, Game thủ)...", &app.new_profile_name)
-                    .on_input(Message::NewProfileNameChanged)
-                    .on_submit(Message::CreateProfile)
-                    .size(12.0)
-                    .padding(Padding::from([7, 10]))
-                    .width(Length::Fill)
-                    .style(text_input_style(p, 8.0)),
-                button(text("Tạo hồ sơ").size(12.0).font(semibold_font()))
-                    .padding(Padding::from([7, 12]))
-                    .on_press(Message::CreateProfile)
-                    .style(primary_button_style(p, 8.0)),
+                text_input(
+                    tr(
+                        is_vi,
+                        "Tên hồ sơ mới (vd: Văn phòng, Game thủ)...",
+                        "New profile name (e.g. Office, Gaming)...",
+                    ),
+                    &app.new_profile_name,
+                )
+                .on_input(Message::NewProfileNameChanged)
+                .on_submit(Message::CreateProfile)
+                .size(12.0)
+                .padding(Padding::from([7, 10]))
+                .width(Length::Fill)
+                .style(text_input_style(p, 8.0)),
+                button(
+                    text(tr(is_vi, "Tạo hồ sơ", "Create Profile"))
+                        .size(12.0)
+                        .font(semibold_font()),
+                )
+                .padding(Padding::from([7, 12]))
+                .on_press(Message::CreateProfile)
+                .style(primary_button_style(p, 8.0)),
             ]
             .spacing(8),
         ]
@@ -495,6 +664,7 @@ fn view_convert_profiles<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a
 }
 
 fn view_windows_updates<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
+    let is_vi = app.ui_is_vi();
     let desired_elevate = app.effective_auto_elevate();
     let needs_sync = app
         .autostart
@@ -502,7 +672,7 @@ fn view_windows_updates<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a,
 
     // 1. Windows Startup & Admin Privilege Card (`BUG-04`)
     let method_label = if !app.autostart.enabled {
-        "Chưa kích hoạt"
+        tr(is_vi, "Chưa kích hoạt", "Not enabled")
     } else if app.autostart.elevated_task {
         "Task Scheduler (Admin)"
     } else {
@@ -513,26 +683,34 @@ fn view_windows_updates<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a,
     let mut win_col = column![
         row![
             icon(IconKind::Shield, 15.0, if app.is_admin { p.ok } else { p.warn }),
-            text("Quyền Administrator & Khởi động cùng Windows")
-                .size(13.5)
-                .font(semibold_font())
-                .color(p.text_primary),
+            text(tr(
+                is_vi,
+                "Quyền Administrator & Khởi động cùng Windows",
+                "Administrator Privileges & Windows Startup",
+            ))
+            .size(13.5)
+            .font(semibold_font())
+            .color(p.text_primary),
             status_pill(
                 p,
                 if app.is_admin { PillTone::Ok } else { PillTone::Warn },
                 if app.is_admin {
-                    "Đang chạy quyền Admin"
+                    tr(is_vi, "Đang chạy quyền Admin", "Running as Admin")
                 } else {
-                    "Chế độ chuẩn (Standard)"
+                    tr(is_vi, "Chế độ chuẩn (Standard)", "Standard User")
                 },
             ),
             space::horizontal(),
             if !app.is_admin {
                 Element::from(
-                    button(text("Khởi chạy quyền Admin").size(11.5).font(semibold_font()))
-                        .padding(Padding::from([5, 11]))
-                        .on_press(Message::RelaunchAsAdmin)
-                        .style(primary_button_style(p, 7.0)),
+                    button(
+                        text(tr(is_vi, "Khởi chạy quyền Admin", "Relaunch as Admin"))
+                            .size(11.5)
+                            .font(semibold_font()),
+                    )
+                    .padding(Padding::from([5, 11]))
+                    .on_press(Message::RelaunchAsAdmin)
+                    .style(primary_button_style(p, 7.0)),
                 )
             } else {
                 Element::from(space::horizontal().width(Length::Fixed(1.0)))
@@ -541,37 +719,89 @@ fn view_windows_updates<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a,
         .spacing(8)
         .align_y(Alignment::Center),
         row![
-            status_pill(p, PillTone::Neutral, format!("Cơ chế: {method_label}")),
+            status_pill(
+                p,
+                PillTone::Neutral,
+                format!("{}: {method_label}", tr(is_vi, "Cơ chế", "Mechanism")),
+            ),
             if app.autostart_busy {
-                status_pill(p, PillTone::Accent, "Đang đồng bộ Windows...")
+                status_pill(
+                    p,
+                    PillTone::Accent,
+                    tr(is_vi, "Đang đồng bộ Windows...", "Syncing with Windows..."),
+                )
             } else if app.autostart.elevated_task_access_denied {
-                status_pill(p, PillTone::Warn, "Cần quyền Admin để đọc tác vụ nâng cao")
+                status_pill(
+                    p,
+                    PillTone::Warn,
+                    tr(
+                        is_vi,
+                        "Cần quyền Admin để đọc tác vụ nâng cao",
+                        "Admin required to inspect elevated task",
+                    ),
+                )
             } else if portable_restricted {
-                status_pill(p, PillTone::Warn, "Portable: chỉ hỗ trợ quyền Standard")
+                status_pill(
+                    p,
+                    PillTone::Warn,
+                    tr(
+                        is_vi,
+                        "Portable: chỉ hỗ trợ quyền Standard",
+                        "Portable: Standard User startup only",
+                    ),
+                )
             } else {
-                status_pill(p, PillTone::Ok, "Program Files (được bảo vệ bởi Admin)")
+                status_pill(
+                    p,
+                    PillTone::Ok,
+                    tr(
+                        is_vi,
+                        "Program Files (được bảo vệ bởi Admin)",
+                        "Program Files (Admin-protected)",
+                    ),
+                )
             },
         ]
         .spacing(6)
         .align_y(Alignment::Center),
         switch_row(
             p,
-            "Khởi động cùng Windows",
-            "Tự động bật bộ gõ ngay khi đăng nhập vào máy tính",
+            tr(is_vi, "Khởi động cùng Windows", "Launch at Windows login"),
+            tr(
+                is_vi,
+                "Tự động bật bộ gõ ngay khi đăng nhập vào máy tính",
+                "Automatically start MinKey when signing into Windows",
+            ),
             app.autostart.enabled,
             Message::ToggleAutoStart,
         ),
         switch_row(
             p,
-            "Ẩn xuống khay hệ thống khi mở máy (--minimized)",
-            "Chạy nền siêu nhẹ ở System Tray, không hiện cửa sổ gây phiền",
+            tr(
+                is_vi,
+                "Ẩn xuống khay hệ thống khi mở máy (--minimized)",
+                "Start minimized to System Tray (--minimized)",
+            ),
+            tr(
+                is_vi,
+                "Chạy nền siêu nhẹ ở System Tray, không hiện cửa sổ gây phiền",
+                "Runs silently in the System Tray without popping up the window",
+            ),
             app.store.start_minimized_to_tray,
             Message::SetStartMinimized,
         ),
         switch_row(
             p,
-            "Tự động nâng quyền Administrator (Task Scheduler)",
-            "Cho phép gõ tiếng Việt ngay trong Task Manager, Terminal & Game quyền Admin không cần hỏi UAC",
+            tr(
+                is_vi,
+                "Tự động nâng quyền Administrator (Task Scheduler)",
+                "Auto-elevate as Administrator (Task Scheduler)",
+            ),
+            tr(
+                is_vi,
+                "Cho phép gõ tiếng Việt ngay trong Task Manager, Terminal & Game quyền Admin không cần hỏi UAC",
+                "Enables Vietnamese typing in elevated Task Manager, Terminal & Games without UAC prompts",
+            ),
             app.store.auto_elevate_admin,
             Message::SetAutoElevate,
         ),
@@ -581,8 +811,16 @@ fn view_windows_updates<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a,
     if app.is_portable {
         win_col = win_col.push(switch_row(
             p,
-            "Lưu cấu hình Portable ngay cạnh tệp .exe",
-            "Tạo minkey_profiles.json trong cùng thư mục để mang MinKey theo USB giữa nhiều máy tính",
+            tr(
+                is_vi,
+                "Lưu cấu hình Portable ngay cạnh tệp .exe",
+                "Store Portable config beside the .exe",
+            ),
+            tr(
+                is_vi,
+                "Tạo minkey_profiles.json trong cùng thư mục để mang MinKey theo USB giữa nhiều máy tính",
+                "Creates minkey_profiles.json next to the binary for USB portability",
+            ),
             app.portable_local_config,
             Message::TogglePortableLocalConfig,
         ));
@@ -593,14 +831,22 @@ fn view_windows_updates<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a,
             p,
             PillTone::Warn,
             row![
-                text("Tác vụ khởi động trong Windows chưa khớp cài đặt hiện tại.")
-                    .size(11.5)
-                    .color(p.warn)
-                    .width(Length::Fill),
-                button(text("Đồng bộ ngay").size(11.5).font(semibold_font()))
-                    .padding(Padding::from([5, 10]))
-                    .on_press_maybe((!app.autostart_busy).then_some(Message::SyncAutoStartNow))
-                    .style(primary_button_style(p, 7.0)),
+                text(tr(
+                    is_vi,
+                    "Tác vụ khởi động trong Windows chưa khớp cài đặt hiện tại.",
+                    "Windows startup task is out of sync with current settings.",
+                ))
+                .size(11.5)
+                .color(p.warn)
+                .width(Length::Fill),
+                button(
+                    text(tr(is_vi, "Đồng bộ ngay", "Sync Now"))
+                        .size(11.5)
+                        .font(semibold_font()),
+                )
+                .padding(Padding::from([5, 10]))
+                .on_press_maybe((!app.autostart_busy).then_some(Message::SyncAutoStartNow))
+                .style(primary_button_style(p, 7.0)),
             ]
             .align_y(Alignment::Center),
         ));
@@ -610,18 +856,22 @@ fn view_windows_updates<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a,
     let upd_col = column![
         row![
             icon(IconKind::Update, 15.0, p.accent_text),
-            text("Cập nhật tự động (Xác thực chữ ký Ed25519)")
-                .size(13.5)
-                .font(semibold_font())
-                .color(p.text_primary),
+            text(tr(
+                is_vi,
+                "Cập nhật tự động (Xác thực chữ ký Ed25519)",
+                "Automatic Updates (Ed25519 Signed)",
+            ))
+            .size(13.5)
+            .font(semibold_font())
+            .color(p.text_primary),
             space::horizontal(),
             status_pill(
                 p,
                 PillTone::Neutral,
                 if app.is_portable {
-                    "Bản Portable"
+                    tr(is_vi, "Bản Portable", "Portable Build")
                 } else {
-                    "Bản cài đặt (Installer)"
+                    tr(is_vi, "Bản cài đặt (Installer)", "Installed Build")
                 },
             ),
         ]
@@ -629,17 +879,25 @@ fn view_windows_updates<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a,
         .align_y(Alignment::Center),
         switch_row(
             p,
-            "Tự động kiểm tra bản cập nhật trên GitHub Releases",
-            "Kiểm tra ngầm an toàn, mọi gói tải về đều xác thực đồng thời chữ ký Ed25519, phiên bản và tên tệp",
+            tr(
+                is_vi,
+                "Tự động kiểm tra bản cập nhật trên GitHub Releases",
+                "Automatically check GitHub Releases for updates",
+            ),
+            tr(
+                is_vi,
+                "Kiểm tra ngầm an toàn, mọi gói tải về đều xác thực đồng thời chữ ký Ed25519, phiên bản và tên tệp",
+                "Checks silently in the background; every download verifies Ed25519 signature, version & filename",
+            ),
             app.store.auto_check_updates,
             Message::SetAutoCheckUpdates,
         ),
         row![
             button(
                 text(if app.checking_update {
-                    "Đang kiểm tra..."
+                    tr(is_vi, "Đang kiểm tra...", "Checking...")
                 } else {
-                    "Kiểm tra cập nhật ngay"
+                    tr(is_vi, "Kiểm tra cập nhật ngay", "Check for Updates")
                 })
                 .size(12.0)
                 .font(semibold_font()),
@@ -649,20 +907,27 @@ fn view_windows_updates<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a,
             .style(primary_button_style(p, 8.0)),
             if let Some(upd) = &app.available_update {
                 Element::from(
-                    button(text(format!("Cài đặt v{}", upd.latest_version)).size(12.0))
-                        .padding(Padding::from([6, 12]))
-                        .on_press(Message::OpenUpdateModal)
-                        .style(secondary_button_style(p, 8.0)),
+                    button(
+                        text(format!(
+                            "{} v{}",
+                            tr(is_vi, "Cài đặt", "Install"),
+                            upd.latest_version
+                        ))
+                        .size(12.0),
+                    )
+                    .padding(Padding::from([6, 12]))
+                    .on_press(Message::OpenUpdateModal)
+                    .style(secondary_button_style(p, 8.0)),
                 )
             } else {
                 Element::from(space::horizontal().width(Length::Fixed(1.0)))
             },
             space::horizontal(),
-            text(
-                app.update_status_msg
-                    .as_deref()
-                    .unwrap_or("Chưa kiểm tra thủ công trong phiên này")
-            )
+            text(app.update_status_msg.as_deref().unwrap_or(tr(
+                is_vi,
+                "Chưa kiểm tra thủ công trong phiên này",
+                "Not checked manually this session",
+            )))
             .size(11.5)
             .color(p.text_secondary),
         ]
@@ -678,41 +943,65 @@ fn view_windows_updates<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a,
         column![
             row![
                 icon(IconKind::FileText, 15.0, p.accent_text),
-                text("Thống kê gõ phím & Nhật ký Chẩn đoán")
-                    .size(13.5)
-                    .font(semibold_font())
-                    .color(p.text_primary),
+                text(tr(
+                    is_vi,
+                    "Thống kê gõ phím & Nhật ký Chẩn đoán",
+                    "Typing Statistics & Diagnostic Logs",
+                ))
+                .size(13.5)
+                .font(semibold_font())
+                .color(p.text_primary),
                 space::horizontal(),
-                button(text("Đặt lại thống kê").size(11.0))
+                button(text(tr(is_vi, "Đặt lại thống kê", "Reset Stats")).size(11.0))
                     .padding(Padding::from([4, 9]))
                     .on_press(Message::ResetTypingStats)
                     .style(secondary_button_style(p, 7.0)),
-                button(text("Làm mới log").size(11.0))
+                button(text(tr(is_vi, "Làm mới log", "Refresh Log")).size(11.0))
                     .padding(Padding::from([4, 9]))
                     .on_press(Message::RefreshDiagnosticLogs)
                     .style(secondary_button_style(p, 7.0)),
-                button(text("Xoá log").size(11.0))
+                button(text(tr(is_vi, "Xoá log", "Clear Log")).size(11.0))
                     .padding(Padding::from([4, 9]))
                     .on_press(Message::ClearDiagnosticLogs)
                     .style(secondary_button_style(p, 7.0)),
-                button(text("Xuất báo cáo").size(11.0).font(semibold_font()))
-                    .padding(Padding::from([4, 10]))
-                    .on_press(Message::ExportDiagnosticReport)
-                    .style(primary_button_style(p, 7.0)),
+                button(
+                    text(tr(is_vi, "Xuất báo cáo", "Export Report"))
+                        .size(11.0)
+                        .font(semibold_font()),
+                )
+                .padding(Padding::from([4, 10]))
+                .on_press(Message::ExportDiagnosticReport)
+                .style(primary_button_style(p, 7.0)),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
             row![
-                stat_tile(p, "Từ Tiếng Việt", stats.vietnamese_words.to_string()),
+                stat_tile(
+                    p,
+                    tr(is_vi, "Từ Tiếng Việt", "Vietnamese Words"),
+                    stats.vietnamese_words.to_string(),
+                ),
                 stat_tile(p, "Smart EN Restore", stats.english_restores.to_string()),
-                stat_tile(p, "Gõ tắt đã bung", stats.snippet_expansions.to_string()),
-                stat_tile(p, "Ký tự tiết kiệm", stats.chars_saved.to_string()),
+                stat_tile(
+                    p,
+                    tr(is_vi, "Gõ tắt đã bung", "Snippets Expanded"),
+                    stats.snippet_expansions.to_string(),
+                ),
+                stat_tile(
+                    p,
+                    tr(is_vi, "Ký tự tiết kiệm", "Keystrokes Saved"),
+                    stats.chars_saved.to_string(),
+                ),
             ]
             .spacing(8),
-            text(format!("Tệp nhật ký: {}", diagnostics::log_file_path().display()))
-                .size(10.5)
-                .font(mono_font())
-                .color(p.text_muted),
+            text(format!(
+                "{}: {}",
+                tr(is_vi, "Tệp nhật ký", "Log file"),
+                diagnostics::log_file_path().display()
+            ))
+            .size(10.5)
+            .font(mono_font())
+            .color(p.text_muted),
             container(
                 scrollable(
                     text(app.diagnostics_log_text.as_str())
@@ -745,9 +1034,13 @@ fn view_windows_updates<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a,
                 .size(13.5)
                 .font(bold_font())
                 .color(p.text_primary),
-                text("Phát triển bởi Quốc Minh · Không dùng WebView · Xác thực chữ ký Ed25519")
-                    .size(11.5)
-                    .color(p.text_secondary),
+                text(tr(
+                    is_vi,
+                    "Phát triển bởi Quốc Minh · Không dùng WebView · Xác thực chữ ký Ed25519",
+                    "Crafted by Quốc Minh · Zero WebView · Ed25519 Signed OTA",
+                ))
+                .size(11.5)
+                .color(p.text_secondary),
             ]
             .spacing(2)
             .width(Length::Fill),
@@ -758,7 +1051,7 @@ fn view_windows_updates<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a,
             button(
                 row![
                     icon(IconKind::Power, 13.0, p.err),
-                    text("Thoát hẳn").size(11.5),
+                    text(tr(is_vi, "Thoát hẳn", "Quit")).size(11.5),
                 ]
                 .spacing(5)
                 .align_y(Alignment::Center),

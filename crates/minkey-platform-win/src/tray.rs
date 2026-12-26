@@ -179,7 +179,8 @@ impl SystemTrayRunner {
                     match ev {
                         PlatformEvent::ModeChanged { .. }
                         | PlatformEvent::TrayConfigUpdated { .. }
-                        | PlatformEvent::BypassStateChanged { .. } => {
+                        | PlatformEvent::BypassStateChanged { .. }
+                        | PlatformEvent::UiLanguageChanged { .. } => {
                             let raw = hwnd_for_events.load(Ordering::SeqCst);
                             if raw != 0 {
                                 unsafe {
@@ -410,6 +411,7 @@ unsafe fn add_or_update_tray_icon(
     };
     let badge_icon = unsafe { get_or_create_cached_badge_hicon(visual) };
 
+    let is_vi = state.is_ui_vi();
     let method_label = match cfg.input_method {
         InputMethod::Telex => "Telex",
         InputMethod::SimpleTelex => "Simple Telex",
@@ -417,13 +419,23 @@ unsafe fn add_or_update_tray_icon(
         InputMethod::Viqr => "VIQR",
         InputMethod::Custom => "Custom",
     };
-    let hk_summary = plat.vi_toggle_hotkey_summary();
+    let hk_summary = plat.vi_toggle_hotkey_summary_localized(is_vi);
     let mode_str = if let Some(reason) = bypass {
-        format!("MinKey — Tạm ngắt Hook ({reason})\nClick phải để làm mới hoặc đổi quy tắc")
+        if is_vi {
+            format!("MinKey — Tạm ngắt Hook ({reason})\nClick phải để làm mới hoặc đổi quy tắc")
+        } else {
+            format!("MinKey — Hook Paused ({reason})\nRight-click to refresh or change app rule")
+        }
     } else if cfg.vietnamese_enabled {
-        format!("MinKey — Tiếng Việt ({method_label})\nPhím chuyển: {hk_summary}")
-    } else {
+        if is_vi {
+            format!("MinKey — Tiếng Việt ({method_label})\nPhím chuyển: {hk_summary}")
+        } else {
+            format!("MinKey — Vietnamese ({method_label})\nSwitch shortcut: {hk_summary}")
+        }
+    } else if is_vi {
         format!("MinKey — Tiếng Anh (EN)\nPhím chuyển: {hk_summary}")
+    } else {
+        format!("MinKey — English (EN)\nSwitch shortcut: {hk_summary}")
     };
 
     let mut nid = NOTIFYICONDATAW {
@@ -466,11 +478,26 @@ unsafe fn show_update_balloon(hwnd: HWND) {
         return;
     };
 
-    let title = format!("MinKey có phiên bản mới v{version}");
-    let body = if summary.trim().is_empty() {
-        "Nhấn vào thông báo này để xem thay đổi và tự động cập nhật ngay.".to_string()
+    let is_vi = GLOBAL_TRAY_STATE
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.is_ui_vi()))
+        .unwrap_or(true);
+    let title = if is_vi {
+        format!("MinKey có phiên bản mới v{version}")
     } else {
+        format!("MinKey v{version} is available")
+    };
+    let body = if summary.trim().is_empty() {
+        if is_vi {
+            "Nhấn vào thông báo này để xem thay đổi và tự động cập nhật ngay.".to_string()
+        } else {
+            "Click this notification to view release notes and update automatically.".to_string()
+        }
+    } else if is_vi {
         format!("{summary}\nNhấn vào đây để cập nhật ngay!")
+    } else {
+        format!("{summary}\nClick here to update now!")
     };
 
     let mut nid = NOTIFYICONDATAW {
@@ -694,6 +721,7 @@ unsafe fn show_context_menu(hwnd: HWND, state: &SharedState) {
     let plat = state.platform_settings();
     let profiles = state.tray_profiles();
     let cur_app = state.current_external_app();
+    let is_vi = state.is_ui_vi();
 
     let add_item = |id: usize, text: &str, checked: bool| unsafe {
         append_menu_item(hmenu, id, text, checked);
@@ -703,23 +731,28 @@ unsafe fn show_context_menu(hwnd: HWND, state: &SharedState) {
     };
 
     if let Some((ver, _)) = PENDING_UPDATE_INFO.read().ok().and_then(|g| g.clone()) {
-        add_item(
-            CMD_OPEN_UPDATE,
-            &format!("✨ Cập nhật lên MinKey v{ver}..."),
-            false,
-        );
+        let upd_lbl = if is_vi {
+            format!("✨ Cập nhật lên MinKey v{ver}...")
+        } else {
+            format!("✨ Update to MinKey v{ver}...")
+        };
+        add_item(CMD_OPEN_UPDATE, &upd_lbl, false);
         add_sep();
     }
 
-    let hk_label = plat.vi_toggle_hotkey_summary();
+    let hk_label = plat.vi_toggle_hotkey_summary_localized(is_vi);
     add_item(
         CMD_TOGGLE_VI,
-        &format!("Bật gõ Tiếng Việt ({hk_label})"),
+        &if is_vi {
+            format!("Bật gõ Tiếng Việt ({hk_label})")
+        } else {
+            format!("Vietnamese Typing ({hk_label})")
+        },
         cfg.vietnamese_enabled,
     );
     add_sep();
 
-    // Submenu: Kiểu gõ
+    // Submenu: Input Method
     if let Ok(sub_method) = unsafe { CreatePopupMenu() } {
         unsafe {
             append_menu_item(sub_method, CMD_METHOD_TELEX, "Telex", cfg.input_method == InputMethod::Telex);
@@ -734,7 +767,7 @@ unsafe fn show_context_menu(hwnd: HWND, state: &SharedState) {
             append_menu_item(
                 sub_method,
                 CMD_METHOD_CUSTOM,
-                "Tự định nghĩa (Custom)",
+                if is_vi { "Tự định nghĩa (Custom)" } else { "Custom Keymap" },
                 cfg.input_method == InputMethod::Custom,
             );
             let m_name = match cfg.input_method {
@@ -744,23 +777,35 @@ unsafe fn show_context_menu(hwnd: HWND, state: &SharedState) {
                 InputMethod::Viqr => "VIQR",
                 InputMethod::Custom => "Custom",
             };
-            append_submenu(hmenu, sub_method, &format!("Kiểu gõ ({m_name})"));
+            append_submenu(
+                hmenu,
+                sub_method,
+                &if is_vi {
+                    format!("Kiểu gõ ({m_name})")
+                } else {
+                    format!("Input Method ({m_name})")
+                },
+            );
         }
     }
 
-    // Submenu: Bảng mã (`FEAT-06`)
+    // Submenu: Charset (`FEAT-06`)
     if let Ok(sub_charset) = unsafe { CreatePopupMenu() } {
         unsafe {
             append_menu_item(
                 sub_charset,
                 CMD_CHARSET_UNICODE,
-                "Unicode dựng sẵn (Khuyên dùng)",
+                if is_vi {
+                    "Unicode dựng sẵn (Khuyên dùng)"
+                } else {
+                    "Unicode Precomposed (Recommended)"
+                },
                 cfg.charset == Charset::Unicode,
             );
             append_menu_item(
                 sub_charset,
                 CMD_CHARSET_NFD,
-                "Unicode tổ hợp (NFD)",
+                if is_vi { "Unicode tổ hợp (NFD)" } else { "Unicode Decomposed (NFD)" },
                 cfg.charset == Charset::UnicodeComposite,
             );
             append_menu_item(
@@ -788,35 +833,52 @@ unsafe fn show_context_menu(hwnd: HWND, state: &SharedState) {
                 Charset::Tcvn3 => "TCVN3",
                 Charset::Cp1258 => "CP1258",
             };
-            append_submenu(hmenu, sub_charset, &format!("Bảng mã ({cs_name})"));
+            append_submenu(
+                hmenu,
+                sub_charset,
+                &if is_vi {
+                    format!("Bảng mã ({cs_name})")
+                } else {
+                    format!("Charset ({cs_name})")
+                },
+            );
         }
     }
 
-    // Submenu: Quy tắc đặt dấu
+    // Submenu: Tone Placement
     if let Ok(sub_tone) = unsafe { CreatePopupMenu() } {
         unsafe {
             append_menu_item(
                 sub_tone,
                 CMD_TONE_MODERN,
-                "Chuẩn mới (hoà, thuỷ)",
+                if is_vi { "Chuẩn mới (hoà, thuỷ)" } else { "Modern (hoà, thuỷ)" },
                 cfg.tone_style == ToneStyle::Modern,
             );
             append_menu_item(
                 sub_tone,
                 CMD_TONE_TRADITIONAL,
-                "Chuẩn cũ (hòa, thủy)",
+                if is_vi { "Chuẩn cũ (hòa, thủy)" } else { "Traditional (hòa, thủy)" },
                 cfg.tone_style == ToneStyle::Traditional,
             );
-            let t_name = if cfg.tone_style == ToneStyle::Modern {
-                "Chuẩn mới"
-            } else {
-                "Chuẩn cũ"
+            let t_name = match (is_vi, cfg.tone_style) {
+                (true, ToneStyle::Modern) => "Chuẩn mới",
+                (true, ToneStyle::Traditional) => "Chuẩn cũ",
+                (false, ToneStyle::Modern) => "Modern",
+                (false, ToneStyle::Traditional) => "Traditional",
             };
-            append_submenu(hmenu, sub_tone, &format!("Quy tắc đặt dấu ({t_name})"));
+            append_submenu(
+                hmenu,
+                sub_tone,
+                &if is_vi {
+                    format!("Quy tắc đặt dấu ({t_name})")
+                } else {
+                    format!("Tone Style ({t_name})")
+                },
+            );
         }
     }
 
-    // Submenu: Hồ sơ (`FEAT-06`)
+    // Submenu: Profiles (`FEAT-06`)
     if !profiles.is_empty()
         && let Ok(sub_prof) = unsafe { CreatePopupMenu() }
     {
@@ -826,30 +888,42 @@ unsafe fn show_context_menu(hwnd: HWND, state: &SharedState) {
             }
         }
         unsafe {
-            append_submenu(hmenu, sub_prof, "Chuyển Hồ sơ (Profiles)");
+            append_submenu(
+                hmenu,
+                sub_prof,
+                if is_vi { "Chuyển Hồ sơ (Profiles)" } else { "Switch Profile" },
+            );
         }
     }
 
     add_sep();
-    let qc_label = plat.quick_convert_hotkey.display_label();
+    let qc_label = plat.quick_convert_hotkey.display_label_localized(is_vi);
     add_item(
         CMD_QUICK_CONVERT_CLIP,
-        &format!("Chuyển mã nhanh Clipboard ({qc_label})"),
+        &if is_vi {
+            format!("Chuyển mã nhanh Clipboard ({qc_label})")
+        } else {
+            format!("Quick-Convert Clipboard ({qc_label})")
+        },
         false,
     );
     add_item(
         CMD_TOGGLE_SNIPPETS,
-        "Gõ tắt thông minh (Snippets)",
+        if is_vi { "Gõ tắt thông minh (Snippets)" } else { "Dynamic Snippets" },
         cfg.snippets_enabled,
     );
     add_item(
         CMD_SMART_ENGLISH,
-        "Tự khôi phục từ Tiếng Anh",
+        if is_vi { "Tự khôi phục từ Tiếng Anh" } else { "Smart English Restore" },
         cfg.smart_english_restore,
     );
     add_item(
         CMD_BROWSER_FIX,
-        "Sửa lỗi gợi ý thanh địa chỉ trình duyệt",
+        if is_vi {
+            "Sửa lỗi gợi ý thanh địa chỉ trình duyệt"
+        } else {
+            "Browser Address-Bar Autocomplete Fix"
+        },
         plat.injection_mode != InjectionMode::FastAtomic,
     );
 
@@ -867,47 +941,79 @@ unsafe fn show_context_menu(hwnd: HWND, state: &SharedState) {
             append_menu_item(
                 sub_app,
                 CMD_APP_RULE_REMEMBER,
-                "Nhớ trạng thái gần nhất",
+                if is_vi { "Nhớ trạng thái gần nhất" } else { "Remember last VI/EN" },
                 current_rule == AppInputRule::RememberLast,
             );
             append_menu_item(
                 sub_app,
                 CMD_APP_RULE_FORCE_VI,
-                "Luôn bật Tiếng Việt",
+                if is_vi { "Luôn bật Tiếng Việt" } else { "Always Vietnamese (VI)" },
                 current_rule == AppInputRule::ForceVietnamese,
             );
             append_menu_item(
                 sub_app,
                 CMD_APP_RULE_FORCE_EN,
-                "Luôn bật Tiếng Anh",
+                if is_vi { "Luôn bật Tiếng Anh" } else { "Always English (EN)" },
                 current_rule == AppInputRule::ForceEnglish,
             );
             append_menu_item(
                 sub_app,
                 CMD_APP_RULE_BYPASS,
-                "Tạm ngắt Hook (Game / Anti-Cheat)",
+                if is_vi {
+                    "Tạm ngắt Hook (Game / Anti-Cheat)"
+                } else {
+                    "Bypass Hook (Game / Anti-Cheat)"
+                },
                 current_rule == AppInputRule::BypassHook,
             );
-            append_submenu(hmenu, sub_app, &format!("Ứng dụng: {}", cur_app.exe_name));
+            append_submenu(
+                hmenu,
+                sub_app,
+                &if is_vi {
+                    format!("Ứng dụng: {}", cur_app.exe_name)
+                } else {
+                    format!("App: {}", cur_app.exe_name)
+                },
+            );
         }
     }
 
     add_sep();
     add_item(
         CMD_REINSTALL_HOOK,
-        "Làm mới bộ gõ (Khởi động lại Hook)",
+        if is_vi {
+            "Làm mới bộ gõ (Khởi động lại Hook)"
+        } else {
+            "Refresh Keyboard Hook"
+        },
         false,
     );
-    add_item(CMD_CHECK_UPDATES, "Kiểm tra cập nhật...", false);
+    add_item(
+        CMD_CHECK_UPDATES,
+        if is_vi { "Kiểm tra cập nhật..." } else { "Check for Updates..." },
+        false,
+    );
     if !is_running_as_admin() {
         add_item(
             CMD_RELAUNCH_ADMIN,
-            "Chạy lại với quyền Administrator...",
+            if is_vi {
+                "Chạy lại với quyền Administrator..."
+            } else {
+                "Restart as Administrator..."
+            },
             false,
         );
     }
-    add_item(CMD_OPEN_DASHBOARD, "Mở Bảng điều khiển MinKey...", false);
-    add_item(CMD_QUIT, "Thoát MinKey", false);
+    add_item(
+        CMD_OPEN_DASHBOARD,
+        if is_vi {
+            "Mở Bảng điều khiển MinKey..."
+        } else {
+            "Open MinKey Control Center..."
+        },
+        false,
+    );
+    add_item(CMD_QUIT, if is_vi { "Thoát MinKey" } else { "Quit MinKey" }, false);
 
     let mut pt = POINT::default();
     unsafe {

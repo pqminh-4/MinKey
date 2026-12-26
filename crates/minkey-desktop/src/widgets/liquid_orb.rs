@@ -15,7 +15,8 @@ pub const BACKDROP_H: u32 = 104;
 /// Generates a calm 2-tone diagonal ambient wash (`160×104` RGBA) matching MinKey's
 /// macOS Sequoia / Arc Tactile Craft palette (Cobalt Sapphire + Soft Periwinkle on Dark `#12141A`
 /// and Warm Porcelain Light `#F5F6F9`). Zero circular aurora orbs, zero neon navy.
-pub fn generate_ambient_wash_backdrop_bytes(is_dark: bool, accent: AccentId) -> Vec<u8> {
+/// Pass `alpha < 255` (e.g. `206`) when Windows 11 DirectComposition glass is active behind the surface.
+pub fn generate_ambient_wash_backdrop_bytes(is_dark: bool, accent: AccentId, alpha: u8) -> Vec<u8> {
     let w = BACKDROP_W as usize;
     let h = BACKDROP_H as usize;
     let mut pixels = vec![0u8; w * h * 4];
@@ -66,14 +67,23 @@ pub fn generate_ambient_wash_backdrop_bytes(is_dark: bool, accent: AccentId) -> 
             pixels[idx] = r;
             pixels[idx + 1] = g;
             pixels[idx + 2] = b;
-            pixels[idx + 3] = 255;
+            pixels[idx + 3] = alpha;
         }
     }
     pixels
 }
 
-pub fn generate_ambient_wash_backdrop(is_dark: bool, accent: AccentId) -> iced_image::Handle {
-    let bytes = generate_ambient_wash_backdrop_bytes(is_dark, accent);
+pub fn generate_ambient_wash_backdrop(
+    is_dark: bool,
+    accent: AccentId,
+    direct_glass_active: bool,
+) -> iced_image::Handle {
+    let alpha = if direct_glass_active {
+        if is_dark { 206 } else { 224 }
+    } else {
+        255
+    };
+    let bytes = generate_ambient_wash_backdrop_bytes(is_dark, accent, alpha);
     iced_image::Handle::from_rgba(BACKDROP_W, BACKDROP_H, bytes)
 }
 
@@ -277,13 +287,15 @@ mod tests {
     fn test_ambient_wash_backdrop_matrix_and_no_neon_navy() {
         for is_dark in [true, false] {
             for accent in AccentId::ALL {
-                let bytes = generate_ambient_wash_backdrop_bytes(is_dark, accent);
-                assert_eq!(bytes.len(), (BACKDROP_W * BACKDROP_H * 4) as usize);
-                for px in bytes.as_chunks::<4>().0 {
-                    assert_eq!(px[3], 255);
-                    if is_dark {
-                        // Never regress to forbidden dark neon navy (#0B0F1A / #070912)
-                        assert!(px[0] >= 18 && px[1] >= 20 && px[2] >= 24);
+                for alpha in [255u8, 206u8] {
+                    let bytes = generate_ambient_wash_backdrop_bytes(is_dark, accent, alpha);
+                    assert_eq!(bytes.len(), (BACKDROP_W * BACKDROP_H * 4) as usize);
+                    for px in bytes.as_chunks::<4>().0 {
+                        assert_eq!(px[3], alpha);
+                        if is_dark {
+                            // Never regress to forbidden dark neon navy (#0B0F1A / #070912)
+                            assert!(px[0] >= 18 && px[1] >= 20 && px[2] >= 24);
+                        }
                     }
                 }
             }

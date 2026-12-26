@@ -539,6 +539,7 @@ fn test_hud_styled_light_and_lite_modes_and_hardware_probe() {
             light_theme: false,
             accent_id: 0,
             lite_mode: false,
+            is_vi: true,
         },
     );
     let light_lite = render_hud_styled(
@@ -549,6 +550,7 @@ fn test_hud_styled_light_and_lite_modes_and_hardware_probe() {
             light_theme: true,
             accent_id: 2,
             lite_mode: true,
+            is_vi: false,
         },
     );
     assert_eq!(dark_quality.pixels.len(), (dark_quality.width * dark_quality.height) as usize);
@@ -768,4 +770,32 @@ fn test_v062_click_seq_caret_barrier_and_focus_role_filter() {
     assert!(!is_focus_role_input_context_shift(0x0C)); // ROLE_SYSTEM_MENUITEM
     assert!(!is_focus_role_input_context_shift(0x0D)); // ROLE_SYSTEM_TOOLTIP
     assert!(!is_focus_role_input_context_shift(0x24)); // ROLE_SYSTEM_OUTLINEITEM
+}
+
+#[test]
+fn test_custom_vi_hotkey_conflicts_and_bilingual_state() {
+    use minkey_platform_win::{CustomHotkey, PlatformEvent, PlatformSettings, SharedState};
+    use std::sync::mpsc;
+
+    let mut plat = PlatformSettings::default();
+    assert!(plat.find_hotkey_conflicts().is_empty());
+
+    // Setting custom VI/EN shortcut equal to AI Command Bar must detect collision!
+    plat.vi_toggle_custom_hotkey = Some(CustomHotkey::default_ai_bar());
+    let conflicts = plat.find_hotkey_conflicts();
+    assert_eq!(conflicts, vec![("vi_custom", "ai")]);
+    assert!(plat.vi_toggle_hotkey_summary_localized(false).contains("Ctrl+Shift+Space"));
+    assert_eq!(CustomHotkey::disabled().display_label_localized(true), "Đã tắt");
+    assert_eq!(CustomHotkey::disabled().display_label_localized(false), "Disabled");
+
+    let state = SharedState::new(Default::default(), plat);
+    let (tx, rx) = mpsc::channel();
+    state.subscribe(tx);
+    assert!(state.is_ui_vi());
+    state.set_ui_is_vi(false);
+    assert!(!state.is_ui_vi());
+    assert!(
+        rx.try_iter()
+            .any(|e| matches!(e, PlatformEvent::UiLanguageChanged { is_vi: false }))
+    );
 }

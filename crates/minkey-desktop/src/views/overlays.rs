@@ -7,6 +7,7 @@ use minkey_core::InputMethod;
 use crate::app::{
     COMMAND_PALETTE_INPUT_ID, Message, MinKeyApp, NavTab, SystemSubTab, ToastTone,
 };
+use crate::i18n::tr;
 use crate::icons::{IconKind, icon};
 use crate::theme::{
     PaletteTokens, ghost_button_style, primary_button_style, recessed_container_style,
@@ -19,97 +20,149 @@ use crate::widgets::bento::{PillTone, banner, bold_font, semibold_font, status_p
    Shared Command Palette Item Catalog (used by both view & keyboard Up/Down/Enter)
    ============================================================================ */
 
-pub fn filtered_palette_commands(query: &str) -> Vec<(&'static str, &'static str, Message)> {
+pub fn filtered_palette_commands(
+    query: &str,
+    is_vi: bool,
+) -> Vec<(&'static str, &'static str, Message)> {
     let q = query.trim().to_ascii_lowercase();
     let all_commands: Vec<(&'static str, &'static str, Message)> = vec![
         (
-            "Chuyển nhanh Tiếng Việt / Tiếng Anh",
+            tr(
+                is_vi,
+                "Chuyển nhanh Tiếng Việt / Tiếng Anh",
+                "Toggle Vietnamese / English input",
+            ),
             "VI / EN",
             Message::ToggleVietnamese,
         ),
         (
-            "Chuyển mã nhanh Clipboard (tự nhận diện bảng mã)",
+            tr(
+                is_vi,
+                "Đổi ngôn ngữ giao diện (Tiếng Việt / English)",
+                "Switch UI language (Vietnamese / English)",
+            ),
+            tr(is_vi, "Ngôn ngữ", "Language"),
+            Message::ToggleLanguage,
+        ),
+        (
+            tr(
+                is_vi,
+                "Chuyển mã nhanh Clipboard (tự nhận diện bảng mã)",
+                "Quick-Convert Clipboard (auto-detect charset)",
+            ),
             "Clipboard",
             Message::QuickConvertClipboardNow,
         ),
         (
-            "Bật chế độ Siêu nhẹ (Lite — 0 MB VRAM)",
-            "Hiệu năng",
+            tr(
+                is_vi,
+                "Bật chế độ Siêu nhẹ (Lite — 0 MB VRAM)",
+                "Switch to Ultra-Light Mode (Lite — 0 MB VRAM)",
+            ),
+            tr(is_vi, "Hiệu năng", "Performance"),
             Message::SetPerformanceMode("lite".to_string()),
         ),
         (
-            "Bật chế độ Đẹp đầy đủ (Quality GPU)",
-            "Hiệu năng",
+            tr(
+                is_vi,
+                "Bật chế độ Đẹp đầy đủ (Quality GPU)",
+                "Switch to Full Quality Mode (GPU + Glass)",
+            ),
+            tr(is_vi, "Hiệu năng", "Performance"),
             Message::SetPerformanceMode("quality".to_string()),
         ),
         (
-            "Chuyển giao diện Sáng / Tối / Theo Windows",
-            "Giao diện",
+            tr(
+                is_vi,
+                "Chuyển giao diện Sáng / Tối / Theo Windows",
+                "Cycle theme: Dark / Light / System",
+            ),
+            tr(is_vi, "Giao diện", "Theme"),
             Message::ToggleTheme,
         ),
         (
-            "Chọn kiểu gõ Telex",
-            "Bộ gõ",
+            tr(is_vi, "Chọn kiểu gõ Telex", "Switch input method to Telex"),
+            tr(is_vi, "Bộ gõ", "Engine"),
             Message::SetInputMethod(InputMethod::Telex),
         ),
         (
-            "Chọn kiểu gõ Simple Telex",
-            "Bộ gõ",
+            tr(
+                is_vi,
+                "Chọn kiểu gõ Simple Telex",
+                "Switch input method to Simple Telex",
+            ),
+            tr(is_vi, "Bộ gõ", "Engine"),
             Message::SetInputMethod(InputMethod::SimpleTelex),
         ),
         (
-            "Chọn kiểu gõ VNI",
-            "Bộ gõ",
+            tr(is_vi, "Chọn kiểu gõ VNI", "Switch input method to VNI"),
+            tr(is_vi, "Bộ gõ", "Engine"),
             Message::SetInputMethod(InputMethod::Vni),
         ),
         (
-            "Mở AI Command Bar",
+            tr(is_vi, "Mở AI Command Bar", "Open AI Command Bar"),
             "AI",
             Message::OpenAiBar,
         ),
         (
-            "Làm mới Keyboard Hook (Khắc phục kẹt phím)",
-            "Hệ thống",
+            tr(
+                is_vi,
+                "Làm mới Keyboard Hook (Khắc phục kẹt phím)",
+                "Reinstall Keyboard Hook (Fix stuck keys)",
+            ),
+            tr(is_vi, "Hệ thống", "System"),
             Message::ReinstallHook,
         ),
         (
-            "Mở tab Điều khiển",
-            "Điều hướng",
+            tr(is_vi, "Mở tab Điều khiển", "Open Control tab"),
+            tr(is_vi, "Điều hướng", "Navigate"),
             Message::SelectTab(NavTab::Control),
         ),
         (
-            "Mở tab Bộ gõ chi tiết",
-            "Điều hướng",
+            tr(is_vi, "Mở tab Bộ gõ chi tiết", "Open Engine tab"),
+            tr(is_vi, "Điều hướng", "Navigate"),
             Message::SelectTab(NavTab::Engine),
         ),
         (
-            "Mở tab Ứng dụng (Smart Per-App)",
-            "Điều hướng",
+            tr(
+                is_vi,
+                "Mở tab Ứng dụng (Smart Per-App)",
+                "Open Apps tab (Smart Per-App)",
+            ),
+            tr(is_vi, "Điều hướng", "Navigate"),
             Message::SelectTab(NavTab::Apps),
         ),
         (
-            "Mở tab Gõ tắt (Dynamic Snippets)",
-            "Điều hướng",
+            tr(
+                is_vi,
+                "Mở tab Gõ tắt (Dynamic Snippets)",
+                "Open Snippets tab (Dynamic Snippets)",
+            ),
+            tr(is_vi, "Điều hướng", "Navigate"),
             Message::SelectTab(NavTab::Snippets),
         ),
         (
-            "Mở tab AI Inline Assistant",
-            "Điều hướng",
+            tr(is_vi, "Mở tab AI Inline Assistant", "Open AI Inline Assistant tab"),
+            tr(is_vi, "Điều hướng", "Navigate"),
             Message::SelectTab(NavTab::Ai),
         ),
         (
-            "Mở tab Chuyển mã & Hồ sơ",
-            "Điều hướng",
+            tr(
+                is_vi,
+                "Mở tab Chuyển mã & Hồ sơ",
+                "Open Convert & Profiles sub-tab",
+            ),
+            tr(is_vi, "Điều hướng", "Navigate"),
             Message::SelectSystemSubTab(SystemSubTab::ConvertProfiles),
         ),
         (
-            "Kiểm tra cập nhật MinKey",
-            "Cập nhật",
+            tr(is_vi, "Kiểm tra cập nhật MinKey", "Check for MinKey updates"),
+            tr(is_vi, "Cập nhật", "Update"),
             Message::CheckUpdatesNow(true),
         ),
         (
-            "Thoát hẳn MinKey",
-            "Hệ thống",
+            tr(is_vi, "Thoát hẳn MinKey", "Quit MinKey completely"),
+            tr(is_vi, "Hệ thống", "System"),
             Message::QuitApp,
         ),
     ];
@@ -131,7 +184,8 @@ pub fn filtered_palette_commands(query: &str) -> Vec<(&'static str, &'static str
    ============================================================================ */
 
 pub fn command_palette_modal<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
-    let commands = filtered_palette_commands(&app.command_query);
+    let is_vi = app.ui_is_vi();
+    let commands = filtered_palette_commands(&app.command_query, is_vi);
     let selected_idx = if commands.is_empty() {
         0
     } else {
@@ -197,9 +251,13 @@ pub fn command_palette_modal<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Elemen
     if commands.is_empty() {
         items_col = items_col.push(
             container(
-                text("Không tìm thấy lệnh phù hợp.")
-                    .size(12.0)
-                    .color(p.text_muted),
+                text(tr(
+                    is_vi,
+                    "Không tìm thấy lệnh phù hợp.",
+                    "No matching commands found.",
+                ))
+                .size(12.0)
+                .color(p.text_muted),
             )
             .width(Length::Fill)
             .padding(16)
@@ -211,14 +269,21 @@ pub fn command_palette_modal<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Elemen
         column![
             row![
                 icon(IconKind::Search, 15.0, p.accent_text),
-                text_input("Gõ lệnh nhanh (↑↓ chọn, Enter chạy, Esc đóng)...", &app.command_query)
-                    .id(iced::widget::Id::new(COMMAND_PALETTE_INPUT_ID))
-                    .on_input(Message::CommandQueryChanged)
-                    .on_submit(Message::CommandPaletteConfirm)
-                    .size(13.0)
-                    .padding(Padding::from([7, 10]))
-                    .width(Length::Fill)
-                    .style(text_input_style(p, 8.0)),
+                text_input(
+                    tr(
+                        is_vi,
+                        "Gõ lệnh nhanh (↑↓ chọn, Enter chạy, Esc đóng)...",
+                        "Type a command (↑↓ select, Enter run, Esc close)...",
+                    ),
+                    &app.command_query,
+                )
+                .id(iced::widget::Id::new(COMMAND_PALETTE_INPUT_ID))
+                .on_input(Message::CommandQueryChanged)
+                .on_submit(Message::CommandPaletteConfirm)
+                .size(13.0)
+                .padding(Padding::from([7, 10]))
+                .width(Length::Fill)
+                .style(text_input_style(p, 8.0)),
                 button(text("Esc").size(11.0))
                     .padding(Padding::from([5, 8]))
                     .on_press(Message::CloseOverlays)
@@ -255,6 +320,7 @@ pub fn command_palette_modal<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Elemen
    ============================================================================ */
 
 pub fn update_modal<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
+    let is_vi = app.ui_is_vi();
     let Some(info) = &app.available_update else {
         return space::horizontal().into();
     };
@@ -262,10 +328,14 @@ pub fn update_modal<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Mes
     let mut content = column![
         row![
             icon(IconKind::Update, 18.0, p.ok),
-            text(format!("Có bản cập nhật mới MinKey v{}", info.latest_version))
-                .size(15.0)
-                .font(bold_font())
-                .color(p.text_primary),
+            text(format!(
+                "{} v{}",
+                tr(is_vi, "Có bản cập nhật mới MinKey", "MinKey update available"),
+                info.latest_version
+            ))
+            .size(15.0)
+            .font(bold_font())
+            .color(p.text_primary),
             space::horizontal(),
             status_pill(
                 p,
@@ -280,8 +350,11 @@ pub fn update_modal<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Mes
         .spacing(8)
         .align_y(Alignment::Center),
         text(format!(
-            "Phiên bản hiện tại: v{}  →  Mới: v{}",
-            info.current_version, info.latest_version
+            "{}: v{}  →  {}: v{}",
+            tr(is_vi, "Phiên bản hiện tại", "Current"),
+            info.current_version,
+            tr(is_vi, "Mới", "Latest"),
+            info.latest_version
         ))
         .size(12.0)
         .color(p.text_secondary),
@@ -307,13 +380,21 @@ pub fn update_modal<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Mes
             if let Some(total) = prog.total_bytes {
                 let dl_mb = prog.downloaded_bytes as f64 / (1024.0 * 1024.0);
                 let tot_mb = total as f64 / (1024.0 * 1024.0);
-                format!("Đang tải: {dl_mb:.1} / {tot_mb:.1} MB ({pct:.0}%)")
+                format!(
+                    "{}: {dl_mb:.1} / {tot_mb:.1} MB ({pct:.0}%)",
+                    tr(is_vi, "Đang tải", "Downloading")
+                )
             } else {
                 let dl_mb = prog.downloaded_bytes as f64 / (1024.0 * 1024.0);
                 if dl_mb > 0.05 {
-                    format!("Đang tải: {dl_mb:.1} MB...")
+                    format!("{}: {dl_mb:.1} MB...", tr(is_vi, "Đang tải", "Downloading"))
                 } else {
-                    "Đang xử lý gói cập nhật...".to_string()
+                    tr(
+                        is_vi,
+                        "Đang xử lý gói cập nhật...",
+                        "Processing update package...",
+                    )
+                    .to_string()
                 }
             }
         });
@@ -383,10 +464,18 @@ pub fn update_modal<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Mes
                     .size(11.5)
                     .color(p.err)
                     .width(Length::Fill),
-                button(text("Tải thủ công trên GitHub").size(11.0).font(semibold_font()))
-                    .padding(Padding::from([5, 9]))
-                    .on_press(Message::OpenExternalUrl(GITHUB_RELEASES_URL.to_string()))
-                    .style(secondary_button_style(p, 7.0)),
+                button(
+                    text(tr(
+                        is_vi,
+                        "Tải thủ công trên GitHub",
+                        "Download manually on GitHub",
+                    ))
+                    .size(11.0)
+                    .font(semibold_font()),
+                )
+                .padding(Padding::from([5, 9]))
+                .on_press(Message::OpenExternalUrl(GITHUB_RELEASES_URL.to_string()))
+                .style(secondary_button_style(p, 7.0)),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -395,20 +484,20 @@ pub fn update_modal<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Mes
 
     content = content.push(
         row![
-            button(text("Bỏ qua bản này").size(11.5))
+            button(text(tr(is_vi, "Bỏ qua bản này", "Skip this version")).size(11.5))
                 .padding(Padding::from([7, 11]))
                 .on_press_maybe((!app.update_installing).then_some(Message::SkipUpdateVersion))
                 .style(ghost_button_style(p, 8.0)),
             space::horizontal(),
-            button(text("Để sau").size(12.0))
+            button(text(tr(is_vi, "Để sau", "Later")).size(12.0))
                 .padding(Padding::from([7, 12]))
                 .on_press_maybe((!app.update_installing).then_some(Message::CloseOverlays))
                 .style(secondary_button_style(p, 8.0)),
             button(
                 text(if app.update_installing {
-                    "Đang cập nhật..."
+                    tr(is_vi, "Đang cập nhật...", "Updating...")
                 } else {
-                    "Cập nhật ngay"
+                    tr(is_vi, "Cập nhật ngay", "Update Now")
                 })
                 .size(12.0)
                 .font(semibold_font()),

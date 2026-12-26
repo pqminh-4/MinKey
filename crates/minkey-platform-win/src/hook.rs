@@ -96,6 +96,7 @@ static ALT_SHIFT_ARMED: AtomicBool = AtomicBool::new(false);
 static ALT_Z_HELD: AtomicBool = AtomicBool::new(false);
 static AI_HOTKEY_HELD: AtomicBool = AtomicBool::new(false);
 static QUICK_CONVERT_HELD: AtomicBool = AtomicBool::new(false);
+static VI_CUSTOM_HOTKEY_HELD: AtomicBool = AtomicBool::new(false);
 static SWALLOWED_HOTKEY_VK: AtomicU32 = AtomicU32::new(0);
 
 thread_local! {
@@ -1094,6 +1095,7 @@ unsafe extern "system" fn keyboard_hook_proc(
             SWALLOWED_HOTKEY_VK.store(0, Ordering::Relaxed);
             AI_HOTKEY_HELD.store(false, Ordering::Relaxed);
             QUICK_CONVERT_HELD.store(false, Ordering::Relaxed);
+            VI_CUSTOM_HOTKEY_HELD.store(false, Ordering::Relaxed);
             return LRESULT(1);
         }
     }
@@ -1189,6 +1191,20 @@ unsafe extern "system" fn keyboard_hook_proc(
         SWALLOWED_HOTKEY_VK.store(vk, Ordering::Relaxed);
         if !ALT_Z_HELD.swap(true, Ordering::Relaxed) {
             unsafe { send_menu_mask_key() };
+            let next_vi = state.toggle_vietnamese_mode();
+            play_switch_sound_async(&state, next_vi);
+        }
+        return LRESULT(1);
+    }
+
+    // User-recorded custom VI/EN toggle shortcut (`Interactive Hotkey Recorder`)
+    let vi_custom_hk = state.vi_toggle_custom_hotkey();
+    if vi_custom_hk.matches(vk, mods) {
+        SWALLOWED_HOTKEY_VK.store(vk, Ordering::Relaxed);
+        if !VI_CUSTOM_HOTKEY_HELD.swap(true, Ordering::Relaxed) {
+            if mods.alt {
+                unsafe { send_menu_mask_key() };
+            }
             let next_vi = state.toggle_vietnamese_mode();
             play_switch_sound_async(&state, next_vi);
         }

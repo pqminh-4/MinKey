@@ -387,7 +387,7 @@ impl PaletteTokens {
         tokens
     }
 
-    pub fn iced_theme(self) -> Theme {
+    pub fn iced_theme(self, transparent_surface: bool) -> Theme {
         Theme::custom(
             if self.is_dark {
                 "MinKey Graphite Dark".to_string()
@@ -395,7 +395,11 @@ impl PaletteTokens {
                 "MinKey Porcelain Light".to_string()
             },
             iced::theme::Palette {
-                background: self.bg_window,
+                background: if transparent_surface && !self.is_lite {
+                    Color::TRANSPARENT
+                } else {
+                    self.bg_window
+                },
                 text: self.text_primary,
                 primary: self.accent,
                 success: self.ok,
@@ -403,6 +407,18 @@ impl PaletteTokens {
                 danger: self.err,
             },
         )
+    }
+
+    /// Window surface fill for floating popups (AI Bar): translucent when DirectComposition glass is active.
+    pub fn floating_window_bg(self, glass_active: bool) -> Color {
+        if self.is_lite || !glass_active {
+            return self.bg_window;
+        }
+        if self.is_dark {
+            rgba8(18, 20, 26, 0.84)
+        } else {
+            rgba8(245, 246, 249, 0.86)
+        }
     }
 
     pub fn card_shadow(self) -> Shadow {
@@ -986,7 +1002,7 @@ mod tests {
                     );
 
                     // Verify colored_toggler_style maintains WCAG AA knob contrast and never jumps hue on hover
-                    let theme = p.iced_theme();
+                    let theme = p.iced_theme(false);
                     for feat in [p.feat_cyan, p.feat_violet, p.feat_emerald, p.feat_amber, p.accent]
                     {
                         let style_fn = colored_toggler_style(p, feat);

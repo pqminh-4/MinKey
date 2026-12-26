@@ -21,7 +21,10 @@ pub use app_watcher::{
     is_focus_role_input_context_shift, is_non_game_productivity_app, query_caret_or_cursor_point,
     query_foreground_app, recheck_foreground_app,
 };
-pub use dwm_window::{set_window_position_physical, style_native_frameless_window};
+pub use dwm_window::{
+    BackdropStatus, apply_native_glass_backdrop, set_window_position_physical,
+    style_native_frameless_window,
+};
 pub use clipboard::{
     ClipboardCacheRunner, clear_clipboard, clipboard_sequence_number,
     has_irreplaceable_clipboard_content, has_non_text_clipboard_content,
@@ -47,11 +50,12 @@ pub use startup::{
     AutoStartStatus, build_scheduled_task_xml, can_use_elevated_auto_start,
     current_windows_user_sid, disable_windows_restart_manager, is_auto_start_enabled,
     is_exe_in_admin_protected_dir, is_running_as_admin, migrate_run_registry_if_pointing_to,
-    open_url_unelevated, parse_run_registry_value, query_auto_start_status, quote_windows_arg,
-    reconcile_auto_start_silent, request_relaunch_as_admin, request_relaunch_as_admin_with_args,
-    set_auto_start_configured, set_auto_start_enabled, spawn_unelevated_command_captured,
-    spawn_unelevated_process, system32_binary, task_name_for_sid, try_handle_autostart_helper_cli,
-    update_run_registry_minimized_only,
+    open_url_unelevated, parse_run_registry_value, query_auto_start_status,
+    query_explorer_user_profile_dir, quote_windows_arg, reconcile_auto_start_silent,
+    request_relaunch_as_admin, request_relaunch_as_admin_with_args, set_auto_start_configured,
+    set_auto_start_enabled, spawn_unelevated_command_captured,
+    spawn_unelevated_command_captured_cancellable, spawn_unelevated_process, system32_binary,
+    task_name_for_sid, try_handle_autostart_helper_cli, update_run_registry_minimized_only,
 };
 pub use state::{
     CustomHotkey, InputWindowContext, PerAppOverride, PlatformEvent, PlatformSettings,

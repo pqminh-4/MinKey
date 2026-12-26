@@ -104,6 +104,9 @@ fn main() {
             PlatformEvent::SystemThemeChanged { is_light } => {
                 println!("  🎨 Giao diện Windows đổi sang: {}", if is_light { "Light" } else { "Dark" });
             }
+            PlatformEvent::UiLanguageChanged { is_vi } => {
+                println!("  🌐 Ngôn ngữ UI: {}", if is_vi { "VI" } else { "EN" });
+            }
             PlatformEvent::TrayQuickAction(action) => {
                 println!("  🧰 Tác vụ nhanh từ Tray: {action:?}");
             }

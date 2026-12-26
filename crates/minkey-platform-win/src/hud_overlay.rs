@@ -48,12 +48,25 @@ pub struct RenderedHudFrame {
     pub pixels: Vec<u32>,
 }
 
-#[derive(Hash, PartialEq, Eq, Clone, Copy, Debug, Default)]
+#[derive(Hash, PartialEq, Eq, Clone, Copy, Debug)]
 pub struct HudVisualStyle {
     pub light_theme: bool,
     /// `0=sapphire, 1=indigo, 2=emerald, 3=amber, 4=rose`
     pub accent_id: u8,
     pub lite_mode: bool,
+    /// `true` = Vietnamese labels, `false` = English labels.
+    pub is_vi: bool,
+}
+
+impl Default for HudVisualStyle {
+    fn default() -> Self {
+        Self {
+            light_theme: false,
+            accent_id: 0,
+            lite_mode: false,
+            is_vi: true,
+        }
+    }
 }
 
 #[derive(Hash, PartialEq, Eq, Clone, Copy)]
@@ -433,6 +446,7 @@ unsafe fn present_animated_frame(hwnd: HWND, master_alpha: u8, y_offset_96dpi: i
         let cfg = c.state.engine_config();
         let (x, y) = unpack_xy(c.target_xy.load(Ordering::Relaxed));
         let (lite_mode, light_theme, accent_id) = c.state.hud_visual_prefs();
+        let is_vi = c.state.is_ui_vi();
         Some((
             cfg.vietnamese_enabled,
             cfg.input_method,
@@ -442,6 +456,7 @@ unsafe fn present_animated_frame(hwnd: HWND, master_alpha: u8, y_offset_96dpi: i
                 light_theme,
                 accent_id,
                 lite_mode,
+                is_vi,
             },
         ))
     }) else {
@@ -701,7 +716,8 @@ pub fn render_hud_styled(
     let sh = h * ss;
     let s = scale * (ss as f32);
 
-    let (primary_mask, sub_mask) = unsafe { rasterize_truetype_masks(sw, sh, s, vi, method) };
+    let (primary_mask, sub_mask) =
+        unsafe { rasterize_truetype_masks(sw, sh, s, vi, method, style.is_vi) };
 
     let mut pixels = vec![0u32; w * h];
 
@@ -935,6 +951,7 @@ unsafe fn rasterize_truetype_masks(
     s: f32,
     vi: bool,
     method: InputMethod,
+    ui_is_vi: bool,
 ) -> (Vec<u8>, Vec<u8>) {
     let primary_mask = unsafe {
         render_single_mask_pass(sw, sh, |hdc| {
@@ -965,9 +982,13 @@ unsafe fn rasterize_truetype_masks(
                     | DT_NOPREFIX,
             );
 
-            // 2. Title (`Tiếng Việt` or `English`)
+            // 2. Title (`Tiếng Việt` / `Vietnamese` or `English`)
             let _ = SelectObject(hdc, font_title);
-            let title = if vi { "Tiếng Việt" } else { "English" };
+            let title = if vi {
+                if ui_is_vi { "Tiếng Việt" } else { "Vietnamese" }
+            } else {
+                "English"
+            };
             let mut title_w: Vec<u16> = title.encode_utf16().collect();
             let mut rc_title = RECT {
                 left: (58.5 * s).round() as i32,
@@ -995,14 +1016,22 @@ unsafe fn rasterize_truetype_masks(
             let card_cy = ((BASE_HUD_H as f32) * 0.5 - 2.0) * s;
 
             let sub_label = if !vi {
-                "Tạm tắt dấu"
-            } else {
+                if ui_is_vi { "Tạm tắt dấu" } else { "IME Paused" }
+            } else if ui_is_vi {
                 match method {
                     InputMethod::Telex => "Kiểu gõ Telex",
                     InputMethod::SimpleTelex => "Simple Telex",
                     InputMethod::Vni => "Kiểu gõ VNI",
                     InputMethod::Viqr => "Kiểu gõ VIQR",
                     InputMethod::Custom => "Kiểu gõ Custom",
+                }
+            } else {
+                match method {
+                    InputMethod::Telex => "Telex Mode",
+                    InputMethod::SimpleTelex => "Simple Telex",
+                    InputMethod::Vni => "VNI Mode",
+                    InputMethod::Viqr => "VIQR Mode",
+                    InputMethod::Custom => "Custom Keymap",
                 }
             };
             let mut sub_w: Vec<u16> = sub_label.encode_utf16().collect();

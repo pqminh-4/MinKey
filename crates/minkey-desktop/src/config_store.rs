@@ -184,6 +184,17 @@ fn default_performance_mode() -> String {
     "auto".to_string()
 }
 
+fn default_ui_language() -> String {
+    "vi".to_string()
+}
+
+pub fn normalize_ui_language(lang: &str) -> String {
+    match lang.trim().to_ascii_lowercase().as_str() {
+        "en" | "en-us" | "english" => "en".to_string(),
+        _ => "vi".to_string(),
+    }
+}
+
 pub fn normalize_ui_theme(theme: &str) -> String {
     match theme.trim().to_ascii_lowercase().as_str() {
         "light" => "light".to_string(),
@@ -225,6 +236,9 @@ pub struct PersistentStore {
     pub eco_ram_mode: bool,
     /// UI theme (`"dark"` | `"light"` | `"system"`).
     pub ui_theme: String,
+    /// UI language (`"vi"` | `"en"`).
+    #[serde(default = "default_ui_language")]
+    pub ui_language: String,
     /// UI accent palette (`"sapphire"` | `"indigo"` | `"emerald"` | `"amber"` | `"rose"`).
     #[serde(default = "default_ui_accent")]
     pub ui_accent: String,
@@ -286,6 +300,7 @@ impl Default for PersistentStore {
             active_profile_id: "default".to_string(),
             eco_ram_mode: false,
             ui_theme: "dark".to_string(),
+            ui_language: default_ui_language(),
             ui_accent: default_ui_accent(),
             performance_mode: default_performance_mode(),
             start_minimized_to_tray: true,
@@ -398,6 +413,7 @@ impl PersistentStore {
             self.active_profile_id = self.profiles[0].id.clone();
         }
         self.ui_theme = normalize_ui_theme(&self.ui_theme);
+        self.ui_language = normalize_ui_language(&self.ui_language);
         self.ui_accent = normalize_ui_accent(&self.ui_accent);
         self.performance_mode = normalize_performance_mode(&self.performance_mode);
         // Migrate legacy v0.4.x `eco_ram_mode: true` -> `performance_mode = "lite"` (`BUG-26`)
