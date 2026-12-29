@@ -96,3 +96,26 @@ pub fn delete_api_key(provider: &str) -> Result<(), CredentialError> {
         Err(e) => Err(CredentialError::Keyring(e.to_string())),
     }
 }
+
+/// Removes all MinKey API keys (`gemini`, `openai`, `ollama`) directly via Windows Credential Manager
+/// (`CredDeleteW`) — 100% OS-language independent (never parses localized `cmdkey` output, `P1-05`).
+pub fn purge_all_api_keys() -> Result<usize, CredentialError> {
+    let mut removed = 0usize;
+    let mut last_err = None;
+    for provider in ["gemini", "openai", "ollama"] {
+        let had = has_api_key(provider);
+        match delete_api_key(provider) {
+            Ok(()) => {
+                if had {
+                    removed += 1;
+                }
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if let Some(err) = last_err {
+        Err(err)
+    } else {
+        Ok(removed)
+    }
+}

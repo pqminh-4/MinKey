@@ -2,6 +2,28 @@
 
 Tất cả các thay đổi đáng chú ý của **MinKey** được ghi nhận tại đây. Pipeline phát hành CI tự động trích xuất mục phiên bản tương ứng (`## vX.Y.Z`) để tạo Release Notes và `latest.json`.
 
+## v1.0.0
+
+- **Đóng gói NSIS 64-bit, Khởi chạy & An toàn Đồ hoạ (`P0`)**:
+  - Biên dịch bộ cài NSIS chuẩn `/INPUTCHARSET UTF8` kèm bước kiểm định tự động PE `ProductName` & Registry `DisplayName` trong CI (khắc phục hoàn toàn lỗi mã hoá tiếng Việt Mojibake).
+  - Tự dò DX12 phần cứng (`has_hardware_dx12_adapter`) trước khi tạo cửa sổ, đồng bộ cờ `WS_EX_NOREDIRECTIONBITMAP` và `DxgiFromVisual` / `DxgiFromHwnd` để loại bỏ hoàn toàn nguy cơ cửa sổ đen/tàng hình trên máy ảo, GPU cũ hoặc phiên RDP.
+  - Cô lập hoàn toàn thao tác từ **System Tray** trên cấu hình nền (`base_engine_config`), ngăn rò rỉ `Per-App Override` (như TCVN3/VNI của từng ứng dụng) ghi đè lên hồ sơ mặc định toàn cục.
+- **Tính năng IME Cốt lõi & Trải nghiệm Quốc tế (`P1`)**:
+  - **Tách phím số Numpad khỏi phím bỏ dấu VNI**: gõ `ma` + Numpad `1` cho ra `ma1` chuẩn UniKey/EVKey.
+  - **Hỗ trợ bàn phím vật lý non-US** (`AZERTY`, `QWERTZ`, `UK`, `JIS`, `ISO` gồm cả `VK_OEM_102`) thông qua `ToUnicodeEx(..., 0x04)` read-only mà vẫn giữ fast-path 0 độ trễ cho US-QWERTY (`0x0409`).
+  - **Chuyển mã nhanh Clipboard giữ nguyên định dạng Rich Text (`RTF`)**: giữ nguyên in đậm/nghiêng/màu/bảng từ Word, Outlook, Excel và tự ánh xạ tên font hệ cũ (`.VnTime`, `.VnArial`, `VNI-Times`…) sang `Times New Roman` / `Arial` khi chuyển sang Unicode.
+  - **Hoàn thiện đa ngôn ngữ Việt / Anh (VI / EN) 100%** trên toàn bộ `minkey-ai`, `minkey-platform-win`, `updater`, `diagnostics`, `config_store`, hộp thoại chọn tệp và thông báo Toast.
+  - **Đóng êm khi nâng cấp/gỡ cài đặt & tắt máy Windows**: xử lý `WM_CLOSE`, `WM_QUERYENDSESSION`, `WM_ENDSESSION` giúp lưu thống kê/cấu hình sạch sẽ trước khi thoát thay vì bị `taskkill /F /T`.
+  - **Hoàn thiện bộ ghi phím tắt, Gõ tắt & Thống kê**: chặn gán `Shift` đơn lẻ + chữ/số/Space, tạm ngưng global hotkey khi đang ghi, reset trạng thái ghi khi ẩn Dashboard, tự nạp lại cache Clipboard khi mới tạo gõ tắt `{{clipboard}}`, và đo chính xác `TypingStats` (gồm cả Smart English Restore giữa từ, `Esc` restore và gõ tắt ngắn).
+- **Bảo mật, Quyền riêng tư & Gỡ cài đặt sạch**:
+  - Gỡ cài đặt gọi `minkey-app.exe --purge-user-data` (dùng trực tiếp Win32 Credential Manager `CredDeleteW` độc lập ngôn ngữ Windows và hỗ trợ Over-the-Shoulder UAC), đồng thời hạ quyền Standard User khi OTA `--relaunch` nếu tắt `auto_elevate_admin` và dùng thư mục tạm của phiên Explorer cho AI CLI.
+  - `ChatGPT Web` mặc định mở URL sạch `https://chatgpt.com` (dán qua Clipboard, tránh lưu nội dung nhạy cảm vào lịch sử trình duyệt / log mạng; tuỳ chọn `?q=` opt-in có thể bật trong tab AI).
+  - Bảo toàn tệp cấu hình cục bộ khi tắt chế độ Portable (luôn lưu sang `%APPDATA%` thành công trước khi xoá tệp local) và tự sao chép kết quả AI dự phòng vào Clipboard kèm thông báo nếu UIPI chặn chèn tự động.
+- **Đánh bóng UX/UI, Hiệu năng & Tối ưu Binary (`P2–P3`)**:
+  - Đạt chuẩn **WCAG 2.1 AA / SC 1.4.11** cho cả Dark & Light mode (Toggler OFF nổi rõ `≥ 3.0:1` + viền `1px`, `Dark text_muted` trên `pill_active ≥ 4.5:1`, knob trắng đồng nhất trên Dark Mode).
+  - Căn đều chiều cao thẻ trên cùng hàng ngang, tách footer nút hành động AI Command Bar (cắt ngắn tên model dài + tooltip), tách dòng thống kê Live Typing Sandbox, nâng `min_size` ngang Dashboard lên `880px`, thêm `Tab`/`Shift+Tab`, tìm kiếm tiếng Việt không dấu `matches_vi_query`, đồng bộ Aero Snap + nhấp đúp tiêu đề, nút mở rộng `Ghi đè ▾` cho app gần đây, chèn biến gõ tắt đúng vị trí con trỏ và validate từ tắt.
+  - Gom AI Streaming 30 FPS không rớt token & cuộn mượt không dựng lại `text_editor` O(N²); truyền thẳng RGBA cho icon ứng dụng; tối ưu `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`) và gỡ 4 font nhúng thừa giảm `2,51 MB` kích thước thực thi (`22,70 MiB`, bộ cài NSIS chỉ `6,72 MiB`).
+
 ## v0.9.0
 
 - **Thiết kế giao diện mới *Crafted Studio* (*macOS Sequoia / Arc Tactile Craft*) & Nhận diện `MinLogo v2.0`**:

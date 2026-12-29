@@ -799,3 +799,41 @@ fn test_custom_vi_hotkey_conflicts_and_bilingual_state() {
             .any(|e| matches!(e, PlatformEvent::UiLanguageChanged { is_vi: false }))
     );
 }
+
+#[test]
+fn test_numpad_decoupled_from_vni_and_vk_labels_complete() {
+    use minkey_platform_win::vk_mapper::{
+        MappedKey, ModifierSnapshot, is_us_qwerty_layout, map_virtual_key, vk_to_label,
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::HKL;
+
+    // 1. Numpad digits MUST return `NavigationOrReset` even with NumLock on so `ma` + Numpad 1 -> `ma1` (`P1-03`)
+    let numlock = ModifierSnapshot {
+        num_lock: true,
+        ..Default::default()
+    };
+    for vk in 0x60..=0x69 {
+        assert_eq!(map_virtual_key(vk, numlock), MappedKey::NavigationOrReset);
+    }
+
+    // 2. US-QWERTY HKL fast-path detection (`P1-07`)
+    assert!(is_us_qwerty_layout(HKL(0x0409_0409_isize as *mut _)));
+    assert!(is_us_qwerty_layout(HKL(0x0409_042A_isize as *mut _))); // Vietnamese display + US physical
+    assert!(!is_us_qwerty_layout(HKL(0x040C_040C_isize as *mut _))); // French AZERTY
+    assert!(!is_us_qwerty_layout(HKL(0x0407_0407_isize as *mut _))); // German QWERTZ
+
+    // 3. All recordable VKs have friendly labels, never raw `VK_XX` (`P2-07`)
+    for (vk, expected) in [
+        (0x21, "PageUp"),
+        (0x22, "PageDown"),
+        (0x23, "End"),
+        (0x24, "Home"),
+        (0x2D, "Insert"),
+        (0x2E, "Delete"),
+        (0x60, "Num0"),
+        (0x61, "Num1"),
+        (0x69, "Num9"),
+    ] {
+        assert_eq!(vk_to_label(vk), expected);
+    }
+}

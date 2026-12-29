@@ -13,34 +13,42 @@ use windows::core::PCWSTR;
 
 const MAX_ICON_CACHE_ENTRIES: usize = 128;
 
-static ICON_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+type CachedRgbaIcon = (u32, u32, Vec<u8>);
+static ICON_RGBA_CACHE: OnceLock<Mutex<HashMap<String, CachedRgbaIcon>>> = OnceLock::new();
 
-/// Extracts the real 32x32 ARGB icon of an executable path (`exe_path`) on Windows
+/// Extracts the real 32x32 RGBA icon of an executable path (`exe_path`) on Windows
 /// (properly scaled on 125%–200% High-DPI displays via `DrawIconEx` and COM-safe)
-/// and returns a cached `data:image/png;base64,...` data URI for display in the UI.
-pub fn get_app_icon_data_url(exe_path: &str) -> Option<String> {
+/// and caches raw `(width, height, rgba_bytes)` directly for native Iced rendering (`P3-03`).
+pub fn get_app_icon_rgba(exe_path: &str) -> Option<(u32, u32, Vec<u8>)> {
     if exe_path.is_empty() {
         return None;
     }
-    let cache = ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = ICON_RGBA_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
         && let Some(cached) = guard.get(exe_path)
     {
         return Some(cached.clone());
     }
 
-    let extracted = unsafe { extract_exe_icon_png_data_url(exe_path) };
+    let extracted = unsafe { extract_exe_icon_rgba(exe_path) };
 
     // Only cache successful extractions so transient I/O / AV lock failures can recover cleanly!
-    if let Some(ref uri) = extracted
+    if let Some(ref icon) = extracted
         && let Ok(mut guard) = cache.lock()
     {
         if guard.len() >= MAX_ICON_CACHE_ENTRIES {
             guard.clear();
         }
-        guard.insert(exe_path.to_string(), uri.clone());
+        guard.insert(exe_path.to_string(), icon.clone());
     }
     extracted
+}
+
+/// Compatibility wrapper returning `data:image/png;base64,...` encoded from [`get_app_icon_rgba`].
+pub fn get_app_icon_data_url(exe_path: &str) -> Option<String> {
+    let (w, h, rgba) = get_app_icon_rgba(exe_path)?;
+    let png_bytes = encode_uncompressed_png(w, h, &rgba);
+    Some(format!("data:image/png;base64,{}", base64_encode(&png_bytes)))
 }
 
 struct ScopedComInit(bool);
@@ -60,7 +68,7 @@ impl Drop for ScopedComInit {
     }
 }
 
-unsafe fn extract_exe_icon_png_data_url(exe_path: &str) -> Option<String> {
+unsafe fn extract_exe_icon_rgba(exe_path: &str) -> Option<(u32, u32, Vec<u8>)> {
     // MSDN requires COM initialization before calling `SHGetFileInfoW`
     let _com = ScopedComInit::enter();
 
@@ -214,8 +222,7 @@ unsafe fn extract_exe_icon_png_data_url(exe_path: &str) -> Option<String> {
     }
 
     let rgba = rgba_opt?;
-    let png_bytes = encode_uncompressed_png(W as u32, H as u32, &rgba);
-    Some(format!("data:image/png;base64,{}", base64_encode(&png_bytes)))
+    Some((W as u32, H as u32, rgba))
 }
 
 /// Minimal zero-dependency valid PNG encoder (uncompressed store block + Adler32 + CRC32) for 32x32 RGBA icons (~4.1 KB).

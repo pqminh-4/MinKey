@@ -7,7 +7,7 @@ use minkey_core::InputMethod;
 use crate::app::{
     COMMAND_PALETTE_INPUT_ID, Message, MinKeyApp, NavTab, SystemSubTab, ToastTone,
 };
-use crate::i18n::tr;
+use crate::i18n::{matches_vi_query, tr};
 use crate::icons::{IconKind, icon};
 use crate::theme::{
     PaletteTokens, ghost_button_style, primary_button_style, recessed_container_style,
@@ -24,7 +24,6 @@ pub fn filtered_palette_commands(
     query: &str,
     is_vi: bool,
 ) -> Vec<(&'static str, &'static str, Message)> {
-    let q = query.trim().to_ascii_lowercase();
     let all_commands: Vec<(&'static str, &'static str, Message)> = vec![
         (
             tr(
@@ -167,15 +166,14 @@ pub fn filtered_palette_commands(
         ),
     ];
 
+    let q = query.trim();
     if q.is_empty() {
         return all_commands;
     }
 
     all_commands
         .into_iter()
-        .filter(|(title, tag, _)| {
-            title.to_ascii_lowercase().contains(&q) || tag.to_ascii_lowercase().contains(&q)
-        })
+        .filter(|(title, tag, _)| matches_vi_query(title, q) || matches_vi_query(tag, q))
         .collect()
 }
 

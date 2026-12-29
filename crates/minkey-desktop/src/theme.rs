@@ -279,14 +279,14 @@ impl PaletteTokens {
                 bg_pill_active_top: rgba8(45, 49, 62, 0.94),
                 bg_elevated: rgba8(35, 38, 48, 0.94),
                 bg_overlay: rgba8(28, 31, 39, 0.96),
-                border_glass_bright: rgba8(255, 255, 255, 0.16),
-                border_subtle: rgba8(255, 255, 255, 0.085),
-                border_default: rgba8(255, 255, 255, 0.13),
-                border_strong: rgba8(255, 255, 255, 0.21),
+                border_glass_bright: rgba8(255, 255, 255, 0.18),
+                border_subtle: rgba8(255, 255, 255, 0.11),
+                border_default: rgba8(255, 255, 255, 0.17),
+                border_strong: rgba8(255, 255, 255, 0.28),
                 dwm_border_rgb: (46, 50, 62),
                 text_primary: rgb8(244, 246, 250),
                 text_secondary: rgb8(180, 186, 198),
-                text_muted: rgb8(142, 149, 164),
+                text_muted: rgb8(154, 161, 176), // >= 4.9:1 on pill_active (WCAG AA — `P2-03`)
                 text_on_accent,
                 accent,
                 accent_hover,
@@ -295,10 +295,10 @@ impl PaletteTokens {
                 accent_soft,
                 accent_border,
                 accent_text,
-                // macOS System Settings semantic muted tones
-                feat_cyan: rgb8(96, 150, 248),    // Cobalt Sapphire
-                feat_violet: rgb8(123, 140, 222), // Soft Periwinkle Indigo (#7B8CDE)
-                feat_emerald: rgb8(45, 212, 191), // Sequoia Teal
+                // macOS System Settings semantic tones tuned so white toggle knobs stay >= 4.5:1 (`P3-04`)
+                feat_cyan: rgb8(59, 110, 232),    // Cobalt Sapphire (#3B6EE8)
+                feat_violet: rgb8(105, 92, 224),  // Studio Indigo (#695CE0)
+                feat_emerald: rgb8(15, 130, 118), // Sequoia Teal (#0F8276)
                 feat_amber: rgb8(251, 191, 36),   // Warm Amber
                 ok: rgb8(52, 211, 153),
                 ok_bg: rgba8(16, 185, 129, 0.14),
@@ -309,8 +309,8 @@ impl PaletteTokens {
                 err: rgb8(248, 113, 113),
                 err_bg: rgba8(239, 68, 68, 0.14),
                 err_border: rgba8(248, 113, 113, 0.30),
-                toggle_off_bg: rgb8(52, 56, 67),
-                toggle_off_knob: rgb8(220, 224, 232),
+                toggle_off_bg: rgb8(100, 108, 126), // >= 3.05:1 vs card & >= 5.2:1 vs knob (`P2-03`)
+                toggle_off_knob: Color::WHITE,
             }
         } else {
             // macOS Sequoia / Arc Warm Porcelain Light (#F5F6F9, 84-89% airy frosted cards)
@@ -330,9 +330,9 @@ impl PaletteTokens {
                 bg_elevated: rgba8(255, 255, 255, 0.95),
                 bg_overlay: rgba8(255, 255, 255, 0.97),
                 border_glass_bright: rgba8(255, 255, 255, 0.92),
-                border_subtle: rgba8(28, 36, 56, 0.085),
-                border_default: rgba8(28, 36, 56, 0.13),
-                border_strong: rgba8(28, 36, 56, 0.21),
+                border_subtle: rgba8(28, 36, 56, 0.12),
+                border_default: rgba8(28, 36, 56, 0.19),
+                border_strong: rgba8(28, 36, 56, 0.30),
                 dwm_border_rgb: (214, 219, 230),
                 text_primary: rgb8(20, 23, 31),
                 text_secondary: rgb8(71, 78, 94),
@@ -359,7 +359,7 @@ impl PaletteTokens {
                 err: rgb8(185, 28, 28),
                 err_bg: rgba8(220, 38, 38, 0.09),
                 err_border: rgba8(220, 38, 38, 0.26),
-                toggle_off_bg: rgb8(206, 211, 222),
+                toggle_off_bg: rgb8(132, 140, 156), // >= 3.09:1 vs recessed/card & >= 3.40:1 vs white knob (`P2-03`)
                 toggle_off_knob: Color::WHITE,
             }
         };
@@ -876,8 +876,12 @@ pub fn colored_toggler_style(
         };
         toggler::Style {
             background: Background::Color(bg),
-            background_border_width: 0.0,
-            background_border_color: Color::TRANSPARENT,
+            background_border_width: if is_toggled { 0.0 } else { 1.0 },
+            background_border_color: if is_toggled {
+                Color::TRANSPARENT
+            } else {
+                p.border_strong
+            },
             foreground: Background::Color(knob),
             foreground_border_width: 0.0,
             foreground_border_color: Color::TRANSPARENT,
@@ -948,6 +952,7 @@ mod tests {
                 for p in [q, l] {
                     let card_bg = preblend_opaque(p.bg_glass_top, p.bg_window);
                     let rec_bg = preblend_opaque(p.bg_recessed, card_bg);
+                    let pill_active_bg = preblend_opaque(p.bg_pill_active_top, p.bg_window);
                     let soft_bg = preblend_opaque(p.accent_soft, card_bg);
                     let ok_bg = preblend_opaque(p.ok_bg, card_bg);
                     let warn_bg = preblend_opaque(p.warn_bg, card_bg);
@@ -969,6 +974,27 @@ mod tests {
                         contrast_ratio(p.text_muted, rec_bg) >= 4.5,
                         "text_muted on recessed failed for dark={is_dark} accent={accent:?} ({:.2})",
                         contrast_ratio(p.text_muted, rec_bg)
+                    );
+                    assert!(
+                        contrast_ratio(p.text_muted, pill_active_bg) >= 4.5,
+                        "text_muted on pill_active failed for dark={is_dark} accent={accent:?} ({:.2})",
+                        contrast_ratio(p.text_muted, pill_active_bg)
+                    );
+                    // WCAG 2.1 SC 1.4.11 non-text contrast (>= 3.0:1) for OFF togglers (`P2-03`)
+                    assert!(
+                        contrast_ratio(p.toggle_off_bg, card_bg) >= 3.0,
+                        "toggle_off_bg vs card failed for dark={is_dark} ({:.2})",
+                        contrast_ratio(p.toggle_off_bg, card_bg)
+                    );
+                    assert!(
+                        contrast_ratio(p.toggle_off_bg, rec_bg) >= 3.0,
+                        "toggle_off_bg vs recessed failed for dark={is_dark} ({:.2})",
+                        contrast_ratio(p.toggle_off_bg, rec_bg)
+                    );
+                    assert!(
+                        contrast_ratio(p.toggle_off_knob, p.toggle_off_bg) >= 3.0,
+                        "toggle_off_knob vs track failed for dark={is_dark} ({:.2})",
+                        contrast_ratio(p.toggle_off_knob, p.toggle_off_bg)
                     );
                     assert!(
                         contrast_ratio(p.text_on_accent, p.accent) >= 4.5,
@@ -1022,9 +1048,21 @@ mod tests {
                                 contrast_ratio(fg, bg)
                             );
                         }
+                        let off_st = style_fn(&theme, toggler::Status::Active { is_toggled: false });
+                        assert_eq!(off_st.background_border_width, 1.0);
                         let hovered = style_fn(&theme, toggler::Status::Hovered { is_toggled: true });
                         if let Background::Color(hbg) = hovered.background {
                             assert_eq!(hbg, hover_shift_color(feat, p.is_dark));
+                        }
+                    }
+                    // Verify Dark Mode Control-tab feature switches use consistent white knobs (`P3-04`)
+                    if is_dark {
+                        for feat in [p.feat_cyan, p.feat_violet, p.feat_emerald] {
+                            let st = colored_toggler_style(p, feat)(
+                                &theme,
+                                toggler::Status::Active { is_toggled: true },
+                            );
+                            assert_eq!(st.foreground, Background::Color(Color::WHITE));
                         }
                     }
                 }

@@ -2,12 +2,30 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use minisign_verify::{PublicKey, Signature};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use url::Url;
+
+static UPDATER_UI_IS_VI: AtomicBool = AtomicBool::new(true);
+
+/// Synchronizes updater status/error message language with the UI preference (`P1-04`).
+pub fn set_updater_ui_is_vi(is_vi: bool) {
+    UPDATER_UI_IS_VI.store(is_vi, Ordering::Relaxed);
+}
+
+#[inline]
+fn u_vi() -> bool {
+    UPDATER_UI_IS_VI.load(Ordering::Relaxed)
+}
+
+#[inline]
+fn u_tr<'a>(vi: &'a str, en: &'a str) -> &'a str {
+    if u_vi() { vi } else { en }
+}
 
 pub const GITHUB_RELEASES_URL: &str = "https://github.com/pqminh-4/MinKey/releases/latest";
 const LATEST_JSON_URL: &str =
@@ -69,17 +87,36 @@ struct ManifestPlatform {
 }
 
 pub fn validate_trusted_update_url(raw_url: &str) -> Result<Url, String> {
-    let parsed = Url::parse(raw_url)
-        .map_err(|e| format!("URL tải bản cập nhật không hợp lệ: {e}"))?;
+    let parsed = Url::parse(raw_url).map_err(|e| {
+        if u_vi() {
+            format!("URL tải bản cập nhật không hợp lệ: {e}")
+        } else {
+            format!("Invalid update download URL: {e}")
+        }
+    })?;
     if parsed.scheme() != "https" {
-        return Err("Chặn tải bản cập nhật qua giao thức không mã hoá (bắt buộc HTTPS).".to_string());
+        return Err(u_tr(
+            "Chặn tải bản cập nhật qua giao thức không mã hoá (bắt buộc HTTPS).",
+            "Blocked update download over an unencrypted scheme (HTTPS is required).",
+        )
+        .to_string());
     }
     let host = parsed
         .host_str()
-        .ok_or_else(|| "URL tải bản cập nhật thiếu tên miền.".to_string())?
+        .ok_or_else(|| {
+            u_tr(
+                "URL tải bản cập nhật thiếu tên miền.",
+                "Update download URL is missing a hostname.",
+            )
+            .to_string()
+        })?
         .to_ascii_lowercase();
     if parsed.path().contains('\\') {
-        return Err("Chặn URL tải bản cập nhật chứa ký tự đường dẫn không hợp lệ.".to_string());
+        return Err(u_tr(
+            "Chặn URL tải bản cập nhật chứa ký tự đường dẫn không hợp lệ.",
+            "Blocked update URL containing invalid path characters.",
+        )
+        .to_string());
     }
     let trusted = if host == "github.com" {
         parsed
@@ -91,10 +128,17 @@ pub fn validate_trusted_update_url(raw_url: &str) -> Result<Url, String> {
             || host == "release-assets.githubusercontent.com"
     };
     if !trusted {
-        return Err(format!(
-            "Chặn URL tải bản cập nhật từ máy chủ hoặc kho lưu trữ không tin cậy: '{host}{}'.",
-            parsed.path()
-        ));
+        return Err(if u_vi() {
+            format!(
+                "Chặn URL tải bản cập nhật từ máy chủ hoặc kho lưu trữ không tin cậy: '{host}{}'.",
+                parsed.path()
+            )
+        } else {
+            format!(
+                "Blocked update download from an untrusted host or repository: '{host}{}'.",
+                parsed.path()
+            )
+        });
     }
     Ok(parsed)
 }
@@ -149,14 +193,22 @@ pub fn extract_short_summary(release_notes: &str) -> String {
             }
         }
     }
-    heading_fallback
-        .unwrap_or_else(|| "Bản cập nhật mới đã sẵn sàng để tải và cài đặt tự động.".to_string())
+    heading_fallback.unwrap_or_else(|| {
+        u_tr(
+            "Bản cập nhật mới đã sẵn sàng để tải và cài đặt tự động.",
+            "A new update is ready to download and install automatically.",
+        )
+        .to_string()
+    })
 }
 
 fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
     let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 6 {
-            return attempt.error("Chặn chuỗi chuyển hướng quá dài khi tải bản cập nhật.");
+            return attempt.error(u_tr(
+                "Chặn chuỗi chuyển hướng quá dài khi tải bản cập nhật.",
+                "Blocked overly long redirect chain while downloading update.",
+            ));
         }
         match validate_trusted_update_url(attempt.url().as_str()) {
             Ok(_) => attempt.follow(),
@@ -169,7 +221,13 @@ fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
         .redirect(redirect_policy)
         .user_agent(format!("MinKey/{}", env!("CARGO_PKG_VERSION")))
         .build()
-        .map_err(|e| format!("Không thể khởi tạo kết nối HTTPS: {e}"))
+        .map_err(|e| {
+            if u_vi() {
+                format!("Không thể khởi tạo kết nối HTTPS: {e}")
+            } else {
+                format!("Failed to initialize HTTPS client: {e}")
+            }
+        })
 }
 
 /// Checks `latest.json` on GitHub Releases and compares semver against the running build.
@@ -178,32 +236,51 @@ pub async fn check_for_updates(
     manual: bool,
 ) -> Result<Option<UpdateInfo>, String> {
     let client = build_http_client(20)?;
-    let resp = client
-        .get(LATEST_JSON_URL)
-        .send()
-        .await
-        .map_err(|_| {
-            "Không thể kết nối tới GitHub Releases. Vui lòng kiểm tra kết nối mạng và thử lại."
-                .to_string()
-        })?;
+    let resp = client.get(LATEST_JSON_URL).send().await.map_err(|_| {
+        u_tr(
+            "Không thể kết nối tới GitHub Releases. Vui lòng kiểm tra kết nối mạng và thử lại.",
+            "Cannot reach GitHub Releases. Please check your internet connection and try again.",
+        )
+        .to_string()
+    })?;
     if !resp.status().is_success() {
-        return Err(format!(
-            "Chưa tìm thấy tệp cập nhật `latest.json` trên GitHub Releases (HTTP {}).",
-            resp.status().as_u16()
-        ));
+        return Err(if u_vi() {
+            format!(
+                "Chưa tìm thấy tệp cập nhật `latest.json` trên GitHub Releases (HTTP {}).",
+                resp.status().as_u16()
+            )
+        } else {
+            format!(
+                "Update manifest `latest.json` not found on GitHub Releases (HTTP {}).",
+                resp.status().as_u16()
+            )
+        });
     }
 
-    let manifest: LatestManifest = resp
-        .json()
-        .await
-        .map_err(|e| format!("Định dạng `latest.json` không hợp lệ: {e}"))?;
+    let manifest: LatestManifest = resp.json().await.map_err(|e| {
+        if u_vi() {
+            format!("Định dạng `latest.json` không hợp lệ: {e}")
+        } else {
+            format!("Invalid `latest.json` manifest format: {e}")
+        }
+    })?;
 
     let current_norm = normalize_version_tag(env!("CARGO_PKG_VERSION"));
     let latest_norm = normalize_version_tag(&manifest.version);
-    let current_ver = Version::parse(&current_norm)
-        .map_err(|e| format!("Phiên bản hiện tại không hợp lệ: {e}"))?;
-    let latest_ver = Version::parse(&latest_norm)
-        .map_err(|e| format!("Phiên bản phát hành mới không hợp lệ: {e}"))?;
+    let current_ver = Version::parse(&current_norm).map_err(|e| {
+        if u_vi() {
+            format!("Phiên bản hiện tại không hợp lệ: {e}")
+        } else {
+            format!("Invalid current version string: {e}")
+        }
+    })?;
+    let latest_ver = Version::parse(&latest_norm).map_err(|e| {
+        if u_vi() {
+            format!("Phiên bản phát hành mới không hợp lệ: {e}")
+        } else {
+            format!("Invalid release version string: {e}")
+        }
+    })?;
 
     if latest_ver <= current_ver {
         return Ok(None);
@@ -229,7 +306,13 @@ pub async fn check_for_updates(
             .platforms
             .get("windows-x86_64")
             .or_else(|| manifest.platforms.get("windows-x86_64-nsis"))
-            .ok_or_else(|| "Gói phát hành chưa chứa bản cài đặt Windows x64.".to_string())?;
+            .ok_or_else(|| {
+                u_tr(
+                    "Gói phát hành chưa chứa bản cài đặt Windows x64.",
+                    "Release manifest does not include a Windows x64 installer.",
+                )
+                .to_string()
+            })?;
         validate_trusted_update_url(&platform.url)?;
         (platform.url.clone(), platform.signature.clone())
     };
@@ -237,7 +320,13 @@ pub async fn check_for_updates(
     let release_notes = manifest
         .notes
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "Cải thiện hiệu năng, giao diện và độ ổn định gõ tiếng Việt.".to_string());
+        .unwrap_or_else(|| {
+            u_tr(
+                "Cải thiện hiệu năng, giao diện và độ ổn định gõ tiếng Việt.",
+                "Performance, UI, and Vietnamese typing stability improvements.",
+            )
+            .to_string()
+        });
 
     Ok(Some(UpdateInfo {
         current_version: current_norm,
@@ -266,7 +355,7 @@ where
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
     {
-        return Err("Số phiên bản cập nhật không hợp lệ.".to_string());
+        return Err(u_tr("Số phiên bản cập nhật không hợp lệ.", "Invalid update version number.").to_string());
     }
 
     validate_trusted_update_url(&info.download_url)?;
@@ -282,28 +371,55 @@ where
             downloaded_bytes: 0,
             total_bytes: None,
             percent: 0.0,
-            message: Some("Đang tải chữ ký số mật mã Ed25519...".to_string()),
+            message: Some(
+                u_tr(
+                    "Đang tải chữ ký số mật mã Ed25519...",
+                    "Downloading Ed25519 cryptographic signature...",
+                )
+                .to_string(),
+            ),
         });
-        let sig_resp = client
-            .get(&sig_url)
-            .send()
-            .await
-            .map_err(|e| format!("Không thể tải tệp chữ ký số: {e}"))?;
+        let sig_resp = client.get(&sig_url).send().await.map_err(|e| {
+            if u_vi() {
+                format!("Không thể tải tệp chữ ký số: {e}")
+            } else {
+                format!("Failed to download signature file: {e}")
+            }
+        })?;
         if !sig_resp.status().is_success() {
-            return Err(format!(
-                "Bản phát hành v{latest_ver} chưa có tệp chữ ký số Ed25519 (HTTP {}).",
-                sig_resp.status().as_u16()
-            ));
+            return Err(if u_vi() {
+                format!(
+                    "Bản phát hành v{latest_ver} chưa có tệp chữ ký số Ed25519 (HTTP {}).",
+                    sig_resp.status().as_u16()
+                )
+            } else {
+                format!(
+                    "Release v{latest_ver} is missing its Ed25519 signature file (HTTP {}).",
+                    sig_resp.status().as_u16()
+                )
+            });
         }
-        let sig_bytes = sig_resp
-            .bytes()
-            .await
-            .map_err(|e| format!("Lỗi đọc tệp chữ ký số: {e}"))?;
+        let sig_bytes = sig_resp.bytes().await.map_err(|e| {
+            if u_vi() {
+                format!("Lỗi đọc tệp chữ ký số: {e}")
+            } else {
+                format!("Failed to read signature file: {e}")
+            }
+        })?;
         if sig_bytes.len() > MAX_SIGNATURE_FILE_BYTES {
-            return Err("Tệp chữ ký số vượt quá kích thước hợp lệ.".to_string());
+            return Err(u_tr(
+                "Tệp chữ ký số vượt quá kích thước hợp lệ.",
+                "Signature file exceeds the maximum allowed size.",
+            )
+            .to_string());
         }
-        String::from_utf8(sig_bytes.to_vec())
-            .map_err(|_| "Tệp chữ ký số không phải văn bản UTF-8 hợp lệ.".to_string())?
+        String::from_utf8(sig_bytes.to_vec()).map_err(|_| {
+            u_tr(
+                "Tệp chữ ký số không phải văn bản UTF-8 hợp lệ.",
+                "Signature file is not valid UTF-8 text.",
+            )
+            .to_string()
+        })?
     };
 
     // 2. Stream download binary
@@ -311,38 +427,63 @@ where
         downloaded_bytes: 0,
         total_bytes: None,
         percent: 0.0,
-        message: Some("Đang kết nối GitHub Releases...".to_string()),
+        message: Some(
+            u_tr(
+                "Đang kết nối GitHub Releases...",
+                "Connecting to GitHub Releases...",
+            )
+            .to_string(),
+        ),
     });
 
-    let mut resp = client
-        .get(&info.download_url)
-        .send()
-        .await
-        .map_err(|e| format!("Không thể tải gói cập nhật: {e}"))?;
+    let mut resp = client.get(&info.download_url).send().await.map_err(|e| {
+        if u_vi() {
+            format!("Không thể tải gói cập nhật: {e}")
+        } else {
+            format!("Failed to download update package: {e}")
+        }
+    })?;
     if !resp.status().is_success() {
-        return Err(format!(
-            "Không tìm thấy tệp cập nhật trên GitHub Releases (HTTP {}).",
-            resp.status().as_u16()
-        ));
+        return Err(if u_vi() {
+            format!(
+                "Không tìm thấy tệp cập nhật trên GitHub Releases (HTTP {}).",
+                resp.status().as_u16()
+            )
+        } else {
+            format!(
+                "Update asset not found on GitHub Releases (HTTP {}).",
+                resp.status().as_u16()
+            )
+        });
     }
 
     let total_bytes = resp.content_length();
     if let Some(t) = total_bytes
         && t > MAX_UPDATE_PACKAGE_BYTES
     {
-        return Err("Gói cập nhật vượt quá giới hạn dung lượng an toàn (100 MB).".to_string());
+        return Err(u_tr(
+            "Gói cập nhật vượt quá giới hạn dung lượng an toàn (100 MB).",
+            "Update package exceeds the 100 MB safety limit.",
+        )
+        .to_string());
     }
 
     let mut buffer = Vec::with_capacity(total_bytes.unwrap_or(10 * 1024 * 1024) as usize);
     let mut last_emit = Instant::now() - Duration::from_secs(1);
 
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("Lỗi kết nối trong khi tải gói cập nhật: {e}"))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        if u_vi() {
+            format!("Lỗi kết nối trong khi tải gói cập nhật: {e}")
+        } else {
+            format!("Connection error while downloading update package: {e}")
+        }
+    })? {
         if (buffer.len() as u64).saturating_add(chunk.len() as u64) > MAX_UPDATE_PACKAGE_BYTES {
-            return Err("Gói cập nhật tải về vượt quá giới hạn dung lượng an toàn (100 MB).".to_string());
+            return Err(u_tr(
+                "Gói cập nhật tải về vượt quá giới hạn dung lượng an toàn (100 MB).",
+                "Downloaded update package exceeds the 100 MB safety limit.",
+            )
+            .to_string());
         }
         buffer.extend_from_slice(&chunk);
         let dl = buffer.len() as u64;
@@ -369,7 +510,13 @@ where
         downloaded_bytes: final_len,
         total_bytes: Some(final_len),
         percent: 99.5,
-        message: Some("Đang xác thực chữ ký mật mã Ed25519...".to_string()),
+        message: Some(
+            u_tr(
+                "Đang xác thực chữ ký mật mã Ed25519...",
+                "Verifying Ed25519 cryptographic signature...",
+            )
+            .to_string(),
+        ),
     });
 
     let canonical_filename = canonical_asset_filename(&latest_ver, info.is_portable);
@@ -377,11 +524,22 @@ where
 
     // 4. Write verified artifact to disk
     if info.is_portable {
-        let current_exe = std::env::current_exe()
-            .map_err(|e| format!("Không xác định được đường dẫn bản Portable: {e}"))?;
+        let current_exe = std::env::current_exe().map_err(|e| {
+            if u_vi() {
+                format!("Không xác định được đường dẫn bản Portable: {e}")
+            } else {
+                format!("Cannot determine Portable executable path: {e}")
+            }
+        })?;
         let parent_dir = current_exe
             .parent()
-            .ok_or_else(|| "Không xác định được thư mục chứa bản Portable.".to_string())?
+            .ok_or_else(|| {
+                u_tr(
+                    "Không xác định được thư mục chứa bản Portable.",
+                    "Cannot determine Portable executable folder.",
+                )
+                .to_string()
+            })?
             .to_path_buf();
         let target_exe = parent_dir.join(&canonical_filename);
         let staging_exe = parent_dir.join(format!("{canonical_filename}.downloading"));
@@ -395,10 +553,17 @@ where
     } else {
         let staging_dir = update_staging_dir();
         fs::create_dir_all(&staging_dir).map_err(|e| {
-            format!(
-                "Không thể tạo thư mục lưu tạm bản cập nhật ({}): {e}",
-                staging_dir.display()
-            )
+            if u_vi() {
+                format!(
+                    "Không thể tạo thư mục lưu tạm bản cập nhật ({}): {e}",
+                    staging_dir.display()
+                )
+            } else {
+                format!(
+                    "Cannot create update staging directory ({}): {e}",
+                    staging_dir.display()
+                )
+            }
         })?;
         let installer_path = staging_dir.join(format!(
             "MinKey_{latest_ver}_{}_x64-setup.exe",
@@ -471,9 +636,15 @@ fn launch_installer_elevated(installer_path: &Path) -> Result<(), String> {
     // SAFETY: `info` points to null-terminated wide buffers alive for the duration of the call.
     unsafe { ShellExecuteExW(&mut info) }.map_err(|e| {
         if e.code().0 as u32 == 0x8007_04C7 {
-            "Bạn đã hủy yêu cầu cấp quyền Administrator (UAC) để cài bản cập nhật.".to_string()
-        } else {
+            u_tr(
+                "Bạn đã hủy yêu cầu cấp quyền Administrator (UAC) để cài bản cập nhật.",
+                "You cancelled the Administrator (UAC) prompt to install the update.",
+            )
+            .to_string()
+        } else if u_vi() {
             format!("Không thể khởi chạy bộ cài đặt cập nhật với quyền Administrator: {e}")
+        } else {
+            format!("Failed to launch update installer with Administrator privileges: {e}")
         }
     })
 }
@@ -487,7 +658,13 @@ pub fn launch_staged_update(staged: StagedUpdate) -> Result<(), String> {
                     .env_remove("ICED_BACKEND")
                     .args(["/S", "/UPDATE"])
                     .spawn()
-                    .map_err(|e| format!("Không thể chạy bộ cài đặt cập nhật: {e}"))?;
+                    .map_err(|e| {
+                        if u_vi() {
+                            format!("Không thể chạy bộ cài đặt cập nhật: {e}")
+                        } else {
+                            format!("Failed to launch update installer: {e}")
+                        }
+                    })?;
                 Ok(())
             } else {
                 #[cfg(windows)]
@@ -500,7 +677,13 @@ pub fn launch_staged_update(staged: StagedUpdate) -> Result<(), String> {
                         .env_remove("ICED_BACKEND")
                         .args(["/S", "/UPDATE"])
                         .spawn()
-                        .map_err(|e| format!("Không thể chạy bộ cài đặt cập nhật: {e}"))?;
+                        .map_err(|e| {
+                            if u_vi() {
+                                format!("Không thể chạy bộ cài đặt cập nhật: {e}")
+                            } else {
+                                format!("Failed to launch update installer: {e}")
+                            }
+                        })?;
                     Ok(())
                 }
             }
@@ -510,9 +693,13 @@ pub fn launch_staged_update(staged: StagedUpdate) -> Result<(), String> {
             staging_exe,
             target_exe,
         } => {
-            let parent_dir = current_exe
-                .parent()
-                .ok_or_else(|| "Không xác định được thư mục Portable.".to_string())?;
+            let parent_dir = current_exe.parent().ok_or_else(|| {
+                u_tr(
+                    "Không xác định được thư mục Portable.",
+                    "Cannot determine Portable directory.",
+                )
+                .to_string()
+            })?;
             let same_path = paths_equal_case_insensitive(&current_exe, &target_exe);
             let old_to_delete: PathBuf = if same_path {
                 let renamed_old = parent_dir.join(format!(
@@ -525,19 +712,31 @@ pub fn launch_staged_update(staged: StagedUpdate) -> Result<(), String> {
                 let _ = fs::remove_file(&renamed_old);
                 if let Err(e) = fs::rename(&current_exe, &renamed_old) {
                     let _ = fs::remove_file(&staging_exe);
-                    return Err(format!("Không thể chuẩn bị thay thế bản Portable cũ: {e}"));
+                    return Err(if u_vi() {
+                        format!("Không thể chuẩn bị thay thế bản Portable cũ: {e}")
+                    } else {
+                        format!("Failed to prepare replacement of old Portable binary: {e}")
+                    });
                 }
                 if let Err(e) = fs::rename(&staging_exe, &target_exe) {
                     let _ = fs::rename(&renamed_old, &current_exe);
                     let _ = fs::remove_file(&staging_exe);
-                    return Err(format!("Không thể lưu bản Portable mới: {e}"));
+                    return Err(if u_vi() {
+                        format!("Không thể lưu bản Portable mới: {e}")
+                    } else {
+                        format!("Failed to save new Portable binary: {e}")
+                    });
                 }
                 renamed_old
             } else {
                 let _ = fs::remove_file(&target_exe);
                 if let Err(e) = fs::rename(&staging_exe, &target_exe) {
                     let _ = fs::remove_file(&staging_exe);
-                    return Err(format!("Không thể lưu bản Portable mới: {e}"));
+                    return Err(if u_vi() {
+                        format!("Không thể lưu bản Portable mới: {e}")
+                    } else {
+                        format!("Failed to save new Portable binary: {e}")
+                    });
                 }
                 current_exe.clone()
             };
@@ -561,7 +760,11 @@ pub fn launch_staged_update(staged: StagedUpdate) -> Result<(), String> {
                 } else {
                     let _ = fs::remove_file(&target_exe);
                 }
-                return Err(format!("Không thể khởi chạy bản Portable mới: {e}"));
+                return Err(if u_vi() {
+                    format!("Không thể khởi chạy bản Portable mới: {e}")
+                } else {
+                    format!("Failed to launch new Portable binary: {e}")
+                });
             }
             Ok(())
         }
@@ -569,12 +772,27 @@ pub fn launch_staged_update(staged: StagedUpdate) -> Result<(), String> {
 }
 
 fn write_file_synced(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut f = File::create(path)
-        .map_err(|e| format!("Không thể tạo tệp cập nhật ({}): {e}", path.display()))?;
-    f.write_all(bytes)
-        .map_err(|e| format!("Lỗi ghi dữ liệu cập nhật: {e}"))?;
-    f.sync_all()
-        .map_err(|e| format!("Lỗi đồng bộ dữ liệu xuống đĩa: {e}"))?;
+    let mut f = File::create(path).map_err(|e| {
+        if u_vi() {
+            format!("Không thể tạo tệp cập nhật ({}): {e}", path.display())
+        } else {
+            format!("Failed to create update file ({}): {e}", path.display())
+        }
+    })?;
+    f.write_all(bytes).map_err(|e| {
+        if u_vi() {
+            format!("Lỗi ghi dữ liệu cập nhật: {e}")
+        } else {
+            format!("Failed writing update data: {e}")
+        }
+    })?;
+    f.sync_all().map_err(|e| {
+        if u_vi() {
+            format!("Lỗi đồng bộ dữ liệu xuống đĩa: {e}")
+        } else {
+            format!("Failed syncing update file to disk: {e}")
+        }
+    })?;
     Ok(())
 }
 
@@ -660,30 +878,50 @@ pub fn verify_artifact_ed25519(
     expected_version: &str,
     expected_filename: &str,
 ) -> Result<(), String> {
-    let pubkey = PublicKey::from_base64(MINKEY_MINISIGN_PUBKEY_B64)
-        .map_err(|_| "Khóa công khai Ed25519 nội bộ không hợp lệ.".to_string())?;
+    let pubkey = PublicKey::from_base64(MINKEY_MINISIGN_PUBKEY_B64).map_err(|_| {
+        u_tr(
+            "Khóa công khai Ed25519 nội bộ không hợp lệ.",
+            "Embedded Ed25519 public key is invalid.",
+        )
+        .to_string()
+    })?;
 
     let trimmed = sig_content.trim();
     let decoded_sig_text = if trimmed.starts_with("untrusted comment:") {
         trimmed.to_string()
     } else {
         base64_decode_to_utf8(trimmed).ok_or_else(|| {
-            "Xác thực chữ ký số Ed25519 thất bại — định dạng tệp chữ ký không hợp lệ.".to_string()
+            u_tr(
+                "Xác thực chữ ký số Ed25519 thất bại — định dạng tệp chữ ký không hợp lệ.",
+                "Ed25519 signature verification failed — invalid signature file format.",
+            )
+            .to_string()
         })?
     };
 
     let signature = Signature::decode(&decoded_sig_text).map_err(|_| {
-        "Xác thực chữ ký số Ed25519 thất bại — không thể giải mã chữ ký.".to_string()
+        u_tr(
+            "Xác thực chữ ký số Ed25519 thất bại — không thể giải mã chữ ký.",
+            "Ed25519 signature verification failed — could not decode signature.",
+        )
+        .to_string()
     })?;
 
     pubkey.verify(exe_bytes, &signature, true).map_err(|_| {
-        "Xác thực chữ ký số Ed25519 thất bại — gói tải về không khớp chữ ký chính chủ MinKey!"
-            .to_string()
+        u_tr(
+            "Xác thực chữ ký số Ed25519 thất bại — gói tải về không khớp chữ ký chính chủ MinKey!",
+            "Ed25519 signature verification failed — downloaded package does not match official MinKey signature!",
+        )
+        .to_string()
     })?;
 
     let expected_norm = normalize_version_tag(expected_version);
     if expected_norm.is_empty() || expected_filename.trim().is_empty() {
-        return Err("Thiếu thông tin phiên bản hoặc tên tệp chuẩn để đối chiếu chữ ký Ed25519.".to_string());
+        return Err(u_tr(
+            "Thiếu thông tin phiên bản hoặc tên tệp chuẩn để đối chiếu chữ ký Ed25519.",
+            "Missing expected version or canonical filename for Ed25519 binding check.",
+        )
+        .to_string());
     }
     verify_trusted_comment_binding(signature.trusted_comment(), &expected_norm, expected_filename)?;
 
@@ -709,9 +947,15 @@ fn verify_trusted_comment_binding(
         }
     }
     if !(has_version && has_file) {
-        return Err(format!(
-            "Chữ ký Ed25519 hợp lệ nhưng không khớp đồng thời phiên bản v{expected_norm} và tệp '{expected_filename}' (chống hạ cấp/hoán đổi)."
-        ));
+        return Err(if u_vi() {
+            format!(
+                "Chữ ký Ed25519 hợp lệ nhưng không khớp đồng thời phiên bản v{expected_norm} và tệp '{expected_filename}' (chống hạ cấp/hoán đổi)."
+            )
+        } else {
+            format!(
+                "Ed25519 signature is valid but does not match both version v{expected_norm} and filename '{expected_filename}' (anti-downgrade/swap protection)."
+            )
+        });
     }
     Ok(())
 }

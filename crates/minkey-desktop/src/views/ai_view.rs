@@ -285,6 +285,23 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
             .size(11.5)
             .color(p.text_primary),
         ));
+        if prov == "chatgpt_web" {
+            cfg_col = cfg_col.push(switch_row(
+                p,
+                tr(
+                    is_vi,
+                    "Tự điền prompt qua tham số URL (?q=)",
+                    "Auto-prefill prompt via URL query (?q=)",
+                ),
+                tr(
+                    is_vi,
+                    "Tắt mặc định để bảo vệ quyền riêng tư (tránh lưu nội dung vào lịch sử trình duyệt & log mạng)",
+                    "Off by default for privacy (avoids saving text in browser history & proxy logs)",
+                ),
+                ai.chatgpt_web_url_prefill,
+                Message::SetChatGptWebUrlPrefill,
+            ));
+        }
     }
 
     if is_cli {

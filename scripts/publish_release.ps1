@@ -84,7 +84,11 @@ try {
     $readme = Read-Utf8Text -Path $readmePath
     $readme = [regex]::Replace($readme, 'MinKey_[\d.]+(?:-[0-9A-Za-z.-]+)?_x64-setup\.exe', "MinKey_${Version}_x64-setup.exe")
     $readme = [regex]::Replace($readme, 'MinKey_[\d.]+(?:-[0-9A-Za-z.-]+)?_x64_portable\.exe', "MinKey_${Version}_x64_portable.exe")
-    $readme = [regex]::Replace($readme, '(?m)^(##\s+Tính năng Nổi bật\s+\()v[\d.]+(?:-[0-9A-Za-z.-]+)?(\))$', "`${1}v${Version}`${2}")
+    $headingPattern = '(?m)^(##\s+Tính năng Nổi bật\s+\()v[\d.]+(?:-[0-9A-Za-z.-]+)?(\))\r?$'
+    if (-not [regex]::IsMatch($readme, $headingPattern)) {
+        throw "Could not find feature heading version pattern in README.md to update."
+    }
+    $readme = [regex]::Replace($readme, $headingPattern, "`${1}v${Version}`${2}")
     Write-Utf8NoBom -Path $readmePath -Content $readme
 
     # 4. Refresh Cargo.lock and NSIS installer branding BMPs

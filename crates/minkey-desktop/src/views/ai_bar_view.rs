@@ -12,7 +12,18 @@ use crate::theme::{
     recessed_container_style, scrollable_style, secondary_button_style, text_editor_style,
     text_input_style,
 };
-use crate::widgets::bento::{PillTone, banner, bold_font, semibold_font, status_pill};
+use crate::widgets::bento::{PillTone, banner, bold_font, semibold_font, status_pill, tip};
+
+fn truncate_model_label(model: &str, max_chars: usize) -> String {
+    let trimmed = model.trim();
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        trimmed.to_string()
+    } else {
+        let prefix: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{prefix}…")
+    }
+}
 
 /// All 7 supported providers exposed directly in the floating AI Bar (`BUG-32`).
 const BAR_PROVIDERS: [(&str, &str); 7] = [
@@ -267,18 +278,27 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
 
     // 4. Streaming / Result / Web Handoff / History Area
     if app.ai_bar_busy {
+        let short_model = truncate_model_label(&ai.model, 22);
+        let stream_label: Element<'a, Message> = {
+            let label_txt = text(format!(
+                "{} {} ({short_model})...",
+                tr(is_vi, "Đang nhận từ", "Streaming from"),
+                provider_display_name(active_prov, is_vi),
+            ))
+            .size(11.5)
+            .font(semibold_font())
+            .color(p.accent_text);
+            if short_model != ai.model.trim() {
+                tip(label_txt, ai.model.as_str(), p)
+            } else {
+                label_txt.into()
+            }
+        };
+
         let streaming_box = column![
             row![
                 icon(IconKind::Sparkles, 13.5, p.accent_text),
-                text(format!(
-                    "{} {} ({})...",
-                    tr(is_vi, "Đang nhận phản hồi từ", "Streaming response from"),
-                    provider_display_name(active_prov, is_vi),
-                    ai.model
-                ))
-                .size(11.5)
-                .font(semibold_font())
-                .color(p.accent_text),
+                stream_label,
                 space::horizontal(),
                 button(text(tr(is_vi, "Huỷ", "Cancel")).size(11.0))
                     .padding(Padding::from([3, 9]))
@@ -287,14 +307,18 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
             ]
             .spacing(6)
             .align_y(Alignment::Center),
-            if app.ai_bar_result.is_some() {
+            if let Some(live_buf) = app.ai_bar_result.as_deref()
+                && !live_buf.is_empty()
+            {
+                // Lightweight scrollable text during live streaming (avoids O(N^2) `text_editor` rebuilds & scroll jumps — `P2-08`)
                 Element::from(
-                    text_editor(&app.ai_bar_result_content)
-                        .on_action(Message::AiBarResultAction)
-                        .height(Length::Fill)
-                        .size(12.5)
-                        .padding(Padding::from([7, 9]))
-                        .style(text_editor_style(p, 8.0)),
+                    scrollable(
+                        container(text(live_buf).size(12.5).color(p.text_primary))
+                            .width(Length::Fill)
+                            .padding(Padding::from([7, 9])),
+                    )
+                    .height(Length::Fill)
+                    .style(scrollable_style(p)),
                 )
             } else {
                 Element::from(
@@ -385,15 +409,17 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
         );
     } else if app.ai_bar_result.is_some() {
         let elapsed = app.ai_bar_elapsed_ms.unwrap_or(0);
-        let mut res_header = row![
-            status_pill(
-                p,
-                PillTone::Ok,
-                format!("{} · {elapsed} ms", ai.model),
-            ),
-        ]
-        .spacing(5)
-        .align_y(Alignment::Center);
+        let short_model = truncate_model_label(&ai.model, 24);
+        let model_pill = status_pill(p, PillTone::Ok, format!("{short_model} · {elapsed} ms"));
+        let model_pill_el: Element<'a, Message> = if short_model != ai.model.trim() {
+            tip(model_pill, ai.model.as_str(), p)
+        } else {
+            model_pill
+        };
+
+        let mut res_header = row![model_pill_el]
+            .spacing(6)
+            .align_y(Alignment::Center);
 
         if app.ai_bar_copied_feedback {
             res_header = res_header.push(status_pill(
@@ -403,43 +429,39 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
             ));
         }
 
-        res_header = res_header
-            .push(space::horizontal())
-            .push(
-                button(text(tr(is_vi, "← Khác", "← Back")).size(11.0))
-                    .padding(Padding::from([4, 8]))
-                    .on_press(Message::AiBarClearResult)
-                    .style(secondary_button_style(p, 7.0)),
-            )
-            .push(
-                button(text(tr(is_vi, "Thử lại", "Retry")).size(11.0))
-                    .padding(Padding::from([4, 8]))
-                    .on_press(Message::AiBarRetry)
-                    .style(secondary_button_style(p, 7.0)),
-            )
-            .push(
-                button(
-                    row![
-                        icon(IconKind::Copy, 11.5, p.text_primary),
-                        text("Copy").size(11.0),
-                    ]
-                    .spacing(4)
-                    .align_y(Alignment::Center),
-                )
+        // Dedicated action footer so long OpenRouter/Ollama model names can NEVER push Replace/Copy off-screen (`P2-02`)
+        let res_footer = row![
+            button(text(tr(is_vi, "← Khác", "← Back")).size(11.0))
                 .padding(Padding::from([4, 9]))
-                .on_press(Message::AiBarCopyResult)
+                .on_press(Message::AiBarClearResult)
                 .style(secondary_button_style(p, 7.0)),
+            button(text(tr(is_vi, "Thử lại", "Retry")).size(11.0))
+                .padding(Padding::from([4, 9]))
+                .on_press(Message::AiBarRetry)
+                .style(secondary_button_style(p, 7.0)),
+            space::horizontal(),
+            button(
+                row![
+                    icon(IconKind::Copy, 11.5, p.text_primary),
+                    text("Copy").size(11.0),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
             )
-            .push(
-                button(
-                    text(tr(is_vi, "Thay thế (Enter)", "Replace (Enter)"))
-                        .size(11.5)
-                        .font(semibold_font()),
-                )
-                .padding(Padding::from([4, 11]))
-                .on_press(Message::AiBarCommitResult)
-                .style(primary_button_style(p, 7.0)),
-            );
+            .padding(Padding::from([4, 10]))
+            .on_press(Message::AiBarCopyResult)
+            .style(secondary_button_style(p, 7.0)),
+            button(
+                text(tr(is_vi, "Thay thế (Enter)", "Replace (Enter)"))
+                    .size(11.5)
+                    .font(semibold_font()),
+            )
+            .padding(Padding::from([4, 12]))
+            .on_press(Message::AiBarCommitResult)
+            .style(primary_button_style(p, 7.0)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
 
         body_col = body_col.push(
             container(
@@ -451,6 +473,7 @@ pub fn view<'a>(app: &'a MinKeyApp, id: window::Id, p: PaletteTokens) -> Element
                         .size(12.5)
                         .padding(Padding::from([7, 9]))
                         .style(text_editor_style(p, 8.0)),
+                    res_footer,
                 ]
                 .spacing(6)
                 .height(Length::Fill),

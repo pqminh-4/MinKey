@@ -67,6 +67,9 @@ pub struct AiAssistantConfig {
     pub provider_slots: HashMap<String, ProviderSlot>,
     /// User-defined reusable AI prompt presets (`FEAT-10`).
     pub presets: Vec<AiPromptPreset>,
+    /// Opt-in flag to append `?q=...` query parameter when opening `chatgpt_web` (defaults to `false` for privacy — `P2-10`).
+    #[serde(default)]
+    pub chatgpt_web_url_prefill: bool,
 }
 
 impl Default for AiAssistantConfig {
@@ -93,6 +96,7 @@ impl Default for AiAssistantConfig {
                             .to_string(),
                 },
             ],
+            chatgpt_web_url_prefill: false,
         }
     }
 }
@@ -254,6 +258,9 @@ pub struct PersistentStore {
     /// Automatically check GitHub Releases for signed updates in the background.
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    /// Preserve Rich Text Format (RTF) styling when quick-converting clipboard charsets (`P1-08`).
+    #[serde(default = "default_true")]
+    pub preserve_rtf_clipboard: bool,
     /// Optional version string the user chose to skip from background update notifications.
     #[serde(default)]
     pub skipped_update_version: Option<String>,
@@ -306,6 +313,7 @@ impl Default for PersistentStore {
             start_minimized_to_tray: true,
             auto_elevate_admin: true,
             auto_check_updates: true,
+            preserve_rtf_clipboard: true,
             skipped_update_version: None,
             typing_stats: TypingStats::default(),
             profiles: vec![default_profile, coding_profile],
@@ -341,25 +349,38 @@ pub fn appdata_config_file_path() -> PathBuf {
 }
 
 /// Toggles Portable Local Config mode (`FEAT-05`), creating/removing `minkey.portable` and saving config to the target path.
-pub fn set_portable_local_config_mode(
+/// Saves to `%APPDATA%` BEFORE deleting local files when disabling so a disk/permission error can NEVER lose config (`P2-12`).
+pub fn set_portable_local_config_mode_localized(
     enable: bool,
     store: &PersistentStore,
+    is_vi: bool,
 ) -> Result<PathBuf, String> {
     let Some(dir) = portable_exe_dir() else {
-        return Err("Chế độ lưu cấu hình cục bộ chỉ hỗ trợ trên bản Portable.".to_string());
+        return Err(if is_vi {
+            "Chế độ lưu cấu hình cục bộ chỉ hỗ trợ trên bản Portable."
+        } else {
+            "Local Portable Config mode is only available in the Portable build."
+        }
+        .to_string());
     };
     let marker = dir.join("minkey.portable");
     let local_cfg = dir.join("minkey_profiles.json");
     if enable {
-        fs::write(&marker, "MinKey Portable Local Config Mode\n")
-            .map_err(|e| format!("Không thể tạo tệp minkey.portable cạnh .exe: {e}"))?;
-        store.save_to_path(&local_cfg)?;
+        fs::write(&marker, "MinKey Portable Local Config Mode\n").map_err(|e| {
+            if is_vi {
+                format!("Không thể tạo tệp minkey.portable cạnh .exe: {e}")
+            } else {
+                format!("Cannot create minkey.portable next to .exe: {e}")
+            }
+        })?;
+        store.save_to_path_localized(&local_cfg, is_vi)?;
         Ok(local_cfg)
     } else {
+        let appdata = appdata_config_file_path();
+        // Persist to AppData FIRST so failure NEVER deletes the local config (`P2-12`)!
+        store.save_to_path_localized(&appdata, is_vi)?;
         let _ = fs::remove_file(&marker);
         let _ = fs::remove_file(&local_cfg);
-        let appdata = appdata_config_file_path();
-        store.save_to_path(&appdata)?;
         Ok(appdata)
     }
 }
@@ -469,17 +490,27 @@ impl PersistentStore {
     }
 
     pub fn save(&self) -> Result<(), String> {
+        self.save_localized(self.ui_language != "en")
+    }
+
+    pub fn save_localized(&self, is_vi: bool) -> Result<(), String> {
         if self.transient_load_error {
-            return Err(
+            return Err(if is_vi {
                 "Tệp cấu hình trước đó bị khoá lúc khởi động — tạm ngăn ghi đè để bảo toàn dữ liệu gốc."
-                    .to_string(),
-            );
+            } else {
+                "Config file was locked on startup — temporarily blocking writes to preserve your original settings."
+            }
+            .to_string());
         }
         let path = Self::config_file_path();
-        self.save_to_path(&path)
+        self.save_to_path_localized(&path, is_vi)
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
+        self.save_to_path_localized(path, self.ui_language != "en")
+    }
+
+    pub fn save_to_path_localized(&self, path: &Path, is_vi: bool) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -516,8 +547,21 @@ impl PersistentStore {
 
         let _ = fs::remove_file(&tmp_path);
         Err(last_err
-            .map(|e| format!("Không thể lưu tệp cấu hình: {e}"))
-            .unwrap_or_else(|| "Không thể lưu tệp cấu hình.".to_string()))
+            .map(|e| {
+                if is_vi {
+                    format!("Không thể lưu tệp cấu hình: {e}")
+                } else {
+                    format!("Failed to save config file: {e}")
+                }
+            })
+            .unwrap_or_else(|| {
+                if is_vi {
+                    "Không thể lưu tệp cấu hình."
+                } else {
+                    "Failed to save config file."
+                }
+                .to_string()
+            }))
     }
 
     pub fn active_profile(&self) -> &UserProfile {

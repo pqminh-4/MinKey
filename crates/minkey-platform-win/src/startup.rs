@@ -61,6 +61,23 @@ const STARTUP_APPROVED_RUN_SUBKEY: &str =
 const RUN_VALUE_NAME: &str = "MinKey\0";
 const LEGACY_TASK_NAME: &str = "MinKeyAutoStart";
 
+static STARTUP_UI_IS_VI: AtomicBool = AtomicBool::new(true);
+
+/// Synchronizes startup / UAC error message language with the UI preference (`P1-04`).
+pub fn set_startup_ui_is_vi(is_vi: bool) {
+    STARTUP_UI_IS_VI.store(is_vi, Ordering::Relaxed);
+}
+
+#[inline]
+fn s_vi() -> bool {
+    STARTUP_UI_IS_VI.load(Ordering::Relaxed)
+}
+
+#[inline]
+fn s_tr<'a>(vi: &'a str, en: &'a str) -> &'a str {
+    if s_vi() { vi } else { en }
+}
+
 /// Detailed Windows auto-start registration state for MinKey.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct AutoStartStatus {
@@ -244,6 +261,58 @@ pub fn query_explorer_user_profile_dir() -> Option<PathBuf> {
     known_folder_path(&FOLDERID_Profile)
 }
 
+/// Returns the Windows user SID string of `explorer.exe`'s token, if available.
+pub fn query_explorer_user_sid() -> Option<String> {
+    let raw_token = unsafe { duplicate_explorer_primary_token() }.ok()?;
+    let sid = unsafe { token_user_sid_string(raw_token) };
+    unsafe {
+        let _ = CloseHandle(raw_token);
+    }
+    sid
+}
+
+unsafe fn token_user_sid_string(token: HANDLE) -> Option<String> {
+    unsafe {
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        if needed == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        if GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut sid_pwstr = PWSTR::null();
+        if ConvertSidToStringSidW(user.User.Sid, &mut sid_pwstr).is_err() || sid_pwstr.0.is_null() {
+            return None;
+        }
+        let sid_str = sid_pwstr.to_string().ok();
+        let _ = LocalFree(HLOCAL(sid_pwstr.0.cast()));
+        sid_str
+    }
+}
+
+/// Returns `true` when running elevated under a different Windows user SID than the active
+/// desktop `explorer.exe` user (Over-the-Shoulder UAC — `P1-06`).
+pub fn is_over_the_shoulder_uac() -> bool {
+    if !is_running_as_admin() {
+        return false;
+    }
+    match (current_windows_user_sid(), query_explorer_user_sid()) {
+        (Some(cur), Some(exp)) => !cur.eq_ignore_ascii_case(&exp),
+        _ => false,
+    }
+}
+
 /// Verifies that `exe_path` resides inside an authentic Administrator-write-protected Program Files
 /// directory (`FOLDERID_ProgramFiles` / `FOLDERID_ProgramFilesX86` via `SHGetKnownFolderPath` —
 /// NEVER spoofable env vars and NEVER writable `C:\Windows\Temp`!), rejecting relative paths,
@@ -424,22 +493,42 @@ unsafe fn duplicate_explorer_primary_token() -> Result<HANDLE, String> {
     unsafe {
         let shell_hwnd = GetShellWindow();
         if shell_hwnd.0.is_null() {
-            return Err("Không tìm thấy cửa sổ Windows Explorer Shell.".to_string());
+            return Err(s_tr(
+                "Không tìm thấy cửa sổ Windows Explorer Shell.",
+                "Windows Explorer shell window not found.",
+            )
+            .to_string());
         }
 
         let mut shell_pid = 0u32;
         GetWindowThreadProcessId(shell_hwnd, Some(&mut shell_pid));
         if shell_pid == 0 {
-            return Err("Không xác định được PID của Explorer.".to_string());
+            return Err(s_tr(
+                "Không xác định được PID của Explorer.",
+                "Could not determine Explorer process ID.",
+            )
+            .to_string());
         }
 
         let shell_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, shell_pid)
-            .map_err(|e| format!("Không thể mở tiến trình Explorer: {e}"))?;
+            .map_err(|e| {
+                if s_vi() {
+                    format!("Không thể mở tiến trình Explorer: {e}")
+                } else {
+                    format!("Cannot open Explorer process: {e}")
+                }
+            })?;
 
         let mut shell_token = HANDLE::default();
         let open_res = OpenProcessToken(shell_proc, TOKEN_DUPLICATE, &mut shell_token);
         let _ = CloseHandle(shell_proc);
-        open_res.map_err(|e| format!("Không thể lấy token Explorer: {e}"))?;
+        open_res.map_err(|e| {
+            if s_vi() {
+                format!("Không thể lấy token Explorer: {e}")
+            } else {
+                format!("Cannot open Explorer token: {e}")
+            }
+        })?;
 
         let mut primary_token = HANDLE::default();
         let dup_res = DuplicateTokenEx(
@@ -455,7 +544,13 @@ unsafe fn duplicate_explorer_primary_token() -> Result<HANDLE, String> {
             &mut primary_token,
         );
         let _ = CloseHandle(shell_token);
-        dup_res.map_err(|e| format!("Không thể nhân bản token Standard User: {e}"))?;
+        dup_res.map_err(|e| {
+            if s_vi() {
+                format!("Không thể nhân bản token Standard User: {e}")
+            } else {
+                format!("Cannot duplicate Standard User token: {e}")
+            }
+        })?;
         Ok(primary_token)
     }
 }
@@ -467,7 +562,11 @@ pub fn open_url_unelevated(url: &str) -> Result<(), String> {
     if !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
         || trimmed.chars().any(|c| c.is_control() || c == '"')
     {
-        return Err("URL không hợp lệ (chỉ chấp nhận http:// hoặc https://).".to_string());
+        return Err(s_tr(
+            "URL không hợp lệ (chỉ chấp nhận http:// hoặc https://).",
+            "Invalid URL (only http:// or https:// is allowed).",
+        )
+        .to_string());
     }
 
     if is_running_as_admin() {
@@ -483,9 +582,15 @@ pub fn open_url_unelevated(url: &str) -> Result<(), String> {
         let explorer_exe = windows_dir.join("explorer.exe");
         let quoted_url = quote_windows_arg(trimmed)?;
         return spawn_unelevated_via_token(&explorer_exe, &quoted_url, None, false).map_err(|e| {
-            format!(
-                "Không thể hạ quyền để mở trình duyệt dưới quyền Standard User ({e}). Vì lý do bảo mật, MinKey từ chối mở trình duyệt bằng quyền Administrator."
-            )
+            if s_vi() {
+                format!(
+                    "Không thể hạ quyền để mở trình duyệt dưới quyền Standard User ({e}). Vì lý do bảo mật, MinKey từ chối mở trình duyệt bằng quyền Administrator."
+                )
+            } else {
+                format!(
+                    "Cannot de-elevate to open browser as Standard User ({e}). For security, MinKey refuses to launch a browser as Administrator."
+                )
+            }
         });
     }
 
@@ -503,7 +608,11 @@ pub fn open_url_unelevated(url: &str) -> Result<(), String> {
         )
     };
     if (hinst.0 as isize) <= 32 {
-        Err("Không thể mở trình duyệt mặc định.".to_string())
+        Err(s_tr(
+            "Không thể mở trình duyệt mặc định.",
+            "Failed to open default browser.",
+        )
+        .to_string())
     } else {
         Ok(())
     }
@@ -548,6 +657,16 @@ fn spawn_unelevated_via_token(
     working_dir: Option<&Path>,
     hide_window: bool,
 ) -> Result<(), String> {
+    // Validate & quote BEFORE allocating Win32 token/environment handles (`P3-07`)!
+    let exe_quoted = quote_windows_arg(&exe_path.display().to_string())?;
+    let full_cmd = if raw_args.trim().is_empty() {
+        exe_quoted
+    } else {
+        format!("{exe_quoted} {raw_args}")
+    };
+    let mut cmd_w: Vec<u16> = format!("{full_cmd}\0").encode_utf16().collect();
+    let exe_w: Vec<u16> = format!("{}\0", exe_path.display()).encode_utf16().collect();
+
     unsafe {
         let primary_token = duplicate_explorer_primary_token()?;
 
@@ -557,21 +676,12 @@ fn spawn_unelevated_via_token(
 
         let cwd_path = working_dir
             .map(Path::to_path_buf)
-            .or_else(|| known_folder_path(&FOLDERID_Profile));
+            .or_else(query_explorer_user_profile_dir);
         let cwd_w: Option<Vec<u16>> = cwd_path.map(|p| {
             format!("{}\0", p.display())
                 .encode_utf16()
                 .collect::<Vec<u16>>()
         });
-
-        let exe_quoted = quote_windows_arg(&exe_path.display().to_string())?;
-        let full_cmd = if raw_args.trim().is_empty() {
-            exe_quoted
-        } else {
-            format!("{exe_quoted} {raw_args}")
-        };
-        let mut cmd_w: Vec<u16> = format!("{full_cmd}\0").encode_utf16().collect();
-        let exe_w: Vec<u16> = format!("{}\0", exe_path.display()).encode_utf16().collect();
 
         let si = STARTUPINFOW {
             cb: std::mem::size_of::<STARTUPINFOW>() as u32,
@@ -660,6 +770,16 @@ pub fn spawn_unelevated_command_captured_cancellable(
         return Err("Đã huỷ tác vụ AI CLI.".to_string());
     }
 
+    // Validate & quote executable path BEFORE allocating any Win32 token/pipe/env handles (`P3-07`)!
+    let exe_quoted = quote_windows_arg(&exe_path.display().to_string())?;
+    let full_cmd = if raw_args.trim().is_empty() {
+        exe_quoted
+    } else {
+        format!("{exe_quoted} {raw_args}")
+    };
+    let mut cmd_w: Vec<u16> = format!("{full_cmd}\0").encode_utf16().collect();
+    let exe_w: Vec<u16> = format!("{}\0", exe_path.display()).encode_utf16().collect();
+
     unsafe {
         let primary_token = duplicate_explorer_primary_token().map_err(|e| {
             format!(
@@ -711,15 +831,6 @@ pub fn spawn_unelevated_command_captured_cancellable(
                 .encode_utf16()
                 .collect::<Vec<u16>>()
         });
-
-        let exe_quoted = quote_windows_arg(&exe_path.display().to_string())?;
-        let full_cmd = if raw_args.trim().is_empty() {
-            exe_quoted
-        } else {
-            format!("{exe_quoted} {raw_args}")
-        };
-        let mut cmd_w: Vec<u16> = format!("{full_cmd}\0").encode_utf16().collect();
-        let exe_w: Vec<u16> = format!("{}\0", exe_path.display()).encode_utf16().collect();
 
         let si = STARTUPINFOW {
             cb: std::mem::size_of::<STARTUPINFOW>() as u32,
@@ -868,10 +979,14 @@ pub fn spawn_unelevated_command_captured_cancellable(
         };
 
         if cancelled {
-            return Err("Đã huỷ tác vụ AI CLI.".to_string());
+            return Err(s_tr("Đã huỷ tác vụ AI CLI.", "AI CLI task cancelled.").to_string());
         }
         if timed_out {
-            return Err("AI CLI quá thời gian chờ phản hồi.".to_string());
+            return Err(s_tr(
+                "AI CLI quá thời gian chờ phản hồi.",
+                "AI CLI timed out waiting for a response.",
+            )
+            .to_string());
         }
 
         Ok((exit_code as i32, stdout_bytes, stderr_bytes))
@@ -1082,12 +1197,19 @@ fn apply_elevated_task_in_process_for_sid(
     start_minimized: bool,
     target_sid: Option<&str>,
 ) -> Result<(), String> {
-    let exe = env::current_exe().map_err(|e| format!("Không xác định được đường dẫn ứng dụng: {e}"))?;
+    let exe = env::current_exe().map_err(|e| {
+        if s_vi() {
+            format!("Không xác định được đường dẫn ứng dụng: {e}")
+        } else {
+            format!("Cannot determine executable path: {e}")
+        }
+    })?;
     if !is_exe_in_admin_protected_dir(&exe) {
-        return Err(
-            "Bảo mật Windows: Chỉ cho phép tự khởi động quyền Administrator khi MinKey được cài đặt trong Program Files (bản cài đặt NSIS/MSI). Bản Portable trong thư mục người dùng có thể dùng tự khởi động thông thường."
-                .to_string(),
-        );
+        return Err(s_tr(
+            "Bảo mật Windows: Chỉ cho phép tự khởi động quyền Administrator khi MinKey được cài đặt trong Program Files (bản cài đặt NSIS/MSI). Bản Portable trong thư mục người dùng có thể dùng tự khởi động thông thường.",
+            "Windows Security: Administrator auto-start is only allowed when MinKey is installed in Program Files (NSIS/MSI installer). Portable builds can use standard user auto-start.",
+        )
+        .to_string());
     }
     let validated_sid = target_sid
         .map(str::trim)
@@ -1121,16 +1243,22 @@ pub fn set_auto_start_configured(
         return Ok(AutoStartStatus::default());
     }
 
-    let exe =
-        env::current_exe().map_err(|e| format!("Không xác định được đường dẫn ứng dụng: {e}"))?;
+    let exe = env::current_exe().map_err(|e| {
+        if s_vi() {
+            format!("Không xác định được đường dẫn ứng dụng: {e}")
+        } else {
+            format!("Cannot determine executable path: {e}")
+        }
+    })?;
     let exe_str = exe.display().to_string();
 
     if run_as_admin {
         if !is_exe_in_admin_protected_dir(&exe) {
-            return Err(
-                "Để chống leo thang đặc quyền (LPE), tự khởi động quyền Administrator không UAC chỉ hỗ trợ khi MinKey được cài đặt trong Program Files (bộ cài NSIS/MSI). Với bản Portable, hãy tắt tuỳ chọn tự động nâng quyền Admin hoặc cài đặt qua file setup."
-                    .to_string(),
-            );
+            return Err(s_tr(
+                "Để chống leo thang đặc quyền (LPE), tự khởi động quyền Administrator không UAC chỉ hỗ trợ khi MinKey được cài đặt trong Program Files (bộ cài NSIS/MSI). Với bản Portable, hãy tắt tuỳ chọn tự động nâng quyền Admin hoặc cài đặt qua file setup.",
+                "To prevent local privilege escalation (LPE), UAC-free Administrator auto-start is only supported when MinKey is installed in Program Files. For Portable builds, disable auto-elevate or use the setup installer.",
+            )
+            .to_string());
         }
 
         if is_running_as_admin() {
@@ -1227,7 +1355,11 @@ pub fn request_relaunch_as_admin_with_args(extra_args: &[&str]) -> Result<(), St
     };
 
     if (hinst.0 as isize) <= 32 {
-        Err("Người dùng đã từ chối hộp thoại UAC hoặc không thể nâng quyền.".to_string())
+        Err(s_tr(
+            "Người dùng đã từ chối hộp thoại UAC hoặc không thể nâng quyền.",
+            "UAC elevation prompt was cancelled or failed.",
+        )
+        .to_string())
     } else {
         Ok(())
     }
@@ -1379,14 +1511,29 @@ enum TaskQueryResult {
 
 unsafe fn connect_task_root_folder() -> Result<windows::Win32::System::TaskScheduler::ITaskFolder, String> {
     let service: ITaskService =
-        unsafe { CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER) }
-            .map_err(|e| format!("Không thể khởi tạo COM Task Scheduler: {e}"))?;
+        unsafe { CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER) }.map_err(|e| {
+            if s_vi() {
+                format!("Không thể khởi tạo COM Task Scheduler: {e}")
+            } else {
+                format!("Failed to initialize Task Scheduler COM: {e}")
+            }
+        })?;
     let empty = VARIANT::default();
-    unsafe { service.Connect(&empty, &empty, &empty, &empty) }
-        .map_err(|e| format!("Không thể kết nối dịch vụ Task Scheduler: {e}"))?;
+    unsafe { service.Connect(&empty, &empty, &empty, &empty) }.map_err(|e| {
+        if s_vi() {
+            format!("Không thể kết nối dịch vụ Task Scheduler: {e}")
+        } else {
+            format!("Failed to connect to Task Scheduler service: {e}")
+        }
+    })?;
     let root_path = BSTR::from("\\");
-    unsafe { service.GetFolder(&root_path) }
-        .map_err(|e| format!("Không thể truy cập thư mục gốc Task Scheduler: {e}"))
+    unsafe { service.GetFolder(&root_path) }.map_err(|e| {
+        if s_vi() {
+            format!("Không thể truy cập thư mục gốc Task Scheduler: {e}")
+        } else {
+            format!("Failed to access Task Scheduler root folder: {e}")
+        }
+    })
 }
 
 fn query_scheduled_task_info_com(include_disabled: bool) -> TaskQueryResult {
@@ -1477,7 +1624,13 @@ fn register_scheduled_task_com(task_name: &str, xml: &str) -> Result<(), String>
             &empty,
         )
     }
-    .map_err(|e| format!("Không thể đăng ký tác vụ Task Scheduler quyền Admin qua COM: {e}"))?;
+    .map_err(|e| {
+        if s_vi() {
+            format!("Không thể đăng ký tác vụ Task Scheduler quyền Admin qua COM: {e}")
+        } else {
+            format!("Failed to register elevated Task Scheduler task via COM: {e}")
+        }
+    })?;
 
     // Clean up legacy shared task name when migrating to per-user SID task
     if task_name != LEGACY_TASK_NAME {
@@ -1506,7 +1659,11 @@ fn delete_scheduled_task_com_for_sid(target_sid: Option<&str>) -> Result<(), Str
             let hr = err.code().0 as u32;
             // Ignore ERROR_FILE_NOT_FOUND (`0x80070002`) AND ERROR_PATH_NOT_FOUND (`0x80070003`) (`BUG-29`)
             if hr != 0x8007_0002 && hr != 0x8007_0003 {
-                last_err = Some(format!("Không thể xoá tác vụ Task Scheduler ({name}): {err}"));
+                last_err = Some(if s_vi() {
+                    format!("Không thể xoá tác vụ Task Scheduler ({name}): {err}")
+                } else {
+                    format!("Failed to delete Task Scheduler task ({name}): {err}")
+                });
             }
         }
     }
@@ -1553,28 +1710,39 @@ fn run_self_elevated_helper(params: &str) -> Result<(), String> {
 
     unsafe {
         if ShellExecuteExW(&mut sei).is_err() {
-            return Err(
-                "Cần xác nhận hộp thoại UAC (Yes) 1 lần để cấu hình tự khởi động quyền Administrator."
-                    .to_string(),
-            );
+            return Err(s_tr(
+                "Cần xác nhận hộp thoại UAC (Yes) 1 lần để cấu hình tự khởi động quyền Administrator.",
+                "One-time UAC confirmation (Yes) is required to configure Administrator auto-start.",
+            )
+            .to_string());
         }
         if sei.hProcess.is_invalid() {
-            return Err(
-                "Không thể theo dõi tiến trình nâng quyền khi cấu hình Task Scheduler.".to_string(),
-            );
+            return Err(s_tr(
+                "Không thể theo dõi tiến trình nâng quyền khi cấu hình Task Scheduler.",
+                "Unable to monitor elevated helper process while configuring Task Scheduler.",
+            )
+            .to_string());
         }
         let wait = WaitForSingleObject(sei.hProcess, 60_000);
         if wait != WAIT_OBJECT_0 {
             let _ = CloseHandle(sei.hProcess);
-            return Err("Hết thời gian chờ cấu hình Task Scheduler quyền Administrator.".to_string());
+            return Err(s_tr(
+                "Hết thời gian chờ cấu hình Task Scheduler quyền Administrator.",
+                "Timed out configuring Administrator Task Scheduler task.",
+            )
+            .to_string());
         }
         let mut code = 1u32;
         let _ = GetExitCodeProcess(sei.hProcess, &mut code);
         let _ = CloseHandle(sei.hProcess);
         if code != 0 {
-            return Err(format!(
-                "Windows Task Scheduler trả về mã lỗi ({code}) khi cấu hình tác vụ tự khởi động."
-            ));
+            return Err(if s_vi() {
+                format!(
+                    "Windows Task Scheduler trả về mã lỗi ({code}) khi cấu hình tác vụ tự khởi động."
+                )
+            } else {
+                format!("Windows Task Scheduler returned error code ({code}) while configuring auto-start.")
+            });
         }
     }
     Ok(())
@@ -1660,7 +1828,13 @@ fn write_run_registry_value(exe_str: &str, start_minimized: bool) -> Result<(), 
             None,
         )
         .ok()
-        .map_err(|e| format!("Không thể mở khoá Registry khởi động: {e}"))?;
+        .map_err(|e| {
+            if s_vi() {
+                format!("Không thể mở khoá Registry khởi động: {e}")
+            } else {
+                format!("Cannot open startup Registry key: {e}")
+            }
+        })?;
 
         let cmd = if start_minimized {
             format!("\"{exe_str}\" --minimized\0")
@@ -1678,7 +1852,13 @@ fn write_run_registry_value(exe_str: &str, start_minimized: bool) -> Result<(), 
             Some(data_bytes),
         )
         .ok()
-        .map_err(|e| format!("Không thể ghi giá trị khởi động: {e}"));
+        .map_err(|e| {
+            if s_vi() {
+                format!("Không thể ghi giá trị khởi động: {e}")
+            } else {
+                format!("Cannot write startup Registry value: {e}")
+            }
+        });
 
         let _ = RegCloseKey(hkey);
         if res.is_ok() {
@@ -1766,14 +1946,25 @@ fn delete_run_registry_value() -> Result<(), String> {
             // Ignore ERROR_FILE_NOT_FOUND (2)
             if err.0 != 0 && err.0 != 2 {
                 let _ = GetLastError();
-                return Err(format!("Không thể xoá giá trị khởi động Registry (mã {}).", err.0));
+                return Err(if s_vi() {
+                    format!("Không thể xoá giá trị khởi động Registry (mã {}).", err.0)
+                } else {
+                    format!("Cannot delete startup Registry value (code {}).", err.0)
+                });
             }
         } else if open_err.0 != 2 {
             // Only ignore ERROR_FILE_NOT_FOUND (2); surface real permission / GPO failures (`BUG-29`)!
-            return Err(format!(
-                "Không thể mở khoá Registry khởi động để xoá (mã {}).",
-                open_err.0
-            ));
+            return Err(if s_vi() {
+                format!(
+                    "Không thể mở khoá Registry khởi động để xoá (mã {}).",
+                    open_err.0
+                )
+            } else {
+                format!(
+                    "Cannot open startup Registry key for removal (code {}).",
+                    open_err.0
+                )
+            });
         }
         clear_startup_approved_run_value();
         Ok(())

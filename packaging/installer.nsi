@@ -76,6 +76,7 @@ LangString LANG_ERR_WRITE_EXE ${LANG_VIETNAMESE} "Không thể ghi đè minkey-a
 Var UpdateMode
 Var PrevInstallDir
 Var WriteRetries
+Var RemoveUserData
 
 Function .onInit
   ; Require 64-bit Windows before touching registry/files
@@ -127,9 +128,13 @@ Section "MinKey Core" SecCore
   SetShellVarContext all
 
   ; 1. Gracefully ask running MinKey to close first (cleanly unhooks WH_KEYBOARD_LL & flushes config)
+  FindWindow $0 "MinKeyTrayHiddenWndClass" ""
+  ${If} $0 != 0
+    SendMessage $0 0x0010 0 0 /TIMEOUT=1000
+  ${EndIf}
   nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /IM ${APP_EXE}'
   Pop $0
-  Sleep 400
+  Sleep 800
   ; Fallback force kill only if still running
   nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /T /IM ${APP_EXE}'
   Pop $0
@@ -196,12 +201,30 @@ Section "Uninstall"
   SetRegView 64
   SetShellVarContext all
 
+  FindWindow $0 "MinKeyTrayHiddenWndClass" ""
+  ${If} $0 != 0
+    SendMessage $0 0x0010 0 0 /TIMEOUT=1000
+  ${EndIf}
   nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /IM ${APP_EXE}'
   Pop $0
-  Sleep 350
+  Sleep 800
   nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /T /IM ${APP_EXE}'
   Pop $0
   Sleep 250
+
+  ; Optional interactive user data & Credential Manager Vault cleanup prompt BEFORE deleting `${APP_EXE}`
+  ; so we can invoke `minkey-app.exe --purge-user-data` (OS-language-independent Win32 CredDeleteW + Over-the-Shoulder UAC support — `P1-05`/`P1-06`).
+  StrCpy $RemoveUserData 0
+  ${IfNot} ${Silent}
+  ${AndIf} $UpdateMode <> 1
+    MessageBox MB_YESNO|MB_ICONQUESTION "$(LANG_REMOVE_USER_DATA)" IDNO skip_prompt_user_data
+      StrCpy $RemoveUserData 1
+      IfFileExists "$INSTDIR\${APP_EXE}" 0 skip_exe_purge
+        nsExec::ExecToLog '"$INSTDIR\${APP_EXE}" --purge-user-data'
+        Pop $0
+      skip_exe_purge:
+    skip_prompt_user_data:
+  ${EndIf}
 
   Delete "$INSTDIR\${APP_EXE}"
   Delete "$INSTDIR\icon.ico"
@@ -226,16 +249,13 @@ Section "Uninstall"
     SetShellVarContext all
   ${EndIf}
 
-  ; Optional interactive user data & Credential Manager Vault cleanup
-  ${IfNot} ${Silent}
-  ${AndIf} $UpdateMode <> 1
-    MessageBox MB_YESNO|MB_ICONQUESTION "$(LANG_REMOVE_USER_DATA)" IDNO skip_user_data
-      SetShellVarContext current
-      RMDir /r "$APPDATA\MinKey"
-      RMDir /r "$LOCALAPPDATA\MinKey"
-      SetShellVarContext all
-      !insertmacro NSIS_HOOK_PURGE_VAULT_KEYS
-    skip_user_data:
+  ; Clean current-context directories and run locale-independent Vault fallback if user chose Yes
+  ${If} $RemoveUserData == 1
+    SetShellVarContext current
+    RMDir /r "$APPDATA\MinKey"
+    RMDir /r "$LOCALAPPDATA\MinKey"
+    SetShellVarContext all
+    !insertmacro NSIS_HOOK_PURGE_VAULT_KEYS
   ${EndIf}
 
   ; Run shared post-uninstall cleanup (Task Scheduler + HKCU Run + StartupApproved)

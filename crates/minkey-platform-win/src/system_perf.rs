@@ -1,6 +1,11 @@
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
+use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
+};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_SZ, REG_VALUE_TYPE,
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
@@ -36,6 +41,85 @@ struct StaticHardwareFacts {
 
 static STATIC_HW_FACTS: OnceLock<StaticHardwareFacts> = OnceLock::new();
 
+/// Evaluates the recommended performance tier (`"quality"` vs `"lite"`) purely from hardware/OS facts,
+/// returning `(mode, localized_reason)`.
+pub fn compute_recommendation_localized(
+    total_ram_mb: u64,
+    logical_cpus: u32,
+    os_build: u32,
+    windows_transparency_enabled: bool,
+    windows_animations_enabled: bool,
+    is_remote_desktop: bool,
+    is_vi: bool,
+) -> (String, String) {
+    let mut lite_reasons: Vec<&'static str> = Vec::new();
+
+    if total_ram_mb > 0 && total_ram_mb <= 8192 {
+        lite_reasons.push("RAM ≤ 8 GB");
+    }
+    if logical_cpus > 0 && logical_cpus <= 4 {
+        lite_reasons.push(if is_vi {
+            "CPU ≤ 4 luồng"
+        } else {
+            "CPU ≤ 4 threads"
+        });
+    }
+    if os_build > 0 && os_build < 22000 {
+        lite_reasons.push(if is_vi {
+            "Windows 10 (tắt Acrylic để kéo thả mượt)"
+        } else {
+            "Windows 10 (Acrylic off for smooth dragging)"
+        });
+    }
+    if !windows_transparency_enabled {
+        lite_reasons.push(if is_vi {
+            "Windows đang tắt hiệu ứng trong suốt"
+        } else {
+            "Windows transparency is disabled"
+        });
+    }
+    if !windows_animations_enabled {
+        lite_reasons.push(if is_vi {
+            "Windows đang tắt hiệu ứng chuyển động"
+        } else {
+            "Windows animations are disabled"
+        });
+    }
+    if is_remote_desktop {
+        lite_reasons.push(if is_vi {
+            "Phiên Remote Desktop (RDP)"
+        } else {
+            "Remote Desktop (RDP) session"
+        });
+    }
+
+    if !lite_reasons.is_empty() {
+        let reason = if is_vi {
+            format!("Gợi ý Siêu nhẹ ({})", lite_reasons.join(" · "))
+        } else {
+            format!("Lite recommended ({})", lite_reasons.join(" · "))
+        };
+        ("lite".to_string(), reason)
+    } else {
+        let ram_gb = (total_ram_mb as f64 / 1024.0).round() as u64;
+        let os_label = if os_build >= 22000 {
+            "Windows 11"
+        } else {
+            "Windows"
+        };
+        let reason = if is_vi {
+            format!(
+                "{os_label} · {ram_gb} GB RAM · {logical_cpus} luồng — Đủ mạnh cho chế độ Đẹp đầy đủ"
+            )
+        } else {
+            format!(
+                "{os_label} · {ram_gb} GB RAM · {logical_cpus} threads — Ready for Full Quality mode"
+            )
+        };
+        ("quality".to_string(), reason)
+    }
+}
+
 /// Evaluates the recommended performance tier (`"quality"` vs `"lite"`) purely from hardware/OS facts.
 pub fn compute_recommendation(
     total_ram_mb: u64,
@@ -45,45 +129,30 @@ pub fn compute_recommendation(
     windows_animations_enabled: bool,
     is_remote_desktop: bool,
 ) -> (String, String) {
-    let mut lite_reasons: Vec<&'static str> = Vec::new();
+    compute_recommendation_localized(
+        total_ram_mb,
+        logical_cpus,
+        os_build,
+        windows_transparency_enabled,
+        windows_animations_enabled,
+        is_remote_desktop,
+        true,
+    )
+}
 
-    if total_ram_mb > 0 && total_ram_mb <= 8192 {
-        lite_reasons.push("RAM ≤ 8 GB");
-    }
-    if logical_cpus > 0 && logical_cpus <= 4 {
-        lite_reasons.push("CPU ≤ 4 luồng");
-    }
-    if os_build > 0 && os_build < 22000 {
-        lite_reasons.push("Windows 10 (tắt Acrylic để kéo thả mượt)");
-    }
-    if !windows_transparency_enabled {
-        lite_reasons.push("Windows đang tắt hiệu ứng trong suốt");
-    }
-    if !windows_animations_enabled {
-        lite_reasons.push("Windows đang tắt hiệu ứng chuyển động");
-    }
-    if is_remote_desktop {
-        lite_reasons.push("Phiên Remote Desktop (RDP)");
-    }
-
-    if !lite_reasons.is_empty() {
-        (
-            "lite".to_string(),
-            format!("Gợi ý Siêu nhẹ ({})", lite_reasons.join(" · ")),
+impl HardwareProfile {
+    /// Returns the localized hardware recommendation explanation (`P1-04`).
+    pub fn recommendation_reason_localized(&self, is_vi: bool) -> String {
+        compute_recommendation_localized(
+            self.total_ram_mb,
+            self.logical_cpus,
+            self.os_build,
+            self.windows_transparency_enabled,
+            self.windows_animations_enabled,
+            self.is_remote_desktop,
+            is_vi,
         )
-    } else {
-        let ram_gb = (total_ram_mb as f64 / 1024.0).round() as u64;
-        let os_label = if os_build >= 22000 {
-            "Windows 11"
-        } else {
-            "Windows"
-        };
-        (
-            "quality".to_string(),
-            format!(
-                "{os_label} · {ram_gb} GB RAM · {logical_cpus} luồng — Đủ mạnh cho chế độ Đẹp đầy đủ"
-            ),
-        )
+        .1
     }
 }
 
@@ -295,6 +364,35 @@ fn query_windows_animations_enabled() -> bool {
         .is_ok()
     };
     if ok { enabled != 0 } else { true }
+}
+
+/// Probes whether this Windows host has a real hardware (non-WARP/software) DX12 GPU adapter.
+/// Used before window creation so `WS_EX_NOREDIRECTIONBITMAP` + `DxgiFromVisual` is ONLY enabled
+/// when DirectComposition DX12 presentation can actually succeed (prevents black/invisible windows
+/// on VMs, legacy GPUs, or forced-Quality RDP sessions).
+pub fn has_hardware_dx12_adapter() -> bool {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(|| unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return false;
+        };
+        let mut idx = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(idx) {
+            idx = idx.saturating_add(1);
+            if let Ok(desc) = adapter.GetDesc1() {
+                let is_software = (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0;
+                if is_software {
+                    continue;
+                }
+                let mut probe: Option<ID3D12Device> = None;
+                let ok = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut probe).is_ok();
+                if ok {
+                    return true;
+                }
+            }
+        }
+        false
+    })
 }
 
 #[cfg(test)]

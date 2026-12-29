@@ -2,6 +2,7 @@
 name = "minkey-platform-win"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 description = "Native Windows low-level keyboard hook, atomic SendInput injector with browser autocomplete fix, foreground app watcher, caret locator, and dynamic System Tray for MinKey."
@@ -17,7 +18,10 @@ serde_json.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Security_Authorization",

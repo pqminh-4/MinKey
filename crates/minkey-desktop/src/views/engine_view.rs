@@ -826,6 +826,7 @@ fn option_card<'a>(
         .spacing(3),
     )
     .width(Length::Fill)
+    .height(Length::Fixed(74.0))
     .padding(Padding::from([10, 12]))
     .on_press(on_press)
     .style(move |_, status| {

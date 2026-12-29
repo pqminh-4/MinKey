@@ -26,8 +26,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MF_STRING, MF_UNCHECKED, MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, UnregisterClassW,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CANCELMODE, WM_DESTROY, WM_DPICHANGED,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CANCELMODE, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
+    WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
 };
 use windows::core::{PCSTR, PCWSTR};
 
@@ -583,6 +584,24 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_CLOSE => {
+            // Graceful external close (`taskkill /IM minkey-app.exe` or NSIS installer/uninstaller):
+            // signal the Iced daemon to flush config, unhook `WH_KEYBOARD_LL`, and exit cleanly (`P1-10`).
+            if let Some(state) = GLOBAL_TRAY_STATE.read().ok().and_then(|g| g.as_ref().cloned()) {
+                state.emit(PlatformEvent::RequestQuit);
+            }
+            LRESULT(0)
+        }
+        WM_QUERYENDSESSION => LRESULT(1),
+        WM_ENDSESSION => {
+            if wparam.0 != 0
+                && let Some(state) = GLOBAL_TRAY_STATE.read().ok().and_then(|g| g.as_ref().cloned())
+            {
+                state.invoke_sync_flush();
+                state.emit(PlatformEvent::RequestQuit);
+            }
+            LRESULT(0)
+        }
         WM_DPICHANGED => {
             unsafe { destroy_cached_tray_icons() };
             if let Some(state) = GLOBAL_TRAY_STATE.read().ok().and_then(|g| g.as_ref().cloned()) {
@@ -1035,74 +1054,74 @@ unsafe fn show_context_menu(hwnd: HWND, state: &SharedState) {
         let cmd = selected.0 as usize;
         match cmd {
             CMD_TOGGLE_VI => {
-                let mut c = state.engine_config();
-                c.vietnamese_enabled = !c.vietnamese_enabled;
-                state.update_engine_config_from_tray(c);
+                state.update_base_engine_config_from_tray(|c| {
+                    c.vietnamese_enabled = !c.vietnamese_enabled;
+                });
             }
             CMD_METHOD_TELEX => {
-                let mut c = state.engine_config();
-                c.input_method = InputMethod::Telex;
-                state.update_engine_config_from_tray(c);
+                state.update_base_engine_config_from_tray(|c| {
+                    c.input_method = InputMethod::Telex;
+                });
             }
             CMD_METHOD_SIMPLE_TELEX => {
-                let mut c = state.engine_config();
-                c.input_method = InputMethod::SimpleTelex;
-                state.update_engine_config_from_tray(c);
+                state.update_base_engine_config_from_tray(|c| {
+                    c.input_method = InputMethod::SimpleTelex;
+                });
             }
             CMD_METHOD_VNI => {
-                let mut c = state.engine_config();
-                c.input_method = InputMethod::Vni;
-                state.update_engine_config_from_tray(c);
+                state.update_base_engine_config_from_tray(|c| {
+                    c.input_method = InputMethod::Vni;
+                });
             }
             CMD_METHOD_VIQR => {
-                let mut c = state.engine_config();
-                c.input_method = InputMethod::Viqr;
-                state.update_engine_config_from_tray(c);
+                state.update_base_engine_config_from_tray(|c| {
+                    c.input_method = InputMethod::Viqr;
+                });
             }
             CMD_METHOD_CUSTOM => {
-                let mut c = state.engine_config();
-                c.input_method = InputMethod::Custom;
-                state.update_engine_config_from_tray(c);
+                state.update_base_engine_config_from_tray(|c| {
+                    c.input_method = InputMethod::Custom;
+                });
             }
             CMD_CHARSET_UNICODE => {
-                let mut c = state.engine_config();
-                c.charset = Charset::Unicode;
-                state.update_engine_config_from_tray(c);
+                state.update_base_engine_config_from_tray(|c| {
+                    c.charset = Charset::Unicode;
+                });
             }
             CMD_CHARSET_NFD => {
-                let mut c = state.engine_config();
-                c.charset = Charset::UnicodeComposite;
-                state.update_engine_config_from_tray(c);
+                state.update_base_engine_config_from_tray(|c| {
+                    c.charset = Charset::UnicodeComposite;
+                });
             }
             CMD_CHARSET_VNI => {
-                let mut c = state.engine_config();
-                c.charset = Charset::VniWindows;
-                state.update_engine_config_from_tray(c);
+                state.update_base_engine_config_from_tray(|c| {
+                    c.charset = Charset::VniWindows;
+                });
             }
             CMD_CHARSET_TCVN3 => {
-                let mut c = state.engine_config();
-                c.charset = Charset::Tcvn3;
-                state.update_engine_config_from_tray(c);
+                state.update_base_engine_config_from_tray(|c| {
+                    c.charset = Charset::Tcvn3;
+                });
             }
             CMD_CHARSET_CP1258 => {
-                let mut c = state.engine_config();
-                c.charset = Charset::Cp1258;
-                state.update_engine_config_from_tray(c);
+                state.update_base_engine_config_from_tray(|c| {
+                    c.charset = Charset::Cp1258;
+                });
             }
             CMD_TONE_MODERN => {
-                let mut c = state.engine_config();
-                c.tone_style = ToneStyle::Modern;
-                state.update_engine_config_from_tray(c);
+                state.update_base_engine_config_from_tray(|c| {
+                    c.tone_style = ToneStyle::Modern;
+                });
             }
             CMD_TONE_TRADITIONAL => {
-                let mut c = state.engine_config();
-                c.tone_style = ToneStyle::Traditional;
-                state.update_engine_config_from_tray(c);
+                state.update_base_engine_config_from_tray(|c| {
+                    c.tone_style = ToneStyle::Traditional;
+                });
             }
             CMD_TOGGLE_SNIPPETS => {
-                let mut c = state.engine_config();
-                c.snippets_enabled = !c.snippets_enabled;
-                state.update_engine_config_from_tray(c);
+                state.update_base_engine_config_from_tray(|c| {
+                    c.snippets_enabled = !c.snippets_enabled;
+                });
             }
             CMD_QUICK_CONVERT_CLIP => {
                 state.emit(PlatformEvent::TrayQuickAction(
@@ -1110,9 +1129,9 @@ unsafe fn show_context_menu(hwnd: HWND, state: &SharedState) {
                 ));
             }
             CMD_SMART_ENGLISH => {
-                let mut c = state.engine_config();
-                c.smart_english_restore = !c.smart_english_restore;
-                state.update_engine_config_from_tray(c);
+                state.update_base_engine_config_from_tray(|c| {
+                    c.smart_english_restore = !c.smart_english_restore;
+                });
             }
             CMD_BROWSER_FIX => {
                 let mut p = state.platform_settings();

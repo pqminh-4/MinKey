@@ -47,14 +47,29 @@ pub fn log_line(level: &str, message: &str) {
 
 /// Reads the trailing `max_lines` of MinKey's diagnostic log for the in-app Diagnostic Viewer (`FEAT-11`).
 pub fn read_recent_logs(max_lines: usize) -> String {
+    read_recent_logs_localized(max_lines, true)
+}
+
+/// Localized variant of [`read_recent_logs`] (`P1-04`).
+pub fn read_recent_logs_localized(max_lines: usize, is_vi: bool) -> String {
     let Ok(raw) = fs::read_to_string(log_file_path()) else {
-        return "Chưa có nhật ký sự kiện nào trong phiên này.".to_string();
+        return if is_vi {
+            "Chưa có nhật ký sự kiện nào trong phiên này."
+        } else {
+            "No diagnostic events recorded yet in this session."
+        }
+        .to_string();
     };
     let lines: Vec<&str> = raw.lines().collect();
     let start = lines.len().saturating_sub(max_lines);
     let tail = lines[start..].join("\n");
     if tail.trim().is_empty() {
-        "Nhật ký hiện đang trống.".to_string()
+        if is_vi {
+            "Nhật ký hiện đang trống."
+        } else {
+            "Diagnostic log is currently empty."
+        }
+        .to_string()
     } else {
         tail
     }

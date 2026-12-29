@@ -27,9 +27,9 @@ pub fn validate_cli_model_arg(model: &str) -> Result<Option<&str>, AiError> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '/'))
     {
-        return Err(AiError::Network(
-            "Tên Model CLI không hợp lệ (không bắt đầu bằng '-' và chỉ cho phép chữ, số, . _ - : /)."
-                .to_string(),
+        return Err(AiError::localized(
+            "Tên Model CLI không hợp lệ (không bắt đầu bằng '-' và chỉ cho phép chữ, số, . _ - : /).",
+            "Invalid CLI model name (must not start with '-' and may only contain letters, digits, or . _ - : /).",
         ));
     }
     Ok(Some(trimmed))
@@ -277,6 +277,11 @@ fn find_binary_candidates(candidates: &[String]) -> Option<PathBuf> {
 /// Opens a visible **de-elevated** Standard-User PowerShell window (from `System32`, using Base64
 /// `-EncodedCommand`) guiding the user through official Google / ChatGPT browser OAuth login.
 pub fn launch_cli_login_terminal(cli_provider: &str) -> Result<(), String> {
+    launch_cli_login_terminal_localized(cli_provider, true)
+}
+
+/// Localized variant of [`launch_cli_login_terminal`] (`P1-04`).
+pub fn launch_cli_login_terminal_localized(cli_provider: &str, is_vi: bool) -> Result<(), String> {
     let script = match cli_provider {
         "gemini_cli" => match find_google_cli() {
             Some((GoogleCliKind::Antigravity, path)) => {
@@ -305,7 +310,14 @@ pub fn launch_cli_login_terminal(cli_provider: &str) -> Result<(), String> {
                 "if (Get-Command npm -ErrorAction SilentlyContinue) { Write-Host 'Dang cai dat OpenAI Codex CLI chinh chu (@openai/codex)...' -ForegroundColor Cyan; npm install -g @openai/codex; if ($LASTEXITCODE -eq 0) { codex login } } else { Write-Host 'Chua phat hien Node.js / npm tren may. Dang mo trang tai Node.js LTS (https://nodejs.org)...' -ForegroundColor Yellow; Start-Process 'https://nodejs.org' }".to_string()
             }
         }
-        _ => return Err("Provider CLI không hợp lệ.".to_string()),
+        _ => {
+            return Err(if is_vi {
+                "Provider CLI không hợp lệ."
+            } else {
+                "Invalid CLI provider."
+            }
+            .to_string());
+        }
     };
 
     #[cfg(target_os = "windows")]
@@ -317,21 +329,38 @@ pub fn launch_cli_login_terminal(cli_provider: &str) -> Result<(), String> {
         if minkey_platform_win::is_running_as_admin() {
             return minkey_platform_win::spawn_unelevated_process(&ps_exe, &raw_args, false)
                 .map_err(|e| {
-                    format!(
-                        "Không thể hạ quyền xuống Standard User để mở PowerShell đăng nhập ({e}). Vì lý do bảo mật, MinKey từ chối mở terminal đăng nhập bằng quyền Administrator."
-                    )
+                    if is_vi {
+                        format!(
+                            "Không thể hạ quyền xuống Standard User để mở PowerShell đăng nhập ({e}). Vì lý do bảo mật, MinKey từ chối mở terminal đăng nhập bằng quyền Administrator."
+                        )
+                    } else {
+                        format!(
+                            "Cannot de-elevate to Standard User to open login PowerShell ({e}). For security, MinKey refuses to open a login terminal as Administrator."
+                        )
+                    }
                 });
         }
         std::process::Command::new(&ps_exe)
             .args(["-NoExit", "-EncodedCommand", &encoded])
             .spawn()
-            .map_err(|e| format!("Không thể mở PowerShell đăng nhập: {e}"))?;
+            .map_err(|e| {
+                if is_vi {
+                    format!("Không thể mở PowerShell đăng nhập: {e}")
+                } else {
+                    format!("Failed to launch login PowerShell: {e}")
+                }
+            })?;
         Ok(())
     }
     #[cfg(not(target_os = "windows"))]
     {
         let _ = script;
-        Err("Chỉ hỗ trợ mở terminal đăng nhập tự động trên Windows.".to_string())
+        Err(if is_vi {
+            "Chỉ hỗ trợ mở terminal đăng nhập tự động trên Windows."
+        } else {
+            "Automatic CLI login terminal is only supported on Windows."
+        }
+        .to_string())
     }
 }
 
@@ -358,8 +387,9 @@ pub async fn run_gemini_cli_cancellable(
     }
     let valid_model = validate_cli_model_arg(model)?;
     let (kind, bin) = find_google_cli().ok_or_else(|| {
-        AiError::Network(
-            "Chưa cài Google Antigravity CLI (`agy`). Hãy bấm nút 'Cài đặt & Đăng nhập Google CLI' trong mục AI Inline Assistant hoặc dùng Gemini Web.".to_string(),
+        AiError::localized(
+            "Chưa cài Google Antigravity CLI (`agy`). Hãy bấm nút 'Cài đặt & Đăng nhập Google CLI' trong mục AI Inline Assistant hoặc dùng Gemini Web.",
+            "Google Antigravity CLI (`agy`) is not installed. Click 'Install & Sign in Google CLI' in AI Inline Assistant settings or switch to Gemini Web.",
         )
     })?;
 
@@ -448,8 +478,9 @@ pub async fn run_gemini_cli_cancellable(
             if output.exit_code != 0 {
                 let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
                 if stderr.contains("no longer supported") || stderr.contains("antigravity.google") {
-                    return Err(AiError::Network(
-                        "Google đã ngừng hỗ trợ đăng nhập tài khoản cá nhân trên `gemini` CLI cũ và chuyển sang Antigravity CLI (`agy` tại https://antigravity.google). Hãy cài Antigravity CLI để MinKey tự nhận diện `agy.exe`, hoặc chuyển sang Gemini Web / Codex CLI.".to_string(),
+                    return Err(AiError::localized(
+                        "Google đã ngừng hỗ trợ đăng nhập tài khoản cá nhân trên `gemini` CLI cũ và chuyển sang Antigravity CLI (`agy` tại https://antigravity.google). Hãy cài Antigravity CLI để MinKey tự nhận diện `agy.exe`, hoặc chuyển sang Gemini Web / Codex CLI.",
+                        "Google deprecated personal sign-in on legacy `gemini` CLI in favor of Antigravity CLI (`agy` at https://antigravity.google). Install Antigravity CLI or switch to Gemini Web / Codex CLI.",
                     ));
                 }
                 let detail = if stderr.is_empty() {
@@ -482,6 +513,21 @@ pub async fn run_gemini_cli_cancellable(
 }
 
 fn app_private_temp_dir() -> PathBuf {
+    // When running elevated under Over-the-Shoulder UAC, prefer the desktop Explorer user's
+    // own `AppData\Local\MinKey\tmp` so de-elevated Antigravity/Gemini & Codex CLIs have write access (`P1-06`).
+    #[cfg(target_os = "windows")]
+    if minkey_platform_win::is_running_as_admin()
+        && let Some(profile_dir) = minkey_platform_win::query_explorer_user_profile_dir()
+    {
+        let dir = profile_dir
+            .join("AppData")
+            .join("Local")
+            .join("MinKey")
+            .join("tmp");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            return dir;
+        }
+    }
     if let Some(local) = env::var_os("LOCALAPPDATA") {
         let dir = PathBuf::from(local).join("MinKey").join("tmp");
         if std::fs::create_dir_all(&dir).is_ok() {
@@ -512,8 +558,9 @@ pub async fn run_codex_cli_cancellable(
     }
     let valid_model = validate_cli_model_arg(model)?;
     let bin = find_cli_binary("codex").ok_or_else(|| {
-        AiError::Network(
-            "Chưa cài OpenAI Codex CLI (`@openai/codex`). Hãy bấm nút 'Cài đặt & Đăng nhập ChatGPT' trong mục AI Inline Assistant.".to_string(),
+        AiError::localized(
+            "Chưa cài OpenAI Codex CLI (`@openai/codex`). Hãy bấm nút 'Cài đặt & Đăng nhập ChatGPT' trong mục AI Inline Assistant.",
+            "OpenAI Codex CLI (`@openai/codex`) is not installed. Click 'Install & Sign in ChatGPT' in AI Inline Assistant settings.",
         )
     })?;
 
@@ -545,7 +592,10 @@ pub async fn run_codex_cli_cancellable(
         }
     }
     let out_file = out_file.ok_or_else(|| {
-        AiError::Network("Không thể tạo tệp tạm an toàn cho Codex CLI.".to_string())
+        AiError::localized(
+            "Không thể tạo tệp tạm an toàn cho Codex CLI.",
+            "Failed to create a secure temporary output file for Codex CLI.",
+        )
     })?;
     let _out_guard = TempFileGuard(out_file.clone());
 
@@ -760,7 +810,12 @@ async fn run_cli_invocation(
                 )
             })
             .await
-            .map_err(|e| AiError::Network(format!("Lỗi luồng thực thi {label_owned}: {e}")))?;
+            .map_err(|e| {
+                AiError::localized(
+                    format!("Lỗi luồng thực thi {label_owned}: {e}"),
+                    format!("Worker thread error running {label_owned}: {e}"),
+                )
+            })?;
 
             let (exit_code, stdout, stderr) = match res {
                 Ok(v) => v,
@@ -843,9 +898,12 @@ async fn run_with_piped_stdin(
     }
 
     cmd.kill_on_drop(true);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| AiError::Network(format!("Không thể khởi chạy {label}: {e}")))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        AiError::localized(
+            format!("Không thể khởi chạy {label}: {e}"),
+            format!("Failed to launch {label}: {e}"),
+        )
+    })?;
 
     #[cfg(target_os = "windows")]
     let job_guard = child.id().and_then(KillTreeJobGuard::attach_pid);
@@ -900,7 +958,10 @@ async fn run_with_piped_stdin(
             drop(job_guard);
             stdout_task.abort();
             stderr_task.abort();
-            return Err(AiError::Network(format!("Lỗi chờ tiến trình {label}: {e}")));
+            return Err(AiError::localized(
+                format!("Lỗi chờ tiến trình {label}: {e}"),
+                format!("Error waiting for {label} process: {e}"),
+            ));
         }
         Err(_) => {
             let _ = child.kill().await;
@@ -908,10 +969,10 @@ async fn run_with_piped_stdin(
             drop(job_guard);
             stdout_task.abort();
             stderr_task.abort();
-            return Err(AiError::Network(format!(
-                "{label} hết thời gian chờ ({}s).",
-                timeout.as_secs()
-            )));
+            return Err(AiError::localized(
+                format!("{label} hết thời gian chờ ({}s).", timeout.as_secs()),
+                format!("{label} timed out after {}s.", timeout.as_secs()),
+            ));
         }
     };
 
@@ -997,35 +1058,79 @@ pub fn build_web_companion_prompt(
     action: &crate::actions::AiQuickAction,
     input_text: &str,
 ) -> String {
+    build_web_companion_prompt_localized(action, input_text, true)
+}
+
+/// Localized variant of [`build_web_companion_prompt`] (`P1-04`).
+pub fn build_web_companion_prompt_localized(
+    action: &crate::actions::AiQuickAction,
+    input_text: &str,
+    is_vi: bool,
+) -> String {
     use crate::actions::AiQuickAction;
-    match action {
-        AiQuickAction::RestoreAccentsAndFix => format!(
-            "Hãy thêm dấu tiếng Việt chính xác và sửa lỗi chính tả cho đoạn văn sau (chỉ trả về duy nhất kết quả đã sửa, không giải thích thêm):\n\n{input_text}"
-        ),
-        AiQuickAction::TranslateBilingual => format!(
-            "Hãy dịch tự nhiên đoạn văn sau (nếu là tiếng Việt thì dịch sang tiếng Anh, nếu là tiếng Anh thì dịch sang tiếng Việt; chỉ trả về bản dịch):\n\n{input_text}"
-        ),
-        AiQuickAction::RewriteProfessional => format!(
-            "Hãy viết lại đoạn văn sau theo văn phong chuyên nghiệp, lịch sự cho công việc (giữ nguyên ngôn ngữ gốc, chỉ trả về kết quả):\n\n{input_text}"
-        ),
-        AiQuickAction::RewriteConcise => format!(
-            "Hãy viết lại đoạn văn sau ngắn gọn, súc tích hơn nhưng giữ đủ ý chính (chỉ trả về kết quả):\n\n{input_text}"
-        ),
-        AiQuickAction::Custom { instruction } => {
-            if input_text.trim().is_empty() {
-                instruction.trim().to_string()
-            } else {
-                format!("{}\n\nVăn bản:\n{}", instruction.trim(), input_text)
+    if is_vi {
+        match action {
+            AiQuickAction::RestoreAccentsAndFix => format!(
+                "Hãy thêm dấu tiếng Việt chính xác và sửa lỗi chính tả cho đoạn văn sau (chỉ trả về duy nhất kết quả đã sửa, không giải thích thêm):\n\n{input_text}"
+            ),
+            AiQuickAction::TranslateBilingual => format!(
+                "Hãy dịch tự nhiên đoạn văn sau (nếu là tiếng Việt thì dịch sang tiếng Anh, nếu là tiếng Anh thì dịch sang tiếng Việt; chỉ trả về bản dịch):\n\n{input_text}"
+            ),
+            AiQuickAction::RewriteProfessional => format!(
+                "Hãy viết lại đoạn văn sau theo văn phong chuyên nghiệp, lịch sự cho công việc (giữ nguyên ngôn ngữ gốc, chỉ trả về kết quả):\n\n{input_text}"
+            ),
+            AiQuickAction::RewriteConcise => format!(
+                "Hãy viết lại đoạn văn sau ngắn gọn, súc tích hơn nhưng giữ đủ ý chính (chỉ trả về kết quả):\n\n{input_text}"
+            ),
+            AiQuickAction::Custom { instruction } => {
+                if input_text.trim().is_empty() {
+                    instruction.trim().to_string()
+                } else {
+                    format!("{}\n\nVăn bản:\n{}", instruction.trim(), input_text)
+                }
+            }
+        }
+    } else {
+        match action {
+            AiQuickAction::RestoreAccentsAndFix => format!(
+                "Restore accurate Vietnamese diacritics and fix spelling/grammar for the following text (return ONLY the corrected text, no commentary):\n\n{input_text}"
+            ),
+            AiQuickAction::TranslateBilingual => format!(
+                "Translate the following text naturally (Vietnamese to English, or English to Vietnamese; return ONLY the translation):\n\n{input_text}"
+            ),
+            AiQuickAction::RewriteProfessional => format!(
+                "Rewrite the following text in a professional, polite tone for work (keep the original language, return ONLY the rewritten text):\n\n{input_text}"
+            ),
+            AiQuickAction::RewriteConcise => format!(
+                "Make the following text more concise while preserving all key meaning (keep the original language, return ONLY the result):\n\n{input_text}"
+            ),
+            AiQuickAction::Custom { instruction } => {
+                if input_text.trim().is_empty() {
+                    instruction.trim().to_string()
+                } else {
+                    format!("{}\n\nText:\n{}", instruction.trim(), input_text)
+                }
             }
         }
     }
 }
 
-/// Builds the official Web Companion URL for `chatgpt_web` (with `?q=...` auto-prompt) or `gemini_web`.
+/// Builds the official Web Companion URL for `chatgpt_web` or `gemini_web`.
+/// By default (`P2-10`), `chatgpt_web` opens clean `https://chatgpt.com` without attaching user text
+/// to URL query parameters (preventing sensitive text from leaking into browser history & proxy logs).
 pub fn build_web_companion_url(provider: &str, prompt: &str) -> String {
+    build_web_companion_url_with_options(provider, prompt, false)
+}
+
+/// Builds the Web Companion URL with optional opt-in `?q=...` query prefill for `chatgpt_web`.
+pub fn build_web_companion_url_with_options(
+    provider: &str,
+    prompt: &str,
+    allow_chatgpt_url_prefill: bool,
+) -> String {
     match provider {
         "chatgpt_web" => {
-            if prompt.trim().is_empty() {
+            if !allow_chatgpt_url_prefill || prompt.trim().is_empty() {
                 "https://chatgpt.com".to_string()
             } else {
                 let encoded = url_encode_query(prompt);

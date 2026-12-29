@@ -53,9 +53,16 @@ impl Compositor {
         shell: Shell,
     ) -> Result<Self, Error> {
         #[cfg(target_os = "windows")]
+        let disable_direct_comp = std::env::var("MINKEY_DISABLE_DIRECT_COMPOSITION")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        #[cfg(target_os = "windows")]
         let backend_options = wgpu::BackendOptions {
             dx12: wgpu::Dx12BackendOptions {
-                presentation_system: wgpu::wgt::Dx12SwapchainKind::DxgiFromVisual,
+                presentation_system: if disable_direct_comp {
+                    wgpu::wgt::Dx12SwapchainKind::DxgiFromHwnd
+                } else {
+                    wgpu::wgt::Dx12SwapchainKind::DxgiFromVisual
+                },
                 ..wgpu::Dx12BackendOptions::default()
             },
             ..wgpu::BackendOptions::default()

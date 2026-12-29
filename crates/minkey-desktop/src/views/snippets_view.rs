@@ -7,7 +7,7 @@ use iced::{Alignment, Element, Length, Padding};
 use minkey_core::{SnippetContext, SnippetEntry, SnippetStore};
 
 use crate::app::{Message, MinKeyApp, editor_text_trimmed_end_nl};
-use crate::i18n::tr;
+use crate::i18n::{matches_vi_query, tr};
 use crate::icons::{IconKind, icon};
 use crate::theme::{
     PaletteTokens, danger_button_style, ghost_button_style, primary_button_style,
@@ -300,7 +300,7 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
         ));
     }
 
-    let query = app.snippet_search.trim().to_ascii_lowercase();
+    let query = app.snippet_search.trim();
     let mut rows_col = column![].spacing(6).width(Length::Fill);
     let mut count = 0usize;
 
@@ -316,9 +316,9 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
             continue;
         }
         if !query.is_empty()
-            && !entry.trigger.to_ascii_lowercase().contains(&query)
-            && !entry.expansion.to_ascii_lowercase().contains(&query)
-            && !entry_cat.to_ascii_lowercase().contains(&query)
+            && !matches_vi_query(&entry.trigger, query)
+            && !matches_vi_query(&entry.expansion, query)
+            && !matches_vi_query(entry_cat, query)
         {
             continue;
         }

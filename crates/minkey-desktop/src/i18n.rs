@@ -160,6 +160,21 @@ pub fn action_short_label(action: &AiQuickAction, is_vi: bool) -> String {
     }
 }
 
+/// Unicode case-insensitive & Vietnamese accent-insensitive substring search (`P2-06`).
+/// Matches `"Bộ gõ Tiếng Việt"` with `"bo go"`, `"Ếch"` with `"ếch"`, and `"Đổi"` with `"doi"`.
+pub fn matches_vi_query(haystack: &str, needle: &str) -> bool {
+    let q = needle.trim();
+    if q.is_empty() {
+        return true;
+    }
+    let h_lower = haystack.to_lowercase();
+    let q_lower = q.to_lowercase();
+    if h_lower.contains(&q_lower) {
+        return true;
+    }
+    minkey_core::strip_diacritics(&h_lower).contains(&minkey_core::strip_diacritics(&q_lower))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,5 +270,10 @@ mod tests {
             hotkey_display_localized(&CustomHotkey::disabled(), false),
             "Disabled"
         );
+        assert!(matches_vi_query("Bộ gõ Tiếng Việt", "bo go"));
+        assert!(matches_vi_query("Kiểm tra cập nhật MinKey", "cap nhat"));
+        assert!(matches_vi_query("Ếch ngồi đáy giếng", "ếch"));
+        assert!(matches_vi_query("Đổi ngôn ngữ", "doi ngon ngu"));
+        assert!(!matches_vi_query("Bộ gõ Tiếng Việt", "ollama"));
     }
 }

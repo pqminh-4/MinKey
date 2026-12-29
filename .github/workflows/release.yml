@@ -84,7 +84,7 @@ jobs:
           $setup = Join-Path $outDir "MinKey_${ver}_x64-setup.exe"
           $binPath = Join-Path (Get-Location) "target/release/minkey-app.exe"
           $viVer = (($ver -split '-')[0]) + ".0"
-          & $nsisExe "/DAPP_VERSION=$ver" "/DAPP_VI_VERSION=$viVer" "/DBIN_PATH=$binPath" "/DOUT_FILE=$setup" "packaging/installer.nsi"
+          & $nsisExe "/INPUTCHARSET" "UTF8" "/DAPP_VERSION=$ver" "/DAPP_VI_VERSION=$viVer" "/DBIN_PATH=$binPath" "/DOUT_FILE=$setup" "packaging/installer.nsi"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # End-to-end 64-bit NSIS silent install & uninstall smoke test (ZERO secrets in env).
@@ -97,6 +97,12 @@ jobs:
           $installDir = "C:\Program Files\MinKey"
           $uninstKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MinKey"
 
+          # Verify NSIS UTF-8 compilation preserved Unicode metadata (no ACP Mojibake)
+          $peProductName = (Get-Item $setup).VersionInfo.ProductName
+          if (-not $peProductName.Contains([char]0x2014) -or $peProductName.Contains([char]0x00E2)) {
+            throw "NSIS installer PE ProductName appears mojibake-corrupted: '$peProductName'"
+          }
+
           $proc = Start-Process -FilePath $setup -ArgumentList "/S" -Wait -PassThru
           if ($proc.ExitCode -ne 0) { throw "Silent NSIS install failed with code $($proc.ExitCode)" }
           if (-not (Test-Path (Join-Path $installDir "minkey-app.exe"))) {
@@ -104,6 +110,10 @@ jobs:
           }
           if (-not (Test-Path $uninstKey)) {
             throw "Expected native 64-bit Uninstall registry key missing at $uninstKey"
+          }
+          $regDisplayName = (Get-ItemProperty -Path $uninstKey -Name "DisplayName").DisplayName
+          if (-not $regDisplayName.Contains([char]0x2014) -or $regDisplayName.Contains([char]0x00E2)) {
+            throw "Uninstall DisplayName appears mojibake-corrupted: '$regDisplayName'"
           }
           $running = Get-Process -Name "minkey-app" -ErrorAction SilentlyContinue
           if ($running) {

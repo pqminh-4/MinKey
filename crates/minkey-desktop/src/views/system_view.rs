@@ -107,7 +107,7 @@ fn view_perf_theme<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Mess
     ));
 
     let hw_footer = row![
-        text(hw.recommendation_reason.as_str())
+        text(hw.recommendation_reason_localized(is_vi))
             .size(11.5)
             .color(p.text_secondary)
             .width(Length::Fill),
@@ -421,12 +421,22 @@ fn view_convert_profiles<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a
             toggler(app.conv_strip_diacritics)
                 .label(tr(
                     is_vi,
-                    "Loại bỏ toàn bộ dấu tiếng Việt",
-                    "Strip all Vietnamese diacritics",
+                    "Loại bỏ dấu tiếng Việt",
+                    "Strip Vietnamese diacritics",
                 ))
                 .size(17.0)
                 .text_size(11.5)
                 .on_toggle(Message::ConvStripChanged)
+                .style(toggler_style(p)),
+            toggler(app.store.preserve_rtf_clipboard)
+                .label(tr(
+                    is_vi,
+                    "Giữ định dạng RTF (Clipboard)",
+                    "Preserve RTF formatting",
+                ))
+                .size(17.0)
+                .text_size(11.5)
+                .on_toggle(Message::SetPreserveRtfClipboard)
                 .style(toggler_style(p)),
             space::horizontal(),
             button(text(tr(is_vi, "Tự nhận diện mã", "Auto-Detect")).size(11.5))
@@ -1199,6 +1209,7 @@ fn theme_mode_card<'a>(
         .align_y(Alignment::Center),
     )
     .width(Length::Fill)
+    .height(Length::Fixed(80.0))
     .padding(Padding::from([10, 12]))
     .on_press(Message::SetTheme(theme_id.to_string()))
     .style(move |_, status| {

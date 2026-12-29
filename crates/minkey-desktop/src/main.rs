@@ -18,9 +18,11 @@ use iced::Font;
 use minkey_platform_win::{
     PlatformService, SharedState, SingleInstanceGuard, accent_name_to_id,
     can_use_elevated_auto_start, detect_hardware_profile, disable_windows_restart_manager,
-    is_running_as_admin, query_windows_apps_use_light_theme, reconcile_auto_start_silent,
-    request_relaunch_as_admin_with_args, resolve_effective_performance_mode,
-    signal_existing_instance_open_dashboard, try_handle_autostart_helper_cli,
+    has_hardware_dx12_adapter, is_over_the_shoulder_uac, is_running_as_admin,
+    query_windows_apps_use_light_theme, reconcile_auto_start_silent,
+    request_relaunch_as_admin_with_args, resolve_effective_performance_mode, set_startup_ui_is_vi,
+    signal_existing_instance_open_dashboard, spawn_unelevated_command_captured,
+    spawn_unelevated_process, try_handle_autostart_helper_cli,
 };
 
 use crate::app::{DaemonBootBridge, MinKeyApp, install_runtime_bridge};
@@ -28,13 +30,9 @@ use crate::config_store::{PersistentStore, resolve_is_dark_theme};
 use crate::updater::{cleanup_old_portable_exe, cleanup_stale_update_installers};
 
 const FONT_INTER_REGULAR: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
-const FONT_INTER_MEDIUM: &[u8] = include_bytes!("../assets/fonts/Inter-Medium.ttf");
 const FONT_INTER_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.ttf");
-const FONT_INTER_BOLD: &[u8] = include_bytes!("../assets/fonts/Inter-Bold.ttf");
-const FONT_BVP_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/BeVietnamPro-SemiBold.ttf");
 const FONT_BVP_BOLD: &[u8] = include_bytes!("../assets/fonts/BeVietnamPro-Bold.ttf");
 const FONT_MONO_REGULAR: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
-const FONT_MONO_MEDIUM: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Medium.ttf");
 
 fn extract_arg_value(args: &[String], flag: &str) -> Option<String> {
     args.windows(2)
@@ -54,6 +52,31 @@ fn main() {
     // 0b. Headless Ed25519 release signature self-verification CLI (`--verify-update-sig ...`)
     if let Some(exit_code) = updater::try_handle_verify_update_sig_cli(&args) {
         std::process::exit(exit_code);
+    }
+
+    // 0c. Locale-independent Uninstaller user data & Windows Vault cleanup (`--purge-user-data`, `P1-05`/`P1-06`)
+    if args.iter().any(|a| a == "--purge-user-data") {
+        let no_deelevate = args.iter().any(|a| a == "--no-deelevate");
+        let _ = minkey_ai::purge_all_api_keys();
+        if let Some(roaming) = dirs::config_dir() {
+            let _ = std::fs::remove_dir_all(roaming.join("MinKey"));
+        }
+        if let Some(local) = dirs::data_local_dir() {
+            let _ = std::fs::remove_dir_all(local.join("MinKey"));
+        }
+        if !no_deelevate
+            && is_over_the_shoulder_uac()
+            && let Ok(exe) = std::env::current_exe()
+        {
+            let _ = spawn_unelevated_command_captured(
+                &exe,
+                "--purge-user-data --no-deelevate",
+                None,
+                None,
+                std::time::Duration::from_secs(5),
+            );
+        }
+        std::process::exit(0);
     }
 
     let wait_relaunch = args.iter().any(|a| a == "--relaunch");
@@ -86,6 +109,29 @@ fn main() {
     } else if wait_relaunch {
         // Clear any stale GPU fallback marker on explicit relaunch so `"auto"` mode never loops forever.
         diagnostics::clear_gpu_fallback_flag();
+    }
+
+    // 2b. OTA silent relaunch de-elevation (`P1-06`): NSIS runs as Admin, so when the user disabled
+    //     `auto_elevate_admin`, transparently re-spawn as Standard User before acquiring single-instance mutex!
+    if capture_preview_dir.is_none()
+        && wait_relaunch
+        && is_running_as_admin()
+        && !store.auto_elevate_admin
+        && !no_elevate
+        && let Ok(exe) = std::env::current_exe()
+    {
+        let mut raw_args = vec!["--relaunch", "--no-elevate"];
+        if cli_minimized {
+            raw_args.push("--minimized");
+        }
+        if force_lite_cli {
+            raw_args.push("--lite");
+        } else if force_quality_cli {
+            raw_args.push("--quality");
+        }
+        if spawn_unelevated_process(&exe, &raw_args.join(" "), false).is_ok() {
+            return;
+        }
     }
 
     // 2. Auto-elevate on cold manual launch when installed in Program Files and `auto_elevate_admin` is enabled
@@ -161,13 +207,30 @@ fn main() {
     // SAFETY: called strictly on the main thread BEFORE launching any Iced worker threads or tokio runtimes.
     // `wgpu_booting.flag` is intentionally skipped during headless `--minimized` tray startup so Windows
     // shutdown/reboot never triggers a false GPU crash fallback (cherry-picked from v0.7.1 d9281b8).
+    // Guard DirectComposition (`WS_EX_NOREDIRECTIONBITMAP` + `DxgiFromVisual`) strictly on real hardware
+    // DX12 outside RDP (`P0-02`) so VMs/legacy GPUs/Vulkan/GL fallback NEVER render black or invisible!
+    let forced_non_dx12 = std::env::var("WGPU_BACKEND").ok().is_some_and(|v| {
+        let t = v.trim();
+        !t.is_empty() && !t.eq_ignore_ascii_case("dx12") && !t.eq_ignore_ascii_case("primary")
+    });
+    let direct_composition_available = !is_lite
+        && !forced_non_dx12
+        && !hw_profile.is_remote_desktop
+        && has_hardware_dx12_adapter();
+
     if is_lite {
         unsafe {
             std::env::set_var("ICED_BACKEND", "tiny-skia");
+            std::env::set_var("MINKEY_DISABLE_DIRECT_COMPOSITION", "1");
         }
     } else {
         unsafe {
             std::env::remove_var("ICED_BACKEND");
+            if direct_composition_available {
+                std::env::remove_var("MINKEY_DISABLE_DIRECT_COMPOSITION");
+            } else {
+                std::env::set_var("MINKEY_DISABLE_DIRECT_COMPOSITION", "1");
+            }
         }
         if !cli_minimized {
             diagnostics::mark_wgpu_boot_starting();
@@ -185,7 +248,10 @@ fn main() {
     shared.set_ai_hotkey_enabled(ai_enabled);
     let win_uses_light = query_windows_apps_use_light_theme();
     let is_dark = resolve_is_dark_theme(&store.ui_theme, win_uses_light);
-    shared.set_ui_is_vi(store.ui_language != "en");
+    let initial_is_vi = store.ui_language != "en";
+    shared.set_ui_is_vi(initial_is_vi);
+    set_startup_ui_is_vi(initial_is_vi);
+    updater::set_updater_ui_is_vi(initial_is_vi);
     shared.set_hud_visual_prefs(is_lite, !is_dark, accent_name_to_id(&store.ui_accent));
 
     let (tx, rx) = mpsc::channel();
@@ -212,6 +278,7 @@ fn main() {
             store,
             hw_profile,
             launch_renderer_is_lite: is_lite,
+            direct_composition_available,
             start_minimized: cli_minimized,
             capture_preview_dir,
         },
@@ -224,13 +291,9 @@ fn main() {
         .theme(MinKeyApp::theme)
         .subscription(MinKeyApp::subscription)
         .font(FONT_INTER_REGULAR)
-        .font(FONT_INTER_MEDIUM)
         .font(FONT_INTER_SEMIBOLD)
-        .font(FONT_INTER_BOLD)
-        .font(FONT_BVP_SEMIBOLD)
         .font(FONT_BVP_BOLD)
         .font(FONT_MONO_REGULAR)
-        .font(FONT_MONO_MEDIUM)
         .default_font(Font::with_name("Inter"))
         .antialiasing(!is_lite)
         .run();

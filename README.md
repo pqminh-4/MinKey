@@ -23,7 +23,7 @@
   <img src="docs/assets/dashboard-preview.png" alt="MinKey — 100% Native Rust UI" width="880" />
 </p>
 
-## Tính năng Nổi bật (v0.6.2)
+## Tính năng Nổi bật (v0.9.0)
 
 ### 1. Giao diện 100% Native Rust — macOS Sequoia / Arc Tactile Craft (Không dùng WebView)
 - **Loại bỏ hoàn toàn WebView2 / Chromium / Node.js**: Toàn bộ giao diện được dựng thuần bằng **Rust (`iced 0.14`)**, khởi động tức thì, kéo thả cửa sổ siêu mượt và tiết kiệm **80–90% RAM** so với các ứng dụng nền trình duyệt.

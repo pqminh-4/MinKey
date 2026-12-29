@@ -2,6 +2,7 @@
 name = "minkey-desktop"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 description = "MinKey — 100% Native Rust Vietnamese IME (Iced Bento Control Center, Zero WebView)"

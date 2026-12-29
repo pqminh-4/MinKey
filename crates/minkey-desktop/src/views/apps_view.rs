@@ -10,7 +10,7 @@ use minkey_platform_win::AppInputRule;
 use crate::app::{
     AppRuleOpt, Message, MinKeyApp, OptionalCharsetOpt, OptionalMethodOpt, OptionalSnippetsOpt,
 };
-use crate::i18n::tr;
+use crate::i18n::{matches_vi_query, tr};
 use crate::icons::{IconKind, icon};
 use crate::theme::{
     PaletteTokens, danger_button_style, pick_list_menu_style, pick_list_style,
@@ -203,7 +203,7 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
             ));
     }
 
-    let filter = app.app_filter.trim().to_ascii_lowercase();
+    let filter = app.app_filter.trim();
     let mut list_col = column![].spacing(6).width(Length::Fill);
     let mut visible_count = 0usize;
 
@@ -213,12 +213,8 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
 
     for (exe, (title_opt, rule, has_explicit_rule, is_fg)) in merged {
         if !filter.is_empty()
-            && !exe.contains(&filter)
-            && !title_opt
-                .as_deref()
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .contains(&filter)
+            && !matches_vi_query(&exe, filter)
+            && !matches_vi_query(title_opt.as_deref().unwrap_or(""), filter)
         {
             continue;
         }
@@ -323,6 +319,26 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
         .spacing(10)
         .align_y(Alignment::Center);
 
+        let is_expanded = app.expanded_override_apps.contains(&exe);
+        let show_overrides =
+            rule != AppInputRule::BypassHook && (has_explicit_rule || has_override || is_fg || is_expanded);
+
+        if rule != AppInputRule::BypassHook && !(has_explicit_rule || has_override || is_fg) {
+            row_item = row_item.push(
+                button(
+                    text(if is_expanded {
+                        tr(is_vi, "Ghi đè ▴", "Overrides ▴")
+                    } else {
+                        tr(is_vi, "Ghi đè ▾", "Overrides ▾")
+                    })
+                    .size(10.5),
+                )
+                .padding(Padding::from([5, 8]))
+                .on_press(Message::ToggleAppOverridePanel(exe.clone()))
+                .style(secondary_button_style(p, 7.0)),
+            );
+        }
+
         if has_explicit_rule || has_override {
             row_item = row_item.push(
                 button(icon(IconKind::Trash, 13.0, p.err))
@@ -333,7 +349,7 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
         }
 
         let mut item_col = column![row_item].spacing(6).width(Length::Fill);
-        if rule != AppInputRule::BypassHook && (has_explicit_rule || has_override || is_fg) {
+        if show_overrides {
             let exe_cs = exe.clone();
             let exe_im = exe.clone();
             let exe_sn = exe.clone();

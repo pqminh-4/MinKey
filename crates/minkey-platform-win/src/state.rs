@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
@@ -150,6 +150,14 @@ pub struct PerAppOverride {
     pub charset: Option<Charset>,
     pub input_method: Option<InputMethod>,
     pub snippets_enabled: Option<bool>,
+}
+
+impl PerAppOverride {
+    pub const fn is_empty(&self) -> bool {
+        self.charset.is_none()
+            && self.input_method.is_none()
+            && self.snippets_enabled.is_none()
+    }
 }
 
 /// Lightweight profile summary mirrored to the native System Tray menu (`FEAT-06`).
@@ -453,12 +461,16 @@ pub struct SharedState {
     inner: Mutex<MutableCore>,
     /// Decoupled subscriber list so `emit()` never blocks or contends with the real-time `Engine` lock!
     subscribers: Mutex<Vec<Sender<PlatformEvent>>>,
+    /// Optional synchronous flush callback invoked on `WM_ENDSESSION` so Windows shutdown never loses stats/config.
+    sync_flush_handler: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     ctrl_shift_toggle: AtomicBool,
     alt_z_toggle: AtomicBool,
     alt_shift_toggle: AtomicBool,
     esc_restore_raw_word: AtomicBool,
     sound_feedback_on_switch: AtomicBool,
     ai_hotkey_enabled: AtomicBool,
+    /// `true` while the Dashboard Hotkey Recorder is capturing a new shortcut (suspends global hotkey interception).
+    hotkey_recording_active: AtomicBool,
     /// Packed `CustomHotkey` bitfields for lock-free hook matching (`enabled|ctrl|shift|alt|win|vk`).
     vi_toggle_custom_packed: AtomicU64,
     ai_hotkey_packed: AtomicU64,
@@ -552,12 +564,14 @@ impl SharedState {
                 last_key_at: None,
             }),
             subscribers: Mutex::new(Vec::new()),
+            sync_flush_handler: Mutex::new(None),
             ctrl_shift_toggle: AtomicBool::new(cs),
             alt_z_toggle: AtomicBool::new(az),
             alt_shift_toggle: AtomicBool::new(as_tog),
             esc_restore_raw_word: AtomicBool::new(esc_res),
             sound_feedback_on_switch: AtomicBool::new(sound_fb),
             ai_hotkey_enabled: AtomicBool::new(true),
+            hotkey_recording_active: AtomicBool::new(false),
             vi_toggle_custom_packed: AtomicU64::new(vi_custom_hk),
             ai_hotkey_packed: AtomicU64::new(ai_hk),
             quick_convert_hotkey_packed: AtomicU64::new(qc_hk),
@@ -595,6 +609,43 @@ impl SharedState {
     pub fn emit(&self, event: PlatformEvent) {
         self.lock_subscribers()
             .retain(|tx| tx.send(event.clone()).is_ok());
+    }
+
+    /// Registers a fast synchronous persistence callback invoked during `WM_ENDSESSION`.
+    pub fn set_sync_flush_handler<F>(&self, handler: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        if let Ok(mut guard) = self.sync_flush_handler.lock() {
+            *guard = Some(Arc::new(handler));
+        }
+    }
+
+    /// Runs the registered synchronous flush callback (if any), e.g. on Windows logoff/shutdown.
+    pub fn invoke_sync_flush(&self) {
+        let cb = self
+            .sync_flush_handler
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(f) = cb {
+            f();
+        }
+    }
+
+    fn update_has_clipboard_snippet_atomic(&self, has_clip: bool) {
+        let prev = self.has_clipboard_snippet.swap(has_clip, Ordering::Relaxed);
+        if !prev && has_clip {
+            crate::clipboard::request_clipboard_cache_refresh();
+        }
+    }
+
+    pub fn set_hotkey_recording_active(&self, active: bool) {
+        self.hotkey_recording_active.store(active, Ordering::Relaxed);
+    }
+
+    pub fn is_hotkey_recording_active(&self) -> bool {
+        self.hotkey_recording_active.load(Ordering::Relaxed)
     }
 
     pub fn is_ctrl_shift_toggle_enabled(&self) -> bool {
@@ -729,7 +780,7 @@ impl SharedState {
             return None;
         }
         let guard = self.lock_core();
-        compute_bypass_reason(&guard.platform_settings, &guard.current_app)
+        compute_bypass_reason(&guard.platform_settings, &guard.current_app, self.is_ui_vi())
     }
 
     pub fn is_browser_autocomplete_focused(&self) -> bool {
@@ -753,6 +804,79 @@ impl SharedState {
         self.lock_core().engine.config().clone()
     }
 
+    /// Returns the un-overridden profile base `EngineConfig` (excluding active `PerAppOverride`).
+    pub fn base_engine_config(&self) -> EngineConfig {
+        self.lock_core().base_engine_config.clone()
+    }
+
+    /// Atomically mutates the profile's `base_engine_config` from a System Tray action without
+    /// ever leaking the foreground app's `PerAppOverride` into the persisted global profile (`P0-03`).
+    /// If the user explicitly changed a field currently overridden for the foreground app
+    /// (`charset`, `input_method`, or `snippets_enabled`), that specific per-app field override is
+    /// cleared so the user's explicit tray selection takes immediate effect.
+    pub fn update_base_engine_config_from_tray<F>(&self, mutate: F)
+    where
+        F: FnOnce(&mut EngineConfig),
+    {
+        let (vi_changed, vi_enabled, exe, engine_snap, platform_snap) = {
+            let mut guard = self.lock_core();
+            let prev_effective_vi = guard.engine.config().vietnamese_enabled;
+            let before_base = guard.base_engine_config.clone();
+            let mut next_base = before_base.clone();
+            mutate(&mut next_base);
+
+            let exe = guard.current_app.exe_name.to_ascii_lowercase();
+            let vi = next_base.vietnamese_enabled;
+            if !exe.is_empty() {
+                if next_base.vietnamese_enabled != before_base.vietnamese_enabled {
+                    guard.remembered_app_modes.insert(exe.clone(), vi);
+                }
+                if let Some(ov) = guard.platform_settings.per_app_overrides.get_mut(&exe) {
+                    if next_base.charset != before_base.charset {
+                        ov.charset = None;
+                    }
+                    if next_base.input_method != before_base.input_method {
+                        ov.input_method = None;
+                    }
+                    if next_base.snippets_enabled != before_base.snippets_enabled {
+                        ov.snippets_enabled = None;
+                    }
+                    if ov.is_empty() {
+                        guard.platform_settings.per_app_overrides.remove(&exe);
+                    }
+                }
+            }
+
+            guard.base_engine_config = next_base.clone();
+            let effective = if self.self_window_focused.load(Ordering::Relaxed) {
+                next_base.clone()
+            } else {
+                apply_per_app_override(&next_base, &guard.platform_settings.per_app_overrides, &exe)
+            };
+            guard.engine.set_config(effective);
+            let has_clip = compute_has_clipboard_snippet(&guard.engine);
+            self.update_has_clipboard_snippet_atomic(has_clip);
+            (
+                prev_effective_vi != vi,
+                vi,
+                exe,
+                next_base,
+                guard.platform_settings.clone(),
+            )
+        };
+        if vi_changed {
+            self.emit(PlatformEvent::ModeChanged {
+                vietnamese_enabled: vi_enabled,
+                app_exe: exe,
+                hud_point: None,
+            });
+        }
+        self.emit(PlatformEvent::TrayConfigUpdated {
+            engine: engine_snap,
+            platform: platform_snap,
+        });
+    }
+
     pub fn update_engine_config(&self, cfg: EngineConfig) {
         let mode_changed = {
             let mut guard = self.lock_core();
@@ -770,7 +894,7 @@ impl SharedState {
             };
             guard.engine.set_config(effective);
             let has_clip = compute_has_clipboard_snippet(&guard.engine);
-            self.has_clipboard_snippet.store(has_clip, Ordering::Relaxed);
+            self.update_has_clipboard_snippet_atomic(has_clip);
             if prev_vi != vi { Some((vi, exe)) } else { None }
         };
         // Only flash the Floating Caret HUD when VI/EN mode actually changed!
@@ -800,7 +924,7 @@ impl SharedState {
             };
             guard.engine.set_config(effective);
             let has_clip = compute_has_clipboard_snippet(&guard.engine);
-            self.has_clipboard_snippet.store(has_clip, Ordering::Relaxed);
+            self.update_has_clipboard_snippet_atomic(has_clip);
             (prev_vi != vi, vi, exe, cfg, guard.platform_settings.clone())
         };
         if vi_changed {
@@ -838,12 +962,12 @@ impl SharedState {
                 effective.vietnamese_enabled = guard.engine.config().vietnamese_enabled;
                 guard.engine.set_config(effective);
                 let has_clip = compute_has_clipboard_snippet(&guard.engine);
-                self.has_clipboard_snippet.store(has_clip, Ordering::Relaxed);
+                self.update_has_clipboard_snippet_atomic(has_clip);
             }
             let reason = if self.self_window_focused.load(Ordering::Relaxed) {
                 None
             } else {
-                compute_bypass_reason(&guard.platform_settings, &guard.current_app)
+                compute_bypass_reason(&guard.platform_settings, &guard.current_app, self.is_ui_vi())
             };
             let bypass = reason.is_some();
             let prev = self.bypassed_now.swap(bypass, Ordering::Relaxed);
@@ -868,7 +992,7 @@ impl SharedState {
             let reason = if self.self_window_focused.load(Ordering::Relaxed) {
                 None
             } else {
-                compute_bypass_reason(&guard.platform_settings, &guard.current_app)
+                compute_bypass_reason(&guard.platform_settings, &guard.current_app, self.is_ui_vi())
             };
             let bypass = reason.is_some();
             let prev = self.bypassed_now.swap(bypass, Ordering::Relaxed);
@@ -919,7 +1043,7 @@ impl SharedState {
         let mut guard = self.lock_core();
         guard.engine.snippets_mut().set_entries(entries);
         let has_clip = compute_has_clipboard_snippet(&guard.engine);
-        self.has_clipboard_snippet.store(has_clip, Ordering::Relaxed);
+        self.update_has_clipboard_snippet_atomic(has_clip);
     }
 
     /// Lock-free O(1) check whether any enabled snippet references `{{clipboard}}`.
@@ -1082,7 +1206,7 @@ impl SharedState {
                 self.has_pending_buffer_mirror
                     .store(guard.engine.has_pending_buffer(), Ordering::Relaxed);
                 let has_clip = compute_has_clipboard_snippet(&guard.engine);
-                self.has_clipboard_snippet.store(has_clip, Ordering::Relaxed);
+                self.update_has_clipboard_snippet_atomic(has_clip);
             }
             if prev_bypass {
                 self.emit(PlatformEvent::BypassStateChanged {
@@ -1124,7 +1248,7 @@ impl SharedState {
                 }
             }
 
-            let reason = compute_bypass_reason(&guard.platform_settings, &app);
+            let reason = compute_bypass_reason(&guard.platform_settings, &app, self.is_ui_vi());
             let bypass = reason.is_some();
             let prev_bypass = self.bypassed_now.swap(bypass, Ordering::Relaxed);
             if prev_bypass != bypass {
@@ -1176,7 +1300,7 @@ impl SharedState {
             self.has_pending_buffer_mirror
                 .store(guard.engine.has_pending_buffer(), Ordering::Relaxed);
             let has_clip = compute_has_clipboard_snippet(&guard.engine);
-            self.has_clipboard_snippet.store(has_clip, Ordering::Relaxed);
+            self.update_has_clipboard_snippet_atomic(has_clip);
             guard.current_app = app.clone();
         }
 
@@ -1272,7 +1396,7 @@ impl SharedState {
     ) -> (KeyAction, InjectionMode, String) {
         let telemetry = self.telemetry_active.load(Ordering::Relaxed);
         let self_focused = self.self_window_focused.load(Ordering::Relaxed);
-        let (action, mode, exe, telemetry_ev) = {
+        let (action, mode, exe, telemetry_ev, stats_ev) = {
             let mut guard = self.lock_core();
             let _ = guard.sync_context_locked(
                 input_ctx,
@@ -1309,10 +1433,23 @@ impl SharedState {
             } else {
                 None
             };
-            (res.action, mode, exe, ev)
+            let stats_ev = if res.restored_to_english {
+                Some(PlatformEvent::TypingStatsDelta {
+                    vietnamese_words: 0,
+                    english_restores: 1,
+                    snippet_expansions: 0,
+                    chars_saved: 0,
+                })
+            } else {
+                None
+            };
+            (res.action, mode, exe, ev, stats_ev)
         };
         if let Some(ev) = telemetry_ev {
             self.emit(ev);
+        }
+        if let Some(sev) = stats_ev {
+            self.emit(sev);
         }
         (action, mode, exe)
     }
@@ -1372,56 +1509,34 @@ impl SharedState {
             let elapsed_us = start_ts.elapsed().as_micros() as u64;
             self.record_latency_us(elapsed_us);
 
-            // Lightweight productivity stats on word boundary commits (`FEAT-11`)
-            let stats = if !ch.is_alphanumeric() && prev_chars > 0 {
-                match &res.action {
-                    KeyAction::Replace {
-                        backspace_count,
-                        insert_text,
-                        ..
-                    } => {
-                        let ins_chars = insert_text.chars().count();
-                        if ins_chars > backspace_count + 2 {
-                            // Dynamic snippet expansion!
-                            let saved = ins_chars.saturating_sub(*backspace_count + 1) as u64;
-                            Some(PlatformEvent::TypingStatsDelta {
-                                vietnamese_words: 0,
-                                english_restores: 0,
-                                snippet_expansions: 1,
-                                chars_saved: saved,
-                            })
-                        } else if prev_has_vn && insert_text.is_ascii() {
-                            // Smart English auto-restore!
-                            Some(PlatformEvent::TypingStatsDelta {
-                                vietnamese_words: 0,
-                                english_restores: 1,
-                                snippet_expansions: 0,
-                                chars_saved: 0,
-                            })
-                        } else if prev_has_vn {
-                            Some(PlatformEvent::TypingStatsDelta {
-                                vietnamese_words: 1,
-                                english_restores: 0,
-                                snippet_expansions: 0,
-                                chars_saved: 0,
-                            })
-                        } else {
-                            None
-                        }
-                    }
-                    KeyAction::PassThrough => {
-                        if prev_has_vn {
-                            Some(PlatformEvent::TypingStatsDelta {
-                                vietnamese_words: 1,
-                                english_restores: 0,
-                                snippet_expansions: 0,
-                                chars_saved: 0,
-                            })
-                        } else {
-                            None
-                        }
-                    }
-                }
+            // Accurate productivity stats driven directly by `Engine::ProcessResult` flags (`P1-09`):
+            // captures mid-word Smart English restores (`window`, `document`, `shift`), Esc restores,
+            // and short dynamic snippets (`k` -> `ko`) accurately without fragile length heuristics!
+            let stats = if let Some(exp) = res.expanded_snippet.as_ref() {
+                let saved = exp
+                    .chars()
+                    .count()
+                    .saturating_sub(prev_chars) as u64;
+                Some(PlatformEvent::TypingStatsDelta {
+                    vietnamese_words: 0,
+                    english_restores: 0,
+                    snippet_expansions: 1,
+                    chars_saved: saved,
+                })
+            } else if res.restored_to_english {
+                Some(PlatformEvent::TypingStatsDelta {
+                    vietnamese_words: 0,
+                    english_restores: 1,
+                    snippet_expansions: 0,
+                    chars_saved: 0,
+                })
+            } else if !ch.is_alphanumeric() && prev_chars > 0 && prev_has_vn {
+                Some(PlatformEvent::TypingStatsDelta {
+                    vietnamese_words: 1,
+                    english_restores: 0,
+                    snippet_expansions: 0,
+                    chars_saved: 0,
+                })
             } else {
                 None
             };
@@ -1545,10 +1660,18 @@ fn find_rule_case_insensitive(
     })
 }
 
-fn compute_bypass_reason(settings: &PlatformSettings, app: &ForegroundAppInfo) -> Option<String> {
+fn compute_bypass_reason(
+    settings: &PlatformSettings,
+    app: &ForegroundAppInfo,
+    is_vi: bool,
+) -> Option<String> {
     if settings.game_fullscreen_bypass && app.is_fullscreen {
         let label = if app.exe_name.is_empty() {
-            "Ứng dụng toàn màn hình".to_string()
+            if is_vi {
+                "Ứng dụng toàn màn hình".to_string()
+            } else {
+                "Fullscreen application".to_string()
+            }
         } else {
             app.exe_name.clone()
         };
@@ -1753,5 +1876,156 @@ mod tests {
         let (act_c, _, _) = state.process_char_in_context('c', &snippet_ctx, caret_shift_ctx, t_later);
         assert_eq!(act_c, KeyAction::PassThrough);
         assert_eq!(state.lock_core().engine.current_word_utf8(), "c");
+    }
+
+    #[test]
+    fn test_tray_update_does_not_leak_per_app_override_into_base_config() {
+        let base = EngineConfig {
+            charset: Charset::Unicode,
+            input_method: InputMethod::Telex,
+            snippets_enabled: true,
+            ..Default::default()
+        };
+
+        let mut plat = PlatformSettings::default();
+        plat.per_app_overrides.insert(
+            "acad.exe".to_string(),
+            PerAppOverride {
+                charset: Some(Charset::Tcvn3),
+                input_method: None,
+                snippets_enabled: Some(false),
+            },
+        );
+
+        let state = SharedState::new(base, plat);
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.subscribe(tx);
+
+        // Switch foreground app to AutoCAD -> effective engine gets TCVN3 + snippets off
+        state.handle_foreground_app_change(ForegroundAppInfo {
+            exe_name: "acad.exe".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(state.engine_config().charset, Charset::Tcvn3);
+        assert!(!state.engine_config().snippets_enabled);
+
+        // 1. Toggle VI/EN from System Tray while AutoCAD is focused:
+        //    MUST NOT leak TCVN3 or snippets=false into base_engine_config (`P0-03`)!
+        state.update_base_engine_config_from_tray(|c| {
+            c.vietnamese_enabled = !c.vietnamese_enabled;
+        });
+        assert_eq!(state.base_engine_config().charset, Charset::Unicode);
+        assert!(state.base_engine_config().snippets_enabled);
+        // AutoCAD's override remains intact when only VI/EN was toggled
+        assert_eq!(state.engine_config().charset, Charset::Tcvn3);
+
+        // Verify emitted `TrayConfigUpdated` carries the clean base config (Unicode, snippets=true)
+        let mut saw_clean_tray_update = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let PlatformEvent::TrayConfigUpdated { engine, .. } = ev {
+                assert_eq!(engine.charset, Charset::Unicode);
+                assert!(engine.snippets_enabled);
+                saw_clean_tray_update = true;
+            }
+        }
+        assert!(saw_clean_tray_update);
+
+        // 2. Explicitly switching Charset from Tray to VniWindows clears the conflicting AutoCAD charset override
+        state.update_base_engine_config_from_tray(|c| {
+            c.charset = Charset::VniWindows;
+        });
+        assert_eq!(state.base_engine_config().charset, Charset::VniWindows);
+        assert_eq!(state.engine_config().charset, Charset::VniWindows);
+        // Unrelated snippets override for AutoCAD is preserved
+        assert!(!state.engine_config().snippets_enabled);
+    }
+
+    #[test]
+    fn test_sync_flush_handler_and_hotkey_recording_flag() {
+        let state = SharedState::default();
+        assert!(!state.is_hotkey_recording_active());
+        state.set_hotkey_recording_active(true);
+        assert!(state.is_hotkey_recording_active());
+        state.set_hotkey_recording_active(false);
+        assert!(!state.is_hotkey_recording_active());
+
+        let flushed = Arc::new(AtomicBool::new(false));
+        let flushed_clone = Arc::clone(&flushed);
+        state.set_sync_flush_handler(move || {
+            flushed_clone.store(true, Ordering::SeqCst);
+        });
+        state.invoke_sync_flush();
+        assert!(flushed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_accurate_typing_stats_mid_word_english_restore_esc_and_short_snippet() {
+        let cfg = EngineConfig {
+            input_method: InputMethod::Telex,
+            smart_english_restore: true,
+            snippets_enabled: true,
+            ..Default::default()
+        };
+        let state = SharedState::new(cfg, PlatformSettings::default());
+        state.set_snippets(vec![SnippetEntry {
+            trigger: "k".to_string(),
+            expansion: "ko".to_string(),
+            category: String::new(),
+            enabled: true,
+            case_sensitive: false,
+        }]);
+        let (tx, rx) = mpsc::channel();
+        state.subscribe(tx);
+
+        let ctx = SnippetContext {
+            timestamp: chrono::Local::now(),
+            clipboard_text: String::new(),
+        };
+        let win_ctx = InputWindowContext {
+            fg_hwnd: 7777,
+            focus_hwnd: Some(7778),
+            caret_hwnd: None,
+            click_seq: Some(1),
+        };
+        let t0 = Instant::now();
+
+        // 1. Mid-word Smart English auto-restore (`window` triggers mid-word before space!)
+        for ch in "window ".chars() {
+            let _ = state.process_char_in_context(ch, &ctx, win_ctx, t0);
+        }
+
+        // 2. Short snippet (`k` + space -> `ko`)
+        for ch in "k ".chars() {
+            let _ = state.process_char_in_context(ch, &ctx, win_ctx, t0);
+        }
+
+        // 3. Esc restore (`ma` + `s` -> `má`, then Esc -> restores `mas`)
+        for ch in "mas".chars() {
+            let _ = state.process_char_in_context(ch, &ctx, win_ctx, t0);
+        }
+        let _ = state.restore_raw_word_in_context(win_ctx, t0);
+
+        let mut total_en_restores = 0u64;
+        let mut total_snippets = 0u64;
+        let mut total_saved = 0u64;
+        while let Ok(ev) = rx.try_recv() {
+            if let PlatformEvent::TypingStatsDelta {
+                english_restores,
+                snippet_expansions,
+                chars_saved,
+                ..
+            } = ev
+            {
+                total_en_restores += english_restores;
+                total_snippets += snippet_expansions;
+                total_saved += chars_saved;
+            }
+        }
+        assert!(
+            total_en_restores >= 2,
+            "Expected both mid-word 'window' and Esc 'mas' restores to be counted (got {total_en_restores})"
+        );
+        assert_eq!(total_snippets, 1, "Short snippet `k -> ko` must be counted");
+        assert_eq!(total_saved, 1, "`k` (1 char) -> `ko` (2 chars) saves 1 char");
     }
 }

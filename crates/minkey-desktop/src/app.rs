@@ -14,16 +14,16 @@ use iced::{
     Alignment, Border, Element, Length, Padding, Point, Size, Subscription, Task, Theme, window,
 };
 use minkey_ai::{
-    AiQuickAction, AiRuntimeConfig, CancelToken, CliLoginStatus, build_web_companion_prompt,
-    build_web_companion_url, delete_api_key, detect_cli_status, has_api_key,
-    launch_cli_login_terminal, list_ollama_models, run_inline_action_cancellable,
-    run_inline_action_streaming_cancellable, save_api_key, test_provider_connection,
-    validate_ai_endpoint_url,
+    AiQuickAction, AiRuntimeConfig, CancelToken, CliLoginStatus,
+    build_web_companion_prompt_localized, build_web_companion_url_with_options, delete_api_key,
+    detect_cli_status, has_api_key, launch_cli_login_terminal_localized, list_ollama_models,
+    run_inline_action_cancellable, run_inline_action_streaming_cancellable, save_api_key,
+    test_provider_connection, validate_ai_endpoint_url,
 };
 use minkey_core::{
     Charset, CustomKeymap, EngineConfig, InputMethod, SnippetEntry, SnippetStore,
     SyllableBreakdown, TextCaseTransform, Tone, ToneStyle, VnLetter, breakdown_syllable,
-    convert_text, detect_charset,
+    convert_rtf_stream, convert_text, detect_charset,
 };
 use minkey_platform_win::{
     AppInputRule, AutoStartStatus, BackdropStatus, CapturedSelection, CustomHotkey,
@@ -31,17 +31,18 @@ use minkey_platform_win::{
     PlatformService, PlatformSettings, SharedState, SingleInstanceGuard, TrayProfileSummary,
     TrayQuickAction, accent_name_to_id, apply_native_glass_backdrop, can_use_elevated_auto_start,
     capture_inline_selection, clamp_hud_to_monitor_sized, commit_inline_replacement,
-    get_app_icon_data_url, get_monitor_dpi_at_point, is_running_as_admin, open_url_unelevated,
+    get_app_icon_rgba, get_monitor_dpi_at_point, is_running_as_admin, open_url_unelevated,
     query_auto_start_status, query_caret_or_cursor_point, query_windows_apps_use_light_theme,
-    read_clipboard_text, recheck_foreground_app, refocus_window, request_relaunch_as_admin,
-    resolve_effective_performance_mode, set_auto_start_configured, set_window_position_physical,
-    write_clipboard_text,
+    read_clipboard_rtf, read_clipboard_text, recheck_foreground_app, refocus_window,
+    request_relaunch_as_admin, resolve_effective_performance_mode, set_auto_start_configured,
+    set_startup_ui_is_vi, set_window_position_physical, write_clipboard_text,
+    write_clipboard_text_and_rtf,
 };
 
 use crate::config_store::{
     AiPromptPreset, PersistentStore, TypingStats, UserProfile, is_portable_local_config_active,
     normalize_performance_mode, normalize_ui_accent, normalize_ui_language, normalize_ui_theme,
-    resolve_is_dark_theme, set_portable_local_config_mode,
+    resolve_is_dark_theme, set_portable_local_config_mode_localized,
 };
 use crate::diagnostics;
 use crate::i18n::{
@@ -75,6 +76,7 @@ pub struct DaemonBootBridge {
     pub store: PersistentStore,
     pub hw_profile: HardwareProfile,
     pub launch_renderer_is_lite: bool,
+    pub direct_composition_available: bool,
     pub start_minimized: bool,
     pub capture_preview_dir: Option<PathBuf>,
 }
@@ -412,6 +414,10 @@ pub struct MinKeyApp {
     pub store: PersistentStore,
     pub hw_profile: HardwareProfile,
     pub launch_renderer_is_lite: bool,
+    pub direct_composition_available: bool,
+    /// Shared persistence snapshots used by the `WM_ENDSESSION` synchronous flush handler (`P1-10`).
+    pub sync_store_snapshot: Arc<Mutex<PersistentStore>>,
+    pub sync_stats_snapshot: Arc<Mutex<TypingStats>>,
     pub is_admin: bool,
     pub is_portable: bool,
     pub portable_local_config: bool,
@@ -424,6 +430,7 @@ pub struct MinKeyApp {
     pub windows: HashMap<window::Id, WindowKind>,
     pub dashboard_id: Option<window::Id>,
     pub dashboard_maximized: bool,
+    pub last_titlebar_click: Option<Instant>,
     pub ai_bar_id: Option<window::Id>,
 
     // Cached 160×104 2-tone diagonal ambient wash backdrop (rebuilt on Theme/Accent/Glass change)
@@ -462,6 +469,8 @@ pub struct MinKeyApp {
     pub app_filter: String,
     pub new_app_exe: String,
     pub new_app_rule: AppRuleOpt,
+    /// Exe names whose per-app override panel was manually expanded even in `RememberLast` mode (`P3-05`).
+    pub expanded_override_apps: HashSet<String>,
 
     // Snippets tab inputs (multi-line `text_editor::Content` — `BUG-05`)
     pub snippet_search: String,
@@ -544,9 +553,11 @@ pub enum Message {
     WindowOpened(window::Id),
     WindowCloseRequested(window::Id),
     WindowClosed(window::Id),
+    WindowResized(window::Id),
     WindowMaximizedQueried(bool),
     BackdropStatusUpdated(BackdropStatus),
     FileDropped(PathBuf),
+    TitlebarPress(window::Id),
     DragWindow(window::Id),
     MinimizeWindow(window::Id),
     ToggleMaximizeWindow(window::Id),
@@ -606,7 +617,12 @@ pub enum Message {
     CancelHotkeyRecord,
     ClearCustomHotkey(HotkeyRecordTarget),
     ResetCustomHotkey(HotkeyRecordTarget),
-    HotkeyRecordEvent(keyboard::Key, keyboard::key::Physical, keyboard::Modifiers),
+    HotkeyRecordEvent(
+        window::Id,
+        keyboard::Key,
+        keyboard::key::Physical,
+        keyboard::Modifiers,
+    ),
     ReinstallHook,
     PreviewFloatingHud,
 
@@ -628,7 +644,8 @@ pub enum Message {
     SetPerAppMethod(String, OptionalMethodOpt),
     SetPerAppSnippets(String, OptionalSnippetsOpt),
     RemovePerAppRule(String),
-    AppIconLoaded(String, Option<Vec<u8>>),
+    ToggleAppOverridePanel(String),
+    AppIconLoaded(String, Option<(u32, u32, Vec<u8>)>),
 
     // Snippets tab
     SnippetSearchChanged(String),
@@ -657,6 +674,7 @@ pub enum Message {
     SetAiProvider(String),
     SetAiModel(String),
     SetAiEndpoint(String),
+    SetChatGptWebUrlPrefill(bool),
     AiDebouncedSave(u64),
     AiApiKeyInputChanged(String),
     SaveAiApiKey,
@@ -688,6 +706,7 @@ pub enum Message {
     AiBarClearResult,
     AiBarRestoreHistory(usize),
     AiBarCommitResult,
+    AiBarCommitFinished { ok: bool, fallback_text: String },
     AiBarCopyResult,
     AiBarClearCopiedBadge,
     AiBarCommitClipboardWeb,
@@ -714,6 +733,7 @@ pub enum Message {
     ConvRun,
     ConvPasteAndRun,
     QuickConvertClipboardNow,
+    SetPreserveRtfClipboard(bool),
     ConvCopyOutput,
     ConvClear,
 
@@ -803,6 +823,7 @@ impl MinKeyApp {
         let initial_dark = resolve_is_dark_theme(&store.ui_theme, windows_uses_light);
         let initial_is_vi = store.ui_language != "en";
         let can_direct_glass = !bridge.launch_renderer_is_lite
+            && bridge.direct_composition_available
             && bridge.hw_profile.windows_transparency_enabled
             && !bridge.hw_profile.is_remote_desktop
             && capture_dir.is_none();
@@ -819,6 +840,21 @@ impl MinKeyApp {
             can_direct_glass,
         );
 
+        let sync_store_snapshot = Arc::new(Mutex::new(store.clone()));
+        let sync_stats_snapshot = Arc::new(Mutex::new(store.typing_stats.clone()));
+        if capture_dir.is_none() {
+            let store_arc = Arc::clone(&sync_store_snapshot);
+            let stats_arc = Arc::clone(&sync_stats_snapshot);
+            bridge.shared.set_sync_flush_handler(move || {
+                if let Ok(mut snap) = store_arc.lock() {
+                    if let Ok(stats) = stats_arc.lock() {
+                        snap.typing_stats = stats.clone();
+                    }
+                    let _ = snap.save();
+                }
+            });
+        }
+
         let mut app = Self {
             shared: bridge.shared,
             service: bridge.service,
@@ -826,6 +862,9 @@ impl MinKeyApp {
             store,
             hw_profile: bridge.hw_profile,
             launch_renderer_is_lite: bridge.launch_renderer_is_lite,
+            direct_composition_available: bridge.direct_composition_available,
+            sync_store_snapshot,
+            sync_stats_snapshot,
             is_admin,
             is_portable,
             portable_local_config,
@@ -836,6 +875,7 @@ impl MinKeyApp {
             windows: HashMap::new(),
             dashboard_id: None,
             dashboard_maximized: false,
+            last_titlebar_click: None,
             ai_bar_id: None,
             backdrop_handle: initial_backdrop,
             backdrop_status: initial_backdrop_status,
@@ -862,6 +902,7 @@ impl MinKeyApp {
             app_filter: String::new(),
             new_app_exe: String::new(),
             new_app_rule: AppRuleOpt::new(AppInputRule::ForceEnglish, initial_is_vi),
+            expanded_override_apps: HashSet::new(),
             snippet_search: String::new(),
             snippet_category_filter: None,
             snippet_trigger: String::new(),
@@ -906,7 +947,7 @@ impl MinKeyApp {
             conv_detected_hint: None,
             new_profile_name: String::new(),
             profile_confirm_delete: None,
-            diagnostics_log_text: diagnostics::read_recent_logs(40),
+            diagnostics_log_text: diagnostics::read_recent_logs_localized(40, initial_is_vi),
             available_update: None,
             checking_update: false,
             update_status_msg: None,
@@ -989,6 +1030,7 @@ impl MinKeyApp {
     pub fn direct_glass_desired(&self) -> bool {
         !self.render_lite()
             && !self.launch_renderer_is_lite
+            && self.direct_composition_available
             && self.hw_profile.windows_transparency_enabled
             && !self.hw_profile.is_remote_desktop
     }
@@ -1076,6 +1118,12 @@ impl MinKeyApp {
         if self.capture_preview_dir.is_some() {
             return;
         }
+        if let Ok(mut snap) = self.sync_store_snapshot.lock() {
+            *snap = self.store.clone();
+        }
+        if let Ok(mut stats) = self.sync_stats_snapshot.lock() {
+            *stats = self.store.typing_stats.clone();
+        }
         if let Err(e) = self.store.save() {
             diagnostics::log_line("ERROR", &format!("Failed to save config: {e}"));
             self.toast = Some((ToastTone::Err, e));
@@ -1095,6 +1143,7 @@ impl MinKeyApp {
 
     fn apply_autostart_async(&mut self, enabled: bool, ok_msg: impl Into<String>) -> Task<Message> {
         self.autostart_busy = true;
+        let is_vi = self.ui_is_vi();
         let elev = self.effective_auto_elevate();
         let min = self.store.start_minimized_to_tray;
         let ok_msg = ok_msg.into();
@@ -1102,7 +1151,13 @@ impl MinKeyApp {
             async move {
                 tokio::task::spawn_blocking(move || set_auto_start_configured(enabled, elev, min))
                     .await
-                    .unwrap_or_else(|e| Err(format!("Lỗi tác vụ nền Auto-Start: {e}")))
+                    .unwrap_or_else(|e| {
+                        Err(if is_vi {
+                            format!("Lỗi tác vụ nền Auto-Start: {e}")
+                        } else {
+                            format!("Auto-Start background task error: {e}")
+                        })
+                    })
             },
             move |result| Message::AutoStartApplyFinished { ok_msg, result },
         )
@@ -1157,11 +1212,11 @@ impl MinKeyApp {
         let icon = window::icon::from_file_data(APP_ICON_PNG, None).ok();
         let settings = window::Settings {
             size: Size::new(880.0, 570.0),
-            min_size: Some(Size::new(820.0, 500.0)),
+            min_size: Some(Size::new(880.0, 500.0)),
             position: window::Position::Centered,
             resizable: true,
             decorations: false,
-            transparent: !self.launch_renderer_is_lite,
+            transparent: !self.launch_renderer_is_lite && self.direct_composition_available,
             visible: true,
             level: window::Level::Normal,
             icon,
@@ -1240,7 +1295,7 @@ impl MinKeyApp {
             position: initial_pos,
             resizable: false,
             decorations: false,
-            transparent: !self.launch_renderer_is_lite,
+            transparent: !self.launch_renderer_is_lite && self.direct_composition_available,
             visible: true,
             level: window::Level::AlwaysOnTop,
             icon: window::icon::from_file_data(APP_ICON_PNG, None).ok(),
@@ -1325,15 +1380,13 @@ impl MinKeyApp {
             let path = app.exe_path.clone();
             tasks.push(Task::perform(
                 async move {
-                    let bytes = tokio::task::spawn_blocking(move || {
-                        get_app_icon_data_url(&path).and_then(|url| decode_data_url_png(&url))
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-                    (key, bytes)
+                    let rgba = tokio::task::spawn_blocking(move || get_app_icon_rgba(&path))
+                        .await
+                        .ok()
+                        .flatten();
+                    (key, rgba)
                 },
-                |(k, b)| Message::AppIconLoaded(k, b),
+                |(k, rgba)| Message::AppIconLoaded(k, rgba),
             ));
         }
         Task::batch(tasks)
@@ -1375,13 +1428,25 @@ impl MinKeyApp {
             (Charset::Unicode, dst)
         };
         let converted = convert_text(&clip, src, dst, false, TextCaseTransform::Keep);
-        if write_clipboard_text(&converted) {
+        let rtf_converted = if self.store.preserve_rtf_clipboard {
+            read_clipboard_rtf().map(|rtf| {
+                convert_rtf_stream(&rtf, src, dst, false, TextCaseTransform::Keep)
+            })
+        } else {
+            None
+        };
+        let wrote_ok = match &rtf_converted {
+            Some(rtf) => write_clipboard_text_and_rtf(&converted, rtf),
+            None => write_clipboard_text(&converted),
+        };
+        if wrote_ok {
             self.conv_source = CharsetOpt::new(src, is_vi);
             self.conv_target = CharsetOpt::new(dst, is_vi);
             self.conv_input_content = text_editor::Content::with_text(&clip);
             self.conv_output_content = text_editor::Content::with_text(&converted);
+            let rtf_suffix = if rtf_converted.is_some() { " · RTF" } else { "" };
             self.conv_detected_hint = Some(format!(
-                "{}: {} → {}",
+                "{}: {} → {}{rtf_suffix}",
                 tr(is_vi, "Tự nhận diện", "Auto-detected"),
                 charset_label(src, is_vi),
                 charset_label(dst, is_vi)
@@ -1390,13 +1455,13 @@ impl MinKeyApp {
                 ToastTone::Ok,
                 if is_vi {
                     format!(
-                        "Đã chuyển mã nhanh Clipboard ({} → {}).",
+                        "Đã chuyển mã nhanh Clipboard ({} → {}{rtf_suffix}).",
                         charset_label(src, true),
                         charset_label(dst, true)
                     )
                 } else {
                     format!(
-                        "Quick-converted clipboard ({} → {}).",
+                        "Quick-converted clipboard ({} → {}{rtf_suffix}).",
                         charset_label(src, false),
                         charset_label(dst, false)
                     )
@@ -1463,25 +1528,31 @@ impl MinKeyApp {
         let close_req_sub = window::close_requests().map(Message::WindowCloseRequested);
         let close_done_sub = window::close_events().map(Message::WindowClosed);
 
-        let recording_sub = if self.recording_hotkey.is_some() {
-            iced::event::listen_with(|ev, _status, _win_id| match ev {
+        let recording_sub = if self.recording_hotkey.is_some() && self.dashboard_id.is_some() {
+            iced::event::listen_with(|ev, _status, win_id| match ev {
                 iced::Event::Keyboard(keyboard::Event::KeyPressed {
                     key,
                     physical_key,
                     modifiers,
                     ..
-                }) => Some(Message::HotkeyRecordEvent(key, physical_key, modifiers)),
+                }) => Some(Message::HotkeyRecordEvent(
+                    win_id,
+                    key,
+                    physical_key,
+                    modifiers,
+                )),
                 _ => None,
             })
         } else {
             Subscription::none()
         };
 
-        // Filter ONLY relevant KeyPressed shortcuts + FileDropped so normal typing doesn't spam redraws (`BUG-37`).
+        // Filter ONLY relevant KeyPressed shortcuts + FileDropped + Window Resized so normal typing doesn't spam redraws (`BUG-37`).
         let event_sub = iced::event::listen_with(|ev, status, win_id| match ev {
             iced::Event::Window(window::Event::FileDropped(path)) => {
                 Some(Message::FileDropped(path))
             }
+            iced::Event::Window(window::Event::Resized(_)) => Some(Message::WindowResized(win_id)),
             iced::Event::Keyboard(
                 ref kev @ keyboard::Event::KeyPressed {
                     ref key, modifiers, ..
@@ -1496,6 +1567,7 @@ impl MinKeyApp {
                         key.as_ref(),
                         keyboard::Key::Named(
                             keyboard::key::Named::Escape
+                                | keyboard::key::Named::Tab
                                 | keyboard::key::Named::ArrowUp
                                 | keyboard::key::Named::ArrowDown
                                 | keyboard::key::Named::Enter
@@ -1564,6 +1636,7 @@ impl MinKeyApp {
                     self.command_palette_open = false;
                     self.update_modal_open = false;
                     self.recording_hotkey = None;
+                    self.shared.set_hotkey_recording_active(false);
                     self.sync_telemetry_flag();
                 }
                 if self.ai_bar_id == Some(id) {
@@ -1573,6 +1646,12 @@ impl MinKeyApp {
                     if let Some(tok) = self.ai_bar_cancel.take() {
                         tok.cancel();
                     }
+                }
+                Task::none()
+            }
+            Message::WindowResized(id) => {
+                if self.dashboard_id == Some(id) {
+                    return window::is_maximized(id).map(Message::WindowMaximizedQueried);
                 }
                 Task::none()
             }
@@ -1595,6 +1674,7 @@ impl MinKeyApp {
                 Task::none()
             }
             Message::FileDropped(path) => {
+                let is_vi = self.ui_is_vi();
                 // Drag-and-drop `.txt` UniKey macro file anywhere on Dashboard (`FEAT-07`).
                 let ext = path
                     .extension()
@@ -1604,36 +1684,70 @@ impl MinKeyApp {
                 if ext != "txt" {
                     return self.show_toast(
                         ToastTone::Warn,
-                        "Chỉ hỗ trợ kéo-thả tệp gõ tắt UniKey / EVKey định dạng `.txt`.",
+                        tr(
+                            is_vi,
+                            "Chỉ hỗ trợ kéo-thả tệp gõ tắt UniKey / EVKey định dạng `.txt`.",
+                            "Only `.txt` UniKey / EVKey macro files can be dropped here.",
+                        ),
                     );
                 }
                 let fname = path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .unwrap_or("tệp .txt")
+                    .unwrap_or(if is_vi { "tệp .txt" } else { ".txt file" })
                     .to_string();
                 match std::fs::metadata(&path) {
                     Ok(meta) if meta.len() > MAX_SNIPPET_IMPORT_BYTES as u64 => {
                         return self.show_toast(
                             ToastTone::Err,
-                            "Tệp kéo-thả vượt quá giới hạn an toàn 2 MB.",
+                            tr(
+                                is_vi,
+                                "Tệp kéo-thả vượt quá giới hạn an toàn 2 MB.",
+                                "Dropped file exceeds the 2 MB safety limit.",
+                            ),
                         );
                     }
                     Err(e) => {
-                        return self.show_toast(ToastTone::Err, format!("Không thể đọc tệp: {e}"));
+                        return self.show_toast(
+                            ToastTone::Err,
+                            if is_vi {
+                                format!("Không thể đọc tệp: {e}")
+                            } else {
+                                format!("Cannot read file: {e}")
+                            },
+                        );
                     }
                     Ok(_) => {}
                 }
                 match std::fs::read(&path) {
-                    Ok(bytes) => match decode_text_bytes_utf8_or_utf16(&bytes) {
+                    Ok(bytes) => match decode_text_bytes_utf8_or_utf16_localized(&bytes, is_vi) {
                         Ok(content) => {
                             self.active_tab = NavTab::Snippets;
                             self.import_unikey_content(&content, &fname)
                         }
                         Err(e) => self.show_toast(ToastTone::Err, e),
                     },
-                    Err(e) => self.show_toast(ToastTone::Err, format!("Không thể đọc tệp: {e}")),
+                    Err(e) => self.show_toast(
+                        ToastTone::Err,
+                        if is_vi {
+                            format!("Không thể đọc tệp: {e}")
+                        } else {
+                            format!("Cannot read file: {e}")
+                        },
+                    ),
                 }
+            }
+            Message::TitlebarPress(id) => {
+                let now = Instant::now();
+                let is_double_click = self
+                    .last_titlebar_click
+                    .is_some_and(|prev| now.duration_since(prev) <= Duration::from_millis(300));
+                if is_double_click {
+                    self.last_titlebar_click = None;
+                    return self.update(Message::ToggleMaximizeWindow(id));
+                }
+                self.last_titlebar_click = Some(now);
+                window::drag(id)
             }
             Message::DragWindow(id) => window::drag(id),
             Message::MinimizeWindow(id) => window::minimize(id, true),
@@ -1701,6 +1815,19 @@ impl MinKeyApp {
                             }
                             _ => {}
                         }
+                    }
+
+                    if matches!(key, keyboard::Key::Named(keyboard::key::Named::Tab))
+                        && !consumed
+                        && !modifiers.control()
+                        && !modifiers.alt()
+                        && !modifiers.logo()
+                    {
+                        return if modifiers.shift() {
+                            operation::focus_previous()
+                        } else {
+                            operation::focus_next()
+                        };
                     }
 
                     if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape)) {
@@ -2140,14 +2267,17 @@ impl MinKeyApp {
             }
             Message::StartHotkeyRecord(target) => {
                 self.recording_hotkey = Some(target);
+                self.shared.set_hotkey_recording_active(true);
                 Task::none()
             }
             Message::CancelHotkeyRecord => {
                 self.recording_hotkey = None;
+                self.shared.set_hotkey_recording_active(false);
                 Task::none()
             }
             Message::ClearCustomHotkey(target) => {
                 self.recording_hotkey = None;
+                self.shared.set_hotkey_recording_active(false);
                 let is_vi = self.ui_is_vi();
                 let prof = self.store.active_profile_mut();
                 match target {
@@ -2171,6 +2301,7 @@ impl MinKeyApp {
             }
             Message::ResetCustomHotkey(target) => {
                 self.recording_hotkey = None;
+                self.shared.set_hotkey_recording_active(false);
                 let is_vi = self.ui_is_vi();
                 let prof = self.store.active_profile_mut();
                 match target {
@@ -2196,13 +2327,17 @@ impl MinKeyApp {
                     ),
                 )
             }
-            Message::HotkeyRecordEvent(key, physical, modifiers) => {
+            Message::HotkeyRecordEvent(win_id, key, physical, modifiers) => {
+                if self.dashboard_id != Some(win_id) {
+                    return Task::none();
+                }
                 let Some(target) = self.recording_hotkey else {
                     return Task::none();
                 };
                 let is_vi = self.ui_is_vi();
                 if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape)) {
                     self.recording_hotkey = None;
+                    self.shared.set_hotkey_recording_active(false);
                     return self.show_toast(
                         ToastTone::Info,
                         tr(is_vi, "Đã huỷ ghi phím tắt.", "Hotkey recording cancelled."),
@@ -2216,12 +2351,13 @@ impl MinKeyApp {
                         ToastTone::Warn,
                         tr(
                             is_vi,
-                            "Phím tắt toàn cục cần ít nhất 1 phím bổ trợ (Ctrl/Alt/Shift/Win) hoặc phím F1–F12.",
-                            "Global hotkeys require at least one modifier (Ctrl/Alt/Shift/Win) or F1–F12.",
+                            "Phím tắt cần Ctrl/Alt/Win (không dùng Shift đơn lẻ với chữ/số/Space) hoặc phím F1–F12.",
+                            "Hotkeys require Ctrl/Alt/Win (Shift alone with letters/digits/Space is blocked) or F1–F12.",
                         ),
                     );
                 };
                 self.recording_hotkey = None;
+                self.shared.set_hotkey_recording_active(false);
                 let label = hk.display_label();
                 let prof = self.store.active_profile_mut();
                 match target {
@@ -2354,22 +2490,32 @@ impl MinKeyApp {
                 self.new_app_rule = rule;
                 Task::none()
             }
-            Message::PickAppExeRequested => Task::perform(
-                async {
-                    let handle = rfd::AsyncFileDialog::new()
-                        .set_title("Chọn tệp ứng dụng (.exe)")
-                        .add_filter("Ứng dụng Windows", &["exe"])
-                        .pick_file()
-                        .await;
-                    handle.and_then(|f| {
-                        f.path()
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .map(|s| s.to_ascii_lowercase())
-                    })
-                },
-                Message::AppExePicked,
-            ),
+            Message::PickAppExeRequested => {
+                let is_vi = self.ui_is_vi();
+                Task::perform(
+                    async move {
+                        let handle = rfd::AsyncFileDialog::new()
+                            .set_title(tr(
+                                is_vi,
+                                "Chọn tệp ứng dụng (.exe)",
+                                "Select Application Executable (.exe)",
+                            ))
+                            .add_filter(
+                                tr(is_vi, "Ứng dụng Windows", "Windows Applications"),
+                                &["exe"],
+                            )
+                            .pick_file()
+                            .await;
+                        handle.and_then(|f| {
+                            f.path()
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .map(|s| s.to_ascii_lowercase())
+                        })
+                    },
+                    Message::AppExePicked,
+                )
+            }
             Message::AppExePicked(opt) => {
                 if let Some(exe) = opt {
                     self.new_app_exe = exe;
@@ -2473,11 +2619,18 @@ impl MinKeyApp {
                 self.sync_platform_and_save();
                 Task::none()
             }
-            Message::AppIconLoaded(key, bytes) => {
+            Message::ToggleAppOverridePanel(exe) => {
+                let key = exe.trim().to_ascii_lowercase();
+                if !self.expanded_override_apps.remove(&key) {
+                    self.expanded_override_apps.insert(key);
+                }
+                Task::none()
+            }
+            Message::AppIconLoaded(key, rgba_opt) => {
                 self.icon_loading.remove(&key);
-                if let Some(raw) = bytes {
+                if let Some((w, h, rgba)) = rgba_opt {
                     self.app_icons
-                        .insert(key, iced_image::Handle::from_bytes(raw));
+                        .insert(key, iced_image::Handle::from_rgba(w, h, rgba));
                 }
                 Task::none()
             }
@@ -2508,9 +2661,11 @@ impl MinKeyApp {
                 Task::none()
             }
             Message::SnippetAppendVar(var) => {
-                let mut current = editor_text_trimmed_end_nl(&self.snippet_expansion_content);
-                current.push_str(var);
-                self.snippet_expansion_content = text_editor::Content::with_text(&current);
+                // Insert dynamic variable at the current caret position instead of jumping to end (`P3-06`).
+                self.snippet_expansion_content
+                    .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                        Arc::new(var.to_string()),
+                    )));
                 Task::none()
             }
             Message::SnippetSave => {
@@ -2526,6 +2681,9 @@ impl MinKeyApp {
                             "Both abbreviation and replacement text are required.",
                         ),
                     );
+                }
+                if let Err(msg) = validate_snippet_trigger(&trigger, is_vi) {
+                    return self.show_toast(ToastTone::Warn, msg);
                 }
                 let category = if self.snippet_category.trim().is_empty() {
                     tr(is_vi, "Tuỳ chỉnh", "Custom").to_string()
@@ -2622,15 +2780,31 @@ impl MinKeyApp {
                     self.snippet_category.clear();
                     self.snippet_case_sensitive = false;
                 }
+                let is_vi = self.ui_is_vi();
                 self.sync_snippets_and_save();
-                self.show_toast(ToastTone::Info, format!("Đã xoá gõ tắt \"{trigger}\"."))
+                self.show_toast(
+                    ToastTone::Info,
+                    if is_vi {
+                        format!("Đã xoá gõ tắt \"{trigger}\".")
+                    } else {
+                        format!("Deleted snippet \"{trigger}\".")
+                    },
+                )
             }
             Message::SnippetResetDefaults => {
+                let is_vi = self.ui_is_vi();
                 self.store.active_profile_mut().snippets =
                     SnippetStore::with_defaults().entries().to_vec();
                 self.snippet_category_filter = None;
                 self.sync_snippets_and_save();
-                self.show_toast(ToastTone::Ok, "Đã khôi phục bộ gõ tắt mặc định.")
+                self.show_toast(
+                    ToastTone::Ok,
+                    tr(
+                        is_vi,
+                        "Đã khôi phục bộ gõ tắt mặc định.",
+                        "Restored default snippets.",
+                    ),
+                )
             }
             Message::SnippetTogglePastePanel => {
                 self.snippet_paste_open = !self.snippet_paste_open;
@@ -2641,48 +2815,73 @@ impl MinKeyApp {
                 Task::none()
             }
             Message::SnippetImportPasted => {
+                let is_vi = self.ui_is_vi();
                 let raw = self.snippet_paste_content.text();
                 if raw.trim().is_empty() {
                     return self.show_toast(
                         ToastTone::Warn,
-                        "Hãy dán ít nhất 1 dòng `từ_tắt:nội dung` trước khi nhập.",
+                        tr(
+                            is_vi,
+                            "Hãy dán ít nhất 1 dòng `từ_tắt:nội dung` trước khi nhập.",
+                            "Paste at least one `trigger:expansion` line before importing.",
+                        ),
                     );
                 }
                 self.snippet_paste_content = text_editor::Content::new();
                 self.snippet_paste_open = false;
-                self.import_unikey_content(&raw, "khung dán UniKey")
+                self.import_unikey_content(&raw, tr(is_vi, "khung dán UniKey", "pasted UniKey text"))
             }
-            Message::SnippetImportFileRequested => Task::perform(
-                async {
-                    let handle = rfd::AsyncFileDialog::new()
-                        .set_title("Nhập tệp gõ tắt UniKey / EVKey")
-                        .add_filter("UniKey Macro", &["txt"])
-                        .pick_file()
-                        .await;
-                    let Some(file) = handle else {
-                        return Err(String::new());
-                    };
-                    let bytes = file.read().await;
-                    if bytes.len() > MAX_SNIPPET_IMPORT_BYTES {
-                        return Err("Tệp vượt quá giới hạn an toàn 2 MB.".to_string());
-                    }
-                    decode_text_bytes_utf8_or_utf16(&bytes)
-                },
-                Message::SnippetImportFileLoaded,
-            ),
+            Message::SnippetImportFileRequested => {
+                let is_vi = self.ui_is_vi();
+                Task::perform(
+                    async move {
+                        let handle = rfd::AsyncFileDialog::new()
+                            .set_title(tr(
+                                is_vi,
+                                "Nhập tệp gõ tắt UniKey / EVKey",
+                                "Import UniKey / EVKey Macro File",
+                            ))
+                            .add_filter("UniKey Macro", &["txt"])
+                            .pick_file()
+                            .await;
+                        let Some(file) = handle else {
+                            return Err(String::new());
+                        };
+                        let bytes = file.read().await;
+                        if bytes.len() > MAX_SNIPPET_IMPORT_BYTES {
+                            return Err(tr(
+                                is_vi,
+                                "Tệp vượt quá giới hạn an toàn 2 MB.",
+                                "File exceeds the 2 MB safety limit.",
+                            )
+                            .to_string());
+                        }
+                        decode_text_bytes_utf8_or_utf16_localized(&bytes, is_vi)
+                    },
+                    Message::SnippetImportFileLoaded,
+                )
+            }
             Message::SnippetImportFileLoaded(res) => match res {
-                Ok(content) => self.import_unikey_content(&content, "tệp UniKey"),
+                Ok(content) => {
+                    let is_vi = self.ui_is_vi();
+                    self.import_unikey_content(&content, tr(is_vi, "tệp UniKey", "UniKey file"))
+                }
                 Err(e) if !e.is_empty() => self.show_toast(ToastTone::Err, e),
                 Err(_) => Task::none(),
             },
             Message::SnippetExportFileRequested => {
+                let is_vi = self.ui_is_vi();
                 let mut tmp = SnippetStore::new();
                 tmp.set_entries(self.store.active_profile().snippets.clone());
                 let exported = tmp.export_unikey_format();
                 Task::perform(
                     async move {
                         let handle = rfd::AsyncFileDialog::new()
-                            .set_title("Xuất tệp gõ tắt chuẩn UniKey")
+                            .set_title(tr(
+                                is_vi,
+                                "Xuất tệp gõ tắt chuẩn UniKey",
+                                "Export Snippets (UniKey Format)",
+                            ))
                             .set_file_name("minkey_snippets.txt")
                             .add_filter("UniKey Macro", &["txt"])
                             .save_file()
@@ -2690,10 +2889,19 @@ impl MinKeyApp {
                         let Some(file) = handle else {
                             return Err(String::new());
                         };
-                        file.write(exported.as_bytes())
-                            .await
-                            .map_err(|e| format!("Lỗi ghi tệp: {e}"))?;
-                        Ok("Đã xuất danh sách gõ tắt chuẩn UniKey thành công.".to_string())
+                        file.write(exported.as_bytes()).await.map_err(|e| {
+                            if is_vi {
+                                format!("Lỗi ghi tệp: {e}")
+                            } else {
+                                format!("Failed writing file: {e}")
+                            }
+                        })?;
+                        Ok(tr(
+                            is_vi,
+                            "Đã xuất danh sách gõ tắt chuẩn UniKey thành công.",
+                            "Exported snippets in UniKey format successfully.",
+                        )
+                        .to_string())
                     },
                     Message::SnippetExportCompleted,
                 )
@@ -2744,6 +2952,11 @@ impl MinKeyApp {
                 ai.sync_active_slot();
                 self.schedule_ai_debounced_save()
             }
+            Message::SetChatGptWebUrlPrefill(v) => {
+                self.store.active_profile_mut().ai.chatgpt_web_url_prefill = v;
+                self.persist_store();
+                Task::none()
+            }
             Message::AiDebouncedSave(seq) => {
                 if self.ai_save_seq == seq {
                     self.persist_store();
@@ -2788,17 +3001,21 @@ impl MinKeyApp {
             Message::DeleteAiApiKey => {
                 let is_vi = self.ui_is_vi();
                 let provider = self.active_profile().ai.provider.clone();
-                let _ = delete_api_key(&provider);
-                self.store.active_profile_mut().ai.has_api_key = false;
-                self.persist_store();
-                self.show_toast(
-                    ToastTone::Info,
-                    tr(
-                        is_vi,
-                        "Đã xoá API Key khỏi Windows Vault.",
-                        "Removed API key from Windows Vault.",
-                    ),
-                )
+                match delete_api_key(&provider) {
+                    Ok(()) => {
+                        self.store.active_profile_mut().ai.has_api_key = false;
+                        self.persist_store();
+                        self.show_toast(
+                            ToastTone::Info,
+                            tr(
+                                is_vi,
+                                "Đã xoá API Key khỏi Windows Vault.",
+                                "Removed API key from Windows Vault.",
+                            ),
+                        )
+                    }
+                    Err(e) => self.show_toast(ToastTone::Err, e.to_localized_string(is_vi)),
+                }
             }
             Message::TestAiConnection => {
                 let is_vi = self.ui_is_vi();
@@ -2862,28 +3079,45 @@ impl MinKeyApp {
                 self.ollama_scanning = false;
                 match res {
                     Ok(models) => {
+                        let is_vi = self.ui_is_vi();
                         let count = models.len();
                         self.ollama_models = models;
                         if count == 0 {
                             return self.show_toast(
                                 ToastTone::Warn,
-                                "Ollama đang chạy nhưng chưa kéo model nào (chạy `ollama pull qwen2.5:7b`).",
+                                tr(
+                                    is_vi,
+                                    "Ollama đang chạy nhưng chưa kéo model nào (chạy `ollama pull qwen2.5:7b`).",
+                                    "Ollama is running but no models are installed (run `ollama pull qwen2.5:7b`).",
+                                ),
                             );
                         }
                         self.show_toast(
                             ToastTone::Ok,
-                            format!("Đã quét thấy {count} model Ollama đang có sẵn."),
+                            if is_vi {
+                                format!("Đã quét thấy {count} model Ollama đang có sẵn.")
+                            } else {
+                                format!("Found {count} local Ollama model(s).")
+                            },
                         )
                     }
                     Err(e) => self.show_toast(ToastTone::Warn, e),
                 }
             }
             Message::SelectOllamaModel(model) => {
+                let is_vi = self.ui_is_vi();
                 let ai = &mut self.store.active_profile_mut().ai;
                 ai.model = model.clone();
                 ai.sync_active_slot();
                 self.persist_store();
-                self.show_toast(ToastTone::Ok, format!("Đã chọn model Ollama: {model}"))
+                self.show_toast(
+                    ToastTone::Ok,
+                    if is_vi {
+                        format!("Đã chọn model Ollama: {model}")
+                    } else {
+                        format!("Selected Ollama model: {model}")
+                    },
+                )
             }
             Message::AiPresetNameChanged(s) => {
                 self.ai_preset_name_input = s;
@@ -2894,12 +3128,17 @@ impl MinKeyApp {
                 Task::none()
             }
             Message::AddAiPreset => {
+                let is_vi = self.ui_is_vi();
                 let name = self.ai_preset_name_input.trim().to_string();
                 let instruction = self.ai_preset_instr_input.trim().to_string();
                 if name.is_empty() || instruction.is_empty() {
                     return self.show_toast(
                         ToastTone::Warn,
-                        "Hãy nhập cả tên Preset và câu lệnh hướng dẫn cho AI.",
+                        tr(
+                            is_vi,
+                            "Hãy nhập cả tên Preset và câu lệnh hướng dẫn cho AI.",
+                            "Please enter both a preset name and an AI instruction.",
+                        ),
                     );
                 }
                 let id = format!("preset_{}", chrono::Local::now().timestamp_millis());
@@ -2915,7 +3154,14 @@ impl MinKeyApp {
                 self.ai_preset_name_input.clear();
                 self.ai_preset_instr_input.clear();
                 self.persist_store();
-                self.show_toast(ToastTone::Ok, format!("Đã lưu Preset AI \"{name}\"."))
+                self.show_toast(
+                    ToastTone::Ok,
+                    if is_vi {
+                        format!("Đã lưu Preset AI \"{name}\".")
+                    } else {
+                        format!("Saved AI preset \"{name}\".")
+                    },
+                )
             }
             Message::DeleteAiPreset(id) => {
                 self.store
@@ -2938,13 +3184,20 @@ impl MinKeyApp {
                 self.cli_status = status;
                 Task::none()
             }
-            Message::LaunchCliLogin(provider) => match launch_cli_login_terminal(&provider) {
-                Ok(()) => self.show_toast(
-                    ToastTone::Ok,
-                    "Đã mở cửa sổ Terminal (quyền Standard User) để đăng nhập CLI OAuth.",
-                ),
-                Err(e) => self.show_toast(ToastTone::Err, e),
-            },
+            Message::LaunchCliLogin(provider) => {
+                let is_vi = self.ui_is_vi();
+                match launch_cli_login_terminal_localized(&provider, is_vi) {
+                    Ok(()) => self.show_toast(
+                        ToastTone::Ok,
+                        tr(
+                            is_vi,
+                            "Đã mở cửa sổ Terminal (quyền Standard User) để đăng nhập CLI OAuth.",
+                            "Opened Standard User terminal window for CLI OAuth sign-in.",
+                        ),
+                    ),
+                    Err(e) => self.show_toast(ToastTone::Err, e),
+                }
+            }
             Message::OpenAiBar => self.open_ai_bar_with_capture(None),
             Message::AiBarCapturedAndOpen(cap) => self.open_ai_bar_with_capture(Some(cap)),
             Message::CloseAiBar => self.close_ai_bar_window_ex(true),
@@ -2976,9 +3229,9 @@ impl MinKeyApp {
                 if seq != self.ai_bar_request_seq || !self.ai_bar_busy {
                     return Task::none();
                 }
+                // Append to lightweight String buffer during streaming (avoids O(N^2) text_editor rebuilds — `P2-08`)
                 let buf = self.ai_bar_result.get_or_insert_with(String::new);
                 buf.push_str(&delta);
-                self.ai_bar_result_content = text_editor::Content::with_text(buf);
                 Task::none()
             }
             Message::AiBarStreamFinished(seq, res) => {
@@ -3052,14 +3305,39 @@ impl MinKeyApp {
                 // Pass `should_refocus = false` so `close_ai_bar_window_ex` doesn't race `commit_inline_replacement` (`BUG-19`).
                 let close_task = self.close_ai_bar_window_ex(false);
                 if target != 0 {
-                    std::thread::spawn(move || {
-                        std::thread::sleep(Duration::from_millis(60));
-                        let _ = commit_inline_replacement(target, &output);
-                    });
+                    let fallback = output.clone();
+                    let commit_task = Task::perform(
+                        async move {
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                            let ok = tokio::task::spawn_blocking(move || {
+                                commit_inline_replacement(target, &output)
+                            })
+                            .await
+                            .unwrap_or(false);
+                            (ok, fallback)
+                        },
+                        |(ok, fallback_text)| Message::AiBarCommitFinished { ok, fallback_text },
+                    );
+                    Task::batch([close_task, commit_task])
                 } else {
                     let _ = write_clipboard_text(&output);
+                    close_task
                 }
-                close_task
+            }
+            Message::AiBarCommitFinished { ok, fallback_text } => {
+                if !ok && !fallback_text.is_empty() {
+                    let _ = write_clipboard_text(&fallback_text);
+                    let is_vi = self.ui_is_vi();
+                    return self.show_toast(
+                        ToastTone::Warn,
+                        tr(
+                            is_vi,
+                            "Không thể tự chèn vào ứng dụng đích (UIPI/cửa sổ đã đóng) — kết quả AI đã lưu sẵn vào Clipboard, hãy bấm Ctrl+V.",
+                            "Could not auto-paste into target window (UIPI/closed) — AI result copied to Clipboard; press Ctrl+V to paste.",
+                        ),
+                    );
+                }
+                Task::none()
             }
             Message::AiBarCopyResult => {
                 let output = editor_text_trimmed_end_nl(&self.ai_bar_result_content);
@@ -3080,11 +3358,16 @@ impl MinKeyApp {
                 Task::none()
             }
             Message::AiBarCommitClipboardWeb => {
+                let is_vi = self.ui_is_vi();
                 let clip = read_clipboard_text().unwrap_or_default();
                 if clip.trim().is_empty() {
                     self.ai_bar_error = Some(
-                        "Clipboard đang trống — hãy nhấn Copy câu trả lời trên trình duyệt trước."
-                            .to_string(),
+                        tr(
+                            is_vi,
+                            "Clipboard đang trống — hãy nhấn Copy câu trả lời trên trình duyệt trước.",
+                            "Clipboard is empty — copy the AI answer in your browser first.",
+                        )
+                        .to_string(),
                     );
                     return Task::none();
                 }
@@ -3095,20 +3378,35 @@ impl MinKeyApp {
                     .is_some_and(|p| p.trim() == clip.trim())
                 {
                     self.ai_bar_error = Some(
-                        "Clipboard vẫn đang chứa prompt gốc của MinKey — hãy sao chép câu trả lời từ AI trên trình duyệt trước khi dán!"
-                            .to_string(),
+                        tr(
+                            is_vi,
+                            "Clipboard vẫn đang chứa prompt gốc của MinKey — hãy sao chép câu trả lời từ AI trên trình duyệt trước khi dán!",
+                            "Clipboard still contains MinKey's prompt — copy the AI's reply in your browser before pasting!",
+                        )
+                        .to_string(),
                     );
                     return Task::none();
                 }
                 let target = self.ai_bar_target_hwnd;
                 let close_task = self.close_ai_bar_window_ex(false);
                 if target != 0 {
-                    std::thread::spawn(move || {
-                        std::thread::sleep(Duration::from_millis(60));
-                        let _ = commit_inline_replacement(target, &clip);
-                    });
+                    let fallback = clip.clone();
+                    let commit_task = Task::perform(
+                        async move {
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                            let ok = tokio::task::spawn_blocking(move || {
+                                commit_inline_replacement(target, &clip)
+                            })
+                            .await
+                            .unwrap_or(false);
+                            (ok, fallback)
+                        },
+                        |(ok, fallback_text)| Message::AiBarCommitFinished { ok, fallback_text },
+                    );
+                    Task::batch([close_task, commit_task])
+                } else {
+                    close_task
                 }
-                close_task
             }
 
             /* ---------------- Theme, Accent, Performance ---------------- */
@@ -3136,6 +3434,9 @@ impl MinKeyApp {
                 self.conv_target.is_vi = is_vi;
                 self.conv_case.is_vi = is_vi;
                 self.shared.set_ui_is_vi(is_vi);
+                set_startup_ui_is_vi(is_vi);
+                crate::updater::set_updater_ui_is_vi(is_vi);
+                self.diagnostics_log_text = diagnostics::read_recent_logs_localized(40, is_vi);
                 self.persist_store();
                 self.show_toast(
                     ToastTone::Ok,
@@ -3195,10 +3496,15 @@ impl MinKeyApp {
                 self.update(Message::SetPerformanceMode(next.to_string()))
             }
             Message::RelaunchForRenderer => {
+                let is_vi = self.ui_is_vi();
                 let Ok(exe) = std::env::current_exe() else {
                     return self.show_toast(
                         ToastTone::Err,
-                        "Không xác định được đường dẫn thực thi của MinKey.",
+                        tr(
+                            is_vi,
+                            "Không xác định được đường dẫn thực thi của MinKey.",
+                            "Cannot determine MinKey executable path.",
+                        ),
                     );
                 };
                 if !self.is_lite() {
@@ -3218,7 +3524,11 @@ impl MinKeyApp {
                         self.ensure_platform_service_running();
                         self.show_toast(
                             ToastTone::Err,
-                            format!("Không thể khởi động lại MinKey: {e}"),
+                            if is_vi {
+                                format!("Không thể khởi động lại MinKey: {e}")
+                            } else {
+                                format!("Failed to restart MinKey: {e}")
+                            },
                         )
                     }
                 }
@@ -3335,11 +3645,24 @@ impl MinKeyApp {
                 Task::none()
             }
             Message::QuickConvertClipboardNow => self.perform_quick_convert_clipboard(),
+            Message::SetPreserveRtfClipboard(v) => {
+                self.store.preserve_rtf_clipboard = v;
+                self.persist_store();
+                Task::none()
+            }
             Message::ConvCopyOutput => {
+                let is_vi = self.ui_is_vi();
                 let out = editor_text_trimmed_end_nl(&self.conv_output_content);
                 if !out.is_empty() {
                     let _ = write_clipboard_text(&out);
-                    return self.show_toast(ToastTone::Ok, "Đã sao chép kết quả chuyển mã.");
+                    return self.show_toast(
+                        ToastTone::Ok,
+                        tr(
+                            is_vi,
+                            "Đã sao chép kết quả chuyển mã.",
+                            "Copied converted text to clipboard.",
+                        ),
+                    );
                 }
                 Task::none()
             }
@@ -3381,9 +3704,13 @@ impl MinKeyApp {
                 Task::none()
             }
             Message::CreateProfile => {
+                let is_vi = self.ui_is_vi();
                 let name = self.new_profile_name.trim().to_string();
                 if name.is_empty() {
-                    return self.show_toast(ToastTone::Warn, "Hãy nhập tên hồ sơ mới.");
+                    return self.show_toast(
+                        ToastTone::Warn,
+                        tr(is_vi, "Hãy nhập tên hồ sơ mới.", "Please enter a new profile name."),
+                    );
                 }
                 let id = format!("profile_{}", chrono::Local::now().timestamp_millis());
                 let mut cloned = self.store.active_profile().clone();
@@ -3394,7 +3721,14 @@ impl MinKeyApp {
                 self.new_profile_name.clear();
                 self.sync_tray_profiles();
                 self.persist_store();
-                self.show_toast(ToastTone::Ok, format!("Đã tạo hồ sơ \"{name}\"."))
+                self.show_toast(
+                    ToastTone::Ok,
+                    if is_vi {
+                        format!("Đã tạo hồ sơ \"{name}\".")
+                    } else {
+                        format!("Created profile \"{name}\".")
+                    },
+                )
             }
             Message::RequestDeleteProfile(id) => {
                 self.profile_confirm_delete = Some(id);
@@ -3405,9 +3739,17 @@ impl MinKeyApp {
                 Task::none()
             }
             Message::DeleteProfile(id) => {
+                let is_vi = self.ui_is_vi();
                 self.profile_confirm_delete = None;
                 if self.store.profiles.len() <= 1 {
-                    return self.show_toast(ToastTone::Warn, "Phải giữ lại ít nhất 1 hồ sơ.");
+                    return self.show_toast(
+                        ToastTone::Warn,
+                        tr(
+                            is_vi,
+                            "Phải giữ lại ít nhất 1 hồ sơ.",
+                            "At least one profile must remain.",
+                        ),
+                    );
                 }
                 self.store.profiles.retain(|p| p.id != id);
                 if self.store.active_profile_id == id {
@@ -3416,14 +3758,22 @@ impl MinKeyApp {
                 }
                 self.sync_tray_profiles();
                 self.persist_store();
-                self.show_toast(ToastTone::Info, "Đã xoá hồ sơ thành công.")
+                self.show_toast(
+                    ToastTone::Info,
+                    tr(is_vi, "Đã xoá hồ sơ thành công.", "Profile deleted."),
+                )
             }
             Message::ExportProfileRequested => {
+                let is_vi = self.ui_is_vi();
                 let json = serde_json::to_string_pretty(&self.store).unwrap_or_default();
                 Task::perform(
                     async move {
                         let handle = rfd::AsyncFileDialog::new()
-                            .set_title("Xuất bản sao lưu cấu hình MinKey")
+                            .set_title(tr(
+                                is_vi,
+                                "Xuất bản sao lưu cấu hình MinKey",
+                                "Export MinKey Configuration Backup",
+                            ))
                             .set_file_name("minkey_backup.minkey.json")
                             .add_filter("MinKey Backup", &["json"])
                             .save_file()
@@ -3431,10 +3781,19 @@ impl MinKeyApp {
                         let Some(file) = handle else {
                             return Err(String::new());
                         };
-                        file.write(json.as_bytes())
-                            .await
-                            .map_err(|e| format!("Lỗi ghi tệp sao lưu: {e}"))?;
-                        Ok("Đã xuất tệp sao lưu hồ sơ MinKey thành công.".to_string())
+                        file.write(json.as_bytes()).await.map_err(|e| {
+                            if is_vi {
+                                format!("Lỗi ghi tệp sao lưu: {e}")
+                            } else {
+                                format!("Failed writing backup file: {e}")
+                            }
+                        })?;
+                        Ok(tr(
+                            is_vi,
+                            "Đã xuất tệp sao lưu hồ sơ MinKey thành công.",
+                            "Exported MinKey profile backup successfully.",
+                        )
+                        .to_string())
                     },
                     Message::ExportProfileFinished,
                 )
@@ -3444,25 +3803,43 @@ impl MinKeyApp {
                 Err(e) if !e.is_empty() => self.show_toast(ToastTone::Err, e),
                 Err(_) => Task::none(),
             },
-            Message::ImportProfileRequested => Task::perform(
-                async {
-                    let handle = rfd::AsyncFileDialog::new()
-                        .set_title("Nhập tệp cấu hình MinKey (.minkey.json)")
-                        .add_filter("MinKey Backup", &["json"])
-                        .pick_file()
-                        .await;
-                    let Some(file) = handle else {
-                        return Err(String::new());
-                    };
-                    let bytes = file.read().await;
-                    if bytes.len() > 5 * 1024 * 1024 {
-                        return Err("Tệp sao lưu vượt quá 5 MB.".to_string());
-                    }
-                    String::from_utf8(bytes)
-                        .map_err(|_| "Tệp sao lưu không phải UTF-8 hợp lệ.".to_string())
-                },
-                Message::ImportProfileLoaded,
-            ),
+            Message::ImportProfileRequested => {
+                let is_vi = self.ui_is_vi();
+                Task::perform(
+                    async move {
+                        let handle = rfd::AsyncFileDialog::new()
+                            .set_title(tr(
+                                is_vi,
+                                "Nhập tệp cấu hình MinKey (.minkey.json)",
+                                "Import MinKey Configuration (.minkey.json)",
+                            ))
+                            .add_filter("MinKey Backup", &["json"])
+                            .pick_file()
+                            .await;
+                        let Some(file) = handle else {
+                            return Err(String::new());
+                        };
+                        let bytes = file.read().await;
+                        if bytes.len() > 5 * 1024 * 1024 {
+                            return Err(tr(
+                                is_vi,
+                                "Tệp sao lưu vượt quá 5 MB.",
+                                "Backup file exceeds 5 MB.",
+                            )
+                            .to_string());
+                        }
+                        String::from_utf8(bytes).map_err(|_| {
+                            tr(
+                                is_vi,
+                                "Tệp sao lưu không phải UTF-8 hợp lệ.",
+                                "Backup file is not valid UTF-8.",
+                            )
+                            .to_string()
+                        })
+                    },
+                    Message::ImportProfileLoaded,
+                )
+            }
             Message::ImportProfileLoaded(res) => match res {
                 Ok(raw) => match serde_json::from_str::<PersistentStore>(&raw) {
                     Ok(mut parsed) if !parsed.profiles.is_empty() => {
@@ -3482,20 +3859,33 @@ impl MinKeyApp {
                         self.conv_target.is_vi = is_vi;
                         self.conv_case.is_vi = is_vi;
                         self.shared.set_ui_is_vi(is_vi);
+                        set_startup_ui_is_vi(is_vi);
+                        crate::updater::set_updater_ui_is_vi(is_vi);
                         self.sync_tray_profiles();
                         self.refresh_backdrop();
                         self.sync_hud_prefs();
                         self.persist_store();
                         let toast_task = self.show_toast(
                             ToastTone::Ok,
-                            "Đã khôi phục cấu hình MinKey thành công.",
+                            tr(
+                                is_vi,
+                                "Đã khôi phục cấu hình MinKey thành công.",
+                                "Restored MinKey configuration successfully.",
+                            ),
                         );
                         Task::batch([toast_task, self.apply_dwm_style_all()])
                     }
-                    _ => self.show_toast(
-                        ToastTone::Err,
-                        "Tệp JSON không đúng định dạng cấu hình MinKey.",
-                    ),
+                    _ => {
+                        let is_vi = self.ui_is_vi();
+                        self.show_toast(
+                            ToastTone::Err,
+                            tr(
+                                is_vi,
+                                "Tệp JSON không đúng định dạng cấu hình MinKey.",
+                                "JSON file is not a valid MinKey configuration backup.",
+                            ),
+                        )
+                    }
                 },
                 Err(e) if !e.is_empty() => self.show_toast(ToastTone::Err, e),
                 Err(_) => Task::none(),
@@ -3546,21 +3936,41 @@ impl MinKeyApp {
                 Task::none()
             }
             Message::SetAutoElevate(v) => {
+                let is_vi = self.ui_is_vi();
                 self.store.auto_elevate_admin = v;
                 self.persist_store();
                 if v && !can_use_elevated_auto_start() {
                     return self.show_toast(
                         ToastTone::Warn,
-                        "Chỉ hỗ trợ nâng quyền tự động khi cài đặt trong Program Files (bản Portable chạy quyền Standard để bảo mật).",
+                        tr(
+                            is_vi,
+                            "Chỉ hỗ trợ nâng quyền tự động khi cài đặt trong Program Files (bản Portable chạy quyền Standard để bảo mật).",
+                            "Auto-elevation is only supported when installed in Program Files (Portable runs as Standard User for security).",
+                        ),
                     );
                 }
                 if self.autostart.enabled {
-                    return self.apply_autostart_async(true, "Đã cập nhật quyền tác vụ khởi động Windows.");
+                    return self.apply_autostart_async(
+                        true,
+                        tr(
+                            is_vi,
+                            "Đã cập nhật quyền tác vụ khởi động Windows.",
+                            "Updated Windows startup task privilege level.",
+                        ),
+                    );
                 }
                 Task::none()
             }
             Message::SyncAutoStartNow => {
-                self.apply_autostart_async(true, "Đã đồng bộ tác vụ khởi động Windows.")
+                let is_vi = self.ui_is_vi();
+                self.apply_autostart_async(
+                    true,
+                    tr(
+                        is_vi,
+                        "Đã đồng bộ tác vụ khởi động Windows.",
+                        "Synchronized Windows startup task.",
+                    ),
+                )
             }
             Message::RelaunchAsAdmin => {
                 self.persist_store();
@@ -3575,15 +3985,22 @@ impl MinKeyApp {
                 }
             }
             Message::TogglePortableLocalConfig(enable) => {
-                match set_portable_local_config_mode(enable, &self.store) {
+                let is_vi = self.ui_is_vi();
+                match set_portable_local_config_mode_localized(enable, &self.store, is_vi) {
                     Ok(path) => {
                         self.portable_local_config = enable;
                         self.show_toast(
                             ToastTone::Ok,
                             if enable {
-                                format!("Đã bật lưu cấu hình Portable cạnh .exe ({})", path.display())
-                            } else {
+                                if is_vi {
+                                    format!("Đã bật lưu cấu hình Portable cạnh .exe ({})", path.display())
+                                } else {
+                                    format!("Enabled Portable config next to .exe ({})", path.display())
+                                }
+                            } else if is_vi {
                                 format!("Đã chuyển lại lưu cấu hình trong AppData ({})", path.display())
+                            } else {
+                                format!("Switched config storage back to AppData ({})", path.display())
                             },
                         )
                     }
@@ -3591,15 +4008,24 @@ impl MinKeyApp {
                 }
             }
             Message::RefreshDiagnosticLogs => {
-                self.diagnostics_log_text = diagnostics::read_recent_logs(60);
-                self.show_toast(ToastTone::Info, "Đã làm mới nhật ký chẩn đoán.")
+                let is_vi = self.ui_is_vi();
+                self.diagnostics_log_text = diagnostics::read_recent_logs_localized(60, is_vi);
+                self.show_toast(
+                    ToastTone::Info,
+                    tr(is_vi, "Đã làm mới nhật ký chẩn đoán.", "Diagnostic log refreshed."),
+                )
             }
             Message::ClearDiagnosticLogs => {
+                let is_vi = self.ui_is_vi();
                 diagnostics::clear_logs();
-                self.diagnostics_log_text = diagnostics::read_recent_logs(60);
-                self.show_toast(ToastTone::Info, "Đã xoá tệp nhật ký chẩn đoán.")
+                self.diagnostics_log_text = diagnostics::read_recent_logs_localized(60, is_vi);
+                self.show_toast(
+                    ToastTone::Info,
+                    tr(is_vi, "Đã xoá tệp nhật ký chẩn đoán.", "Cleared diagnostic logs."),
+                )
             }
             Message::ExportDiagnosticReport => {
+                let is_vi = self.ui_is_vi();
                 let mut report = diagnostics::build_diagnostic_report(
                     &self.hw_profile,
                     self.is_admin,
@@ -3621,7 +4047,11 @@ impl MinKeyApp {
                 Task::perform(
                     async move {
                         let handle = rfd::AsyncFileDialog::new()
-                            .set_title("Xuất báo cáo chẩn đoán MinKey")
+                            .set_title(tr(
+                                is_vi,
+                                "Xuất báo cáo chẩn đoán MinKey",
+                                "Export MinKey Diagnostic Report",
+                            ))
                             .set_file_name("minkey_diagnostic_report.txt")
                             .add_filter("Text Report", &["txt"])
                             .save_file()
@@ -3629,10 +4059,19 @@ impl MinKeyApp {
                         let Some(file) = handle else {
                             return Err(String::new());
                         };
-                        file.write(report.as_bytes())
-                            .await
-                            .map_err(|e| format!("Lỗi ghi báo cáo chẩn đoán: {e}"))?;
-                        Ok("Đã xuất báo cáo chẩn đoán MinKey thành công.".to_string())
+                        file.write(report.as_bytes()).await.map_err(|e| {
+                            if is_vi {
+                                format!("Lỗi ghi báo cáo chẩn đoán: {e}")
+                            } else {
+                                format!("Failed writing diagnostic report: {e}")
+                            }
+                        })?;
+                        Ok(tr(
+                            is_vi,
+                            "Đã xuất báo cáo chẩn đoán MinKey thành công.",
+                            "Exported MinKey diagnostic report successfully.",
+                        )
+                        .to_string())
                     },
                     Message::DiagnosticReportExported,
                 )
@@ -3740,13 +4179,21 @@ impl MinKeyApp {
                 if self.update_installing {
                     return Task::none();
                 }
+                let is_vi = self.ui_is_vi();
                 self.update_installing = true;
                 self.update_error = None;
                 self.update_progress = Some(UpdateProgress {
                     downloaded_bytes: 0,
                     total_bytes: None,
                     percent: 0.0,
-                    message: Some("Đang chuẩn bị tải gói cập nhật...".to_string()),
+                    message: Some(
+                        tr(
+                            is_vi,
+                            "Đang chuẩn bị tải gói cập nhật...",
+                            "Preparing to download update package...",
+                        )
+                        .to_string(),
+                    ),
                 });
                 let service_arc = Arc::clone(&self.service);
                 let mutex_arc = Arc::clone(&self.single_instance);
@@ -3765,8 +4212,12 @@ impl MinKeyApp {
                                         total_bytes: None,
                                         percent: 100.0,
                                         message: Some(
-                                            "Chữ ký Ed25519 hợp lệ! Đang khởi chạy cập nhật..."
-                                                .to_string(),
+                                            tr(
+                                                is_vi,
+                                                "Chữ ký Ed25519 hợp lệ! Đang khởi chạy cập nhật...",
+                                                "Ed25519 signature verified! Launching updater...",
+                                            )
+                                            .to_string(),
                                         ),
                                     }))
                                     .await;
@@ -3893,6 +4344,9 @@ impl MinKeyApp {
                     stats.snippet_expansions =
                         stats.snippet_expansions.saturating_add(snippet_expansions);
                     stats.chars_saved = stats.chars_saved.saturating_add(chars_saved);
+                    if let Ok(mut snap) = self.sync_stats_snapshot.lock() {
+                        *snap = stats.clone();
+                    }
                     if self.last_stats_save.elapsed() >= Duration::from_secs(30) {
                         self.last_stats_save = Instant::now();
                         self.persist_store();
@@ -3926,13 +4380,18 @@ impl MinKeyApp {
                 PlatformEvent::HookRecovered {
                     reinstall_count, ..
                 } => {
+                    let is_vi = self.ui_is_vi();
                     diagnostics::log_line(
                         "WARN",
                         &format!("Hook watchdog recovered hook (#{reinstall_count})."),
                     );
                     self.show_toast(
                         ToastTone::Info,
-                        format!("Watchdog đã tự khôi phục Hook (lần #{reinstall_count})."),
+                        if is_vi {
+                            format!("Watchdog đã tự khôi phục Hook (lần #{reinstall_count}).")
+                        } else {
+                            format!("Watchdog automatically recovered keyboard hook (#{reinstall_count}).")
+                        },
                     )
                 }
                 PlatformEvent::HookError { message } => {
@@ -4121,6 +4580,8 @@ impl MinKeyApp {
         self.command_palette_open = false;
         self.update_modal_open = false;
         self.dashboard_maximized = false;
+        self.recording_hotkey = None;
+        self.shared.set_hotkey_recording_active(false);
         if let Some(id) = self.dashboard_id.take() {
             self.windows.remove(&id);
             self.sync_telemetry_flag();
@@ -4175,9 +4636,13 @@ impl MinKeyApp {
 
         // Web Companion mode: zero WebView — copy prompt & open default browser (de-elevated)!
         if matches!(ai.provider.as_str(), "gemini_web" | "chatgpt_web") {
-            let prompt = build_web_companion_prompt(&action, &source);
+            let prompt = build_web_companion_prompt_localized(&action, &source, is_vi);
             let _ = write_clipboard_text(&prompt);
-            let url = build_web_companion_url(&ai.provider, &prompt);
+            let url = build_web_companion_url_with_options(
+                &ai.provider,
+                &prompt,
+                ai.chatgpt_web_url_prefill,
+            );
             match open_url_unelevated(&url) {
                 Ok(()) => {
                     let label = if ai.provider == "chatgpt_web" {
@@ -4225,20 +4690,54 @@ impl MinKeyApp {
         if supports_streaming {
             Task::run(
                 iced::stream::channel(64, async move |mut sender| {
-                    let mut delta_tx = sender.clone();
+                    // Lossless 30 FPS (~33ms) delta batcher: prevents `try_send` token drops and UI thrashing (`P2-08`).
+                    let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                    let mut ui_tx = sender.clone();
+                    let flusher = tokio::spawn(async move {
+                        let mut pending = String::new();
+                        let mut ticker = tokio::time::interval(Duration::from_millis(33));
+                        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        loop {
+                            tokio::select! {
+                                maybe_chunk = chunk_rx.recv() => {
+                                    match maybe_chunk {
+                                        Some(c) => pending.push_str(&c),
+                                        None => {
+                                            if !pending.is_empty() {
+                                                let _ = ui_tx
+                                                    .send(Message::AiBarStreamDelta(seq, std::mem::take(&mut pending)))
+                                                    .await;
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                                _ = ticker.tick() => {
+                                    if !pending.is_empty() {
+                                        let _ = ui_tx
+                                            .send(Message::AiBarStreamDelta(seq, std::mem::take(&mut pending)))
+                                            .await;
+                                    }
+                                }
+                            }
+                        }
+                    });
+
                     let res = run_inline_action_streaming_cancellable(
                         &runtime_cfg,
                         &action,
                         &source,
                         Some(&cancel),
                         |chunk| {
-                            let _ = delta_tx
-                                .try_send(Message::AiBarStreamDelta(seq, chunk.to_string()));
+                            let _ = chunk_tx.send(chunk.to_string());
                         },
                     )
                     .await
                     .map(|r| (r.output_text, r.elapsed_ms))
                     .map_err(|e| e.to_localized_string(is_vi));
+
+                    drop(chunk_tx);
+                    let _ = flusher.await;
                     let _ = sender.send(Message::AiBarStreamFinished(seq, res)).await;
                 }),
                 |m| m,
@@ -4288,7 +4787,7 @@ impl MinKeyApp {
             .spacing(8)
             .align_y(Alignment::Center),
         )
-        .on_press(Message::DragWindow(id));
+        .on_press(Message::TitlebarPress(id));
 
         let tab_items = NavTab::tabs(is_vi);
         let nav_tabs = top_nav_tabs(p, &tab_items, self.active_tab, Message::SelectTab);
@@ -4298,14 +4797,14 @@ impl MinKeyApp {
                 .width(Length::Fill)
                 .height(Length::Fill),
         )
-        .on_press(Message::DragWindow(id));
+        .on_press(Message::TitlebarPress(id));
 
         let right_drag = mouse_area(
             container(space::horizontal())
                 .width(Length::Fill)
                 .height(Length::Fill),
         )
-        .on_press(Message::DragWindow(id));
+        .on_press(Message::TitlebarPress(id));
 
         let mut right_controls = row![].spacing(2).align_y(Alignment::Center);
 
@@ -4717,11 +5216,14 @@ pub fn iced_key_to_win_vk(key: &keyboard::Key, physical: &keyboard::key::Physica
 }
 
 /// Validates and constructs a `CustomHotkey` from a recorded key event.
-/// Requires at least one modifier OR a function key (`F1`–`F12`) so single letters cannot hijack typing.
+/// Requires `Ctrl`/`Alt`/`Win`, OR a function key (`F1`–`F12`), OR `Shift` + function/navigation key
+/// (`Insert`/`Delete`/`Home`/`End`/`PageUp`/`PageDown`) so `Shift+<letter/digit/Space>` can NEVER hijack typing (`P1-02`).
 pub fn build_recorded_hotkey(modifiers: keyboard::Modifiers, vk: u32) -> Option<CustomHotkey> {
-    let has_mod = modifiers.control() || modifiers.shift() || modifiers.alt() || modifiers.logo();
+    let has_cmd_mod = modifiers.control() || modifiers.alt() || modifiers.logo();
     let is_fn_key = (0x70..=0x7B).contains(&vk);
-    if !has_mod && !is_fn_key {
+    let is_nav_special = matches!(vk, 0x21..=0x24 | 0x2D | 0x2E);
+    let valid = has_cmd_mod || is_fn_key || (modifiers.shift() && is_nav_special);
+    if !valid {
         return None;
     }
     Some(CustomHotkey {
@@ -4780,11 +5282,25 @@ fn prune_empty_override(map: &mut HashMap<String, PerAppOverride>, key: &str) {
 }
 
 /// Decodes UTF-8 (with optional BOM) or UTF-16 LE/BE BOM UniKey macro `.txt` files (`BUG-26`).
+#[cfg(test)]
 pub fn decode_text_bytes_utf8_or_utf16(bytes: &[u8]) -> Result<String, String> {
+    decode_text_bytes_utf8_or_utf16_localized(bytes, true)
+}
+
+/// Localized variant of [`decode_text_bytes_utf8_or_utf16`] (`P1-04`).
+pub fn decode_text_bytes_utf8_or_utf16_localized(
+    bytes: &[u8],
+    is_vi: bool,
+) -> Result<String, String> {
     if bytes.starts_with(&[0xFF, 0xFE]) {
         let body = &bytes[2..];
         if !body.len().is_multiple_of(2) {
-            return Err("Tệp UTF-16 LE có độ dài byte lẻ không hợp lệ.".to_string());
+            return Err(tr(
+                is_vi,
+                "Tệp UTF-16 LE có độ dài byte lẻ không hợp lệ.",
+                "Invalid UTF-16 LE file with odd byte length.",
+            )
+            .to_string());
         }
         let u16s: Vec<u16> = body
             .as_chunks::<2>()
@@ -4792,13 +5308,24 @@ pub fn decode_text_bytes_utf8_or_utf16(bytes: &[u8]) -> Result<String, String> {
             .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
-        return String::from_utf16(&u16s)
-            .map_err(|_| "Không thể giải mã tệp UTF-16 LE.".to_string());
+        return String::from_utf16(&u16s).map_err(|_| {
+            tr(
+                is_vi,
+                "Không thể giải mã tệp UTF-16 LE.",
+                "Failed to decode UTF-16 LE file.",
+            )
+            .to_string()
+        });
     }
     if bytes.starts_with(&[0xFE, 0xFF]) {
         let body = &bytes[2..];
         if !body.len().is_multiple_of(2) {
-            return Err("Tệp UTF-16 BE có độ dài byte lẻ không hợp lệ.".to_string());
+            return Err(tr(
+                is_vi,
+                "Tệp UTF-16 BE có độ dài byte lẻ không hợp lệ.",
+                "Invalid UTF-16 BE file with odd byte length.",
+            )
+            .to_string());
         }
         let u16s: Vec<u16> = body
             .as_chunks::<2>()
@@ -4806,12 +5333,24 @@ pub fn decode_text_bytes_utf8_or_utf16(bytes: &[u8]) -> Result<String, String> {
             .iter()
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
-        return String::from_utf16(&u16s)
-            .map_err(|_| "Không thể giải mã tệp UTF-16 BE.".to_string());
+        return String::from_utf16(&u16s).map_err(|_| {
+            tr(
+                is_vi,
+                "Không thể giải mã tệp UTF-16 BE.",
+                "Failed to decode UTF-16 BE file.",
+            )
+            .to_string()
+        });
     }
     let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    String::from_utf8(slice.to_vec())
-        .map_err(|_| "Tệp không phải định dạng UTF-8 hoặc UTF-16 (UniKey) hợp lệ.".to_string())
+    String::from_utf8(slice.to_vec()).map_err(|_| {
+        tr(
+            is_vi,
+            "Tệp không phải định dạng UTF-8 hoặc UTF-16 (UniKey) hợp lệ.",
+            "File is not a valid UTF-8 or UTF-16 (UniKey) text file.",
+        )
+        .to_string()
+    })
 }
 
 pub fn default_model_for_provider(provider: &str) -> &'static str {
@@ -4831,37 +5370,27 @@ pub fn default_endpoint_for_provider(provider: &str) -> &'static str {
     }
 }
 
-fn decode_data_url_png(url: &str) -> Option<Vec<u8>> {
-    let b64 = url.strip_prefix("data:image/png;base64,")?;
-    let clean: Vec<u8> = b64.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if !clean.len().is_multiple_of(4) {
-        return None;
+/// Validates a snippet trigger before saving (`P2-15`):
+/// rejects whitespace (which never matches word boundaries in `Engine`) and `:` / CR / LF
+/// (which UniKey `.txt` export silently drops or breaks).
+pub fn validate_snippet_trigger(trigger: &str, is_vi: bool) -> Result<(), String> {
+    if trigger.chars().any(char::is_whitespace) {
+        return Err(tr(
+            is_vi,
+            "Từ viết tắt không được chứa khoảng trắng hoặc xuống dòng.",
+            "Snippet trigger must not contain spaces or line breaks.",
+        )
+        .to_string());
     }
-    let val = |b: u8| -> Option<u8> {
-        match b {
-            b'A'..=b'Z' => Some(b - b'A'),
-            b'a'..=b'z' => Some(b - b'a' + 26),
-            b'0'..=b'9' => Some(b - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    };
-    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
-    for chunk in clean.as_chunks::<4>().0 {
-        let a = val(chunk[0])?;
-        let b = val(chunk[1])?;
-        out.push((a << 2) | (b >> 4));
-        if chunk[2] != b'=' {
-            let c = val(chunk[2])?;
-            out.push((b << 4) | (c >> 2));
-            if chunk[3] != b'=' {
-                let d = val(chunk[3])?;
-                out.push((c << 6) | d);
-            }
-        }
+    if trigger.contains(':') {
+        return Err(tr(
+            is_vi,
+            "Từ viết tắt không được chứa dấu hai chấm (':') để tương thích tệp UniKey.",
+            "Snippet trigger must not contain ':' (reserved delimiter in UniKey format).",
+        )
+        .to_string());
     }
-    Some(out)
+    Ok(())
 }
 
 fn save_rgba_screenshot_png(
@@ -5026,8 +5555,13 @@ mod tests {
             iced_key_to_win_vk(&keyboard::Key::Named(keyboard::key::Named::F8), &Physical::Code(Code::F8)),
             Some(0x77)
         );
-        // Plain letter without modifier must be rejected; Ctrl+Alt+K and standalone F8 must succeed
+        // Plain letter and Shift-only letter/digit/Space must be rejected (`P1-02`);
+        // Ctrl+Alt+K, standalone F8, and Shift+Insert must succeed.
         assert!(build_recorded_hotkey(keyboard::Modifiers::empty(), 0x4B).is_none());
+        assert!(build_recorded_hotkey(keyboard::Modifiers::SHIFT, 0x41).is_none());
+        assert!(build_recorded_hotkey(keyboard::Modifiers::SHIFT, 0x31).is_none());
+        assert!(build_recorded_hotkey(keyboard::Modifiers::SHIFT, 0x20).is_none());
+        assert!(build_recorded_hotkey(keyboard::Modifiers::SHIFT, 0x2D).is_some());
         let recorded = build_recorded_hotkey(
             keyboard::Modifiers::CTRL | keyboard::Modifiers::ALT,
             0x4B,
@@ -5036,5 +5570,12 @@ mod tests {
         assert_eq!(recorded.display_label(), "Ctrl+Alt+K");
         let f8 = build_recorded_hotkey(keyboard::Modifiers::empty(), 0x77).unwrap();
         assert_eq!(f8.display_label(), "F8");
+
+        // Snippet trigger validation (`P2-15`)
+        assert!(validate_snippet_trigger("ko", true).is_ok());
+        assert!(validate_snippet_trigger("vn_2026", false).is_ok());
+        assert!(validate_snippet_trigger("xin chao", true).is_err());
+        assert!(validate_snippet_trigger("a:b", false).is_err());
+        assert!(validate_snippet_trigger("line1\nline2", true).is_err());
     }
 }

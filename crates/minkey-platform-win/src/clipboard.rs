@@ -28,12 +28,15 @@ const CF_UNICODETEXT_ID: u32 = 13;
 const CF_HDROP_ID: u32 = 15;
 const CF_DIBV5_ID: u32 = 17;
 const MAX_CLIPBOARD_UTF16_UNITS: usize = 1_048_576;
+const MAX_CLIPBOARD_RTF_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CACHED_SNIPPET_CLIPBOARD_UNITS: usize = 8_192;
 const WM_CLIP_SHUTDOWN: u32 = WM_APP + 301;
+const WM_CLIP_REFRESH: u32 = WM_APP + 302;
 
 static CACHED_CLIPBOARD_TEXT: OnceLock<RwLock<String>> = OnceLock::new();
 static CLIP_FORMATS: OnceLock<ExtraClipboardFormats> = OnceLock::new();
 static GLOBAL_CLIP_STATE: RwLock<Option<Arc<SharedState>>> = RwLock::new(None);
+static GLOBAL_CLIP_HWND: AtomicIsize = AtomicIsize::new(0);
 
 struct ExtraClipboardFormats {
     png: u32,
@@ -149,6 +152,22 @@ fn refresh_cached_clipboard_text() {
     }
 }
 
+/// Schedules an asynchronous off-hook refresh of the cached `{{clipboard}}` snippet text
+/// (called when the user enables or adds a `{{clipboard}}` snippet while clipboard already holds text — `P1-11`).
+pub fn request_clipboard_cache_refresh() {
+    let raw = GLOBAL_CLIP_HWND.load(Ordering::SeqCst);
+    if raw != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                HWND(raw as *mut core::ffi::c_void),
+                WM_CLIP_REFRESH,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
 /// Background message-only window (`HWND_MESSAGE`) subscribed to `WM_CLIPBOARDUPDATE`
 /// so `{{clipboard}}` snippet expansions never block the low-level keyboard hook thread.
 pub struct ClipboardCacheRunner {
@@ -199,6 +218,7 @@ impl ClipboardCacheRunner {
                 };
 
                 let _ = AddClipboardFormatListener(hwnd);
+                GLOBAL_CLIP_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
                 hwnd_clone.store(hwnd.0 as isize, Ordering::SeqCst);
                 let _ = ready_tx.send(());
 
@@ -221,6 +241,7 @@ impl ClipboardCacheRunner {
     }
 
     pub fn stop(&mut self) {
+        GLOBAL_CLIP_HWND.store(0, Ordering::SeqCst);
         let raw = self.hwnd_raw.swap(0, Ordering::SeqCst);
         if raw != 0 {
             unsafe {
@@ -255,7 +276,7 @@ unsafe extern "system" fn clipboard_cache_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        WM_CLIPBOARDUPDATE => {
+        WM_CLIPBOARDUPDATE | WM_CLIP_REFRESH => {
             refresh_cached_clipboard_text();
             LRESULT(0)
         }
@@ -364,6 +385,78 @@ pub fn clear_clipboard() -> bool {
         let ok = EmptyClipboard().is_ok();
         let _ = CloseClipboard();
         ok
+    }
+}
+
+/// Reads `Rich Text Format` (RTF) bytes from the Windows Clipboard when present (`P1-08`).
+pub fn read_clipboard_rtf() -> Option<String> {
+    let rtf_fmt = extra_formats().rtf;
+    if rtf_fmt == 0 {
+        return None;
+    }
+    unsafe {
+        if IsClipboardFormatAvailable(rtf_fmt).is_err() {
+            return None;
+        }
+        if !open_clipboard_with_retry() {
+            return None;
+        }
+
+        let mut result = None;
+        if let Ok(handle) = GetClipboardData(rtf_fmt)
+            && !handle.0.is_null()
+        {
+            let hglobal = HGLOBAL(handle.0);
+            let alloc_bytes = GlobalSize(hglobal).min(MAX_CLIPBOARD_RTF_BYTES);
+            let ptr = GlobalLock(hglobal) as *const u8;
+            if !ptr.is_null() {
+                if alloc_bytes > 0 {
+                    let mut len = 0usize;
+                    while len < alloc_bytes && *ptr.add(len) != 0 {
+                        len += 1;
+                    }
+                    let slice = std::slice::from_raw_parts(ptr, len);
+                    result = Some(String::from_utf8_lossy(slice).into_owned());
+                }
+                let _ = GlobalUnlock(hglobal);
+            }
+        }
+
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+/// Writes both plain `CF_UNICODETEXT` and `Rich Text Format` (`RTF`) in a single atomic
+/// Windows Clipboard transaction so formatted Word/Outlook/Excel text keeps its styling (`P1-08`).
+pub fn write_clipboard_text_and_rtf(plain_text: &str, rtf_stream: &str) -> bool {
+    let rtf_fmt = extra_formats().rtf;
+    unsafe {
+        if !open_clipboard_with_retry() {
+            return false;
+        }
+        if EmptyClipboard().is_err() {
+            let _ = CloseClipboard();
+            return false;
+        }
+
+        let mut utf16: Vec<u16> = plain_text.encode_utf16().collect();
+        utf16.push(0);
+        let plain_bytes = std::slice::from_raw_parts(
+            utf16.as_ptr().cast::<u8>(),
+            utf16.len() * std::mem::size_of::<u16>(),
+        );
+        let plain_ok = set_clipboard_bytes(CF_UNICODETEXT_ID, plain_bytes);
+
+        if plain_ok && rtf_fmt != 0 && !rtf_stream.is_empty() {
+            let mut rtf_bytes = Vec::with_capacity(rtf_stream.len() + 1);
+            rtf_bytes.extend_from_slice(rtf_stream.as_bytes());
+            rtf_bytes.push(0);
+            let _ = set_clipboard_bytes(rtf_fmt, &rtf_bytes);
+        }
+
+        let _ = CloseClipboard();
+        plain_ok
     }
 }
 

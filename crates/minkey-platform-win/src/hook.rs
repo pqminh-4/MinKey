@@ -21,10 +21,10 @@ use windows::Win32::System::Threading::{
     THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-    KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_LCONTROL, VK_LMENU,
-    VK_LSHIFT, VK_LWIN, VK_MENU, VK_NONAME, VK_NUMLOCK, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
-    VK_SHIFT,
+    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD,
+    KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL,
+    VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_NONAME, VK_NUMLOCK, VK_RCONTROL,
+    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, GetRegisteredRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
@@ -51,7 +51,7 @@ use crate::injector::{MINKEY_EXTRA_INFO, inject_replacement_with_context};
 use crate::state::{InputWindowContext, PlatformEvent, SharedState};
 use crate::system_perf::query_windows_apps_use_light_theme;
 use crate::vk_mapper::{
-    MappedKey, ModifierSnapshot, is_alt_vk, is_ctrl_vk, is_shift_vk, map_virtual_key,
+    MappedKey, ModifierSnapshot, is_alt_vk, is_ctrl_vk, is_shift_vk, map_virtual_key_for_layout,
 };
 
 const WM_HOOK_REINSTALL: u32 = WM_APP + 401;
@@ -258,6 +258,7 @@ pub fn reconcile_modifier_state_from_os() {
     CTRL_SHIFT_ARMED.store(false, Ordering::Relaxed);
     ALT_SHIFT_ARMED.store(false, Ordering::Relaxed);
     ALT_Z_HELD.store(false, Ordering::Relaxed);
+    VI_CUSTOM_HOTKEY_HELD.store(false, Ordering::Relaxed);
     AI_HOTKEY_HELD.store(false, Ordering::Relaxed);
     QUICK_CONVERT_HELD.store(false, Ordering::Relaxed);
     SWALLOWED_HOTKEY_VK.store(0, Ordering::Relaxed);
@@ -549,6 +550,7 @@ impl HookRunner {
         CTRL_SHIFT_ARMED.store(false, Ordering::Relaxed);
         ALT_SHIFT_ARMED.store(false, Ordering::Relaxed);
         ALT_Z_HELD.store(false, Ordering::Relaxed);
+        VI_CUSTOM_HOTKEY_HELD.store(false, Ordering::Relaxed);
         AI_HOTKEY_HELD.store(false, Ordering::Relaxed);
         QUICK_CONVERT_HELD.store(false, Ordering::Relaxed);
         SWALLOWED_HOTKEY_VK.store(0, Ordering::Relaxed);
@@ -1122,8 +1124,19 @@ unsafe extern "system" fn keyboard_hook_proc(
     let mods = query_deterministic_modifiers(Some(&state));
 
     // 3a. Smart `Ctrl + Shift` chord detection (fires ONLY on clean release with no 3rd key/scroll!)
+    // 3. Suspend all global hotkey & chord interception while the Dashboard Hotkey Recorder is capturing (`P1-02`)
+    if state.is_hotkey_recording_active() {
+        CTRL_SHIFT_ARMED.store(false, Ordering::Relaxed);
+        ALT_SHIFT_ARMED.store(false, Ordering::Relaxed);
+        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    }
+
     if (is_ctrl_vk(vk) && !is_altgr_lctrl) || is_shift_vk(vk) {
         if is_keydown {
+            if is_ctrl_vk(vk) {
+                // Pressing Ctrl during `Alt+Shift` (`Ctrl+Shift+Alt`) disarms `Alt+Shift` (`P2-16`)
+                ALT_SHIFT_ARMED.store(false, Ordering::Relaxed);
+            }
             let both_now = (is_ctrl_vk(vk) && mods.shift) || (is_shift_vk(vk) && mods.ctrl);
             if both_now && !mods.alt && !mods.win {
                 CTRL_SHIFT_ARMED.store(true, Ordering::Relaxed);
@@ -1150,6 +1163,8 @@ unsafe extern "system" fn keyboard_hook_proc(
     // 3b. Smart `Alt + Shift` chord detection (`FEAT-08`)
     if is_alt_vk(vk) {
         if is_keydown {
+            // Pressing Alt during `Ctrl+Shift` (`Ctrl+Shift+Alt`) disarms `Ctrl+Shift` (`P2-16`)
+            CTRL_SHIFT_ARMED.store(false, Ordering::Relaxed);
             if mods.shift && !mods.ctrl && !mods.win {
                 ALT_SHIFT_ARMED.store(true, Ordering::Relaxed);
             }
@@ -1245,8 +1260,17 @@ unsafe extern "system" fn keyboard_hook_proc(
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
 
-    // 6. Map Virtual Key -> Engine Action (holding lock ONLY for microsecond in-memory Engine step!)
-    let mapped = map_virtual_key(vk, mods);
+    // 6. Map Virtual Key -> Engine Action respecting foreground physical keyboard layout (`P1-07`)
+    let fg_hkl: HKL = unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            HKL::default()
+        } else {
+            let tid = GetWindowThreadProcessId(fg, None);
+            GetKeyboardLayout(tid)
+        }
+    };
+    let mapped = map_virtual_key_for_layout(vk, kb.scanCode, mods, fg_hkl);
     if matches!(mapped, MappedKey::Modifier | MappedKey::Ignore) {
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }

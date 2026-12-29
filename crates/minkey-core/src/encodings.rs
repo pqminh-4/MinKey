@@ -892,3 +892,542 @@ fn decode_cp1258(input: &str) -> String {
 
     out
 }
+
+// ============================================================================
+// Rich Text Format (RTF) Stream Charset Conversion (`P1-08`)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy)]
+struct RtfGroupState {
+    uc: usize,
+    skip_text: bool,
+    in_fonttbl: bool,
+}
+
+const RTF_IGNORED_DESTINATIONS: &[&str] = &[
+    "colortbl",
+    "stylesheet",
+    "info",
+    "pict",
+    "object",
+    "listtable",
+    "listoverridetable",
+    "revtbl",
+    "rsidtbl",
+    "themedata",
+    "colorschememapping",
+    "datastore",
+    "latentstyles",
+    "mmathPr",
+    "pgdsctbl",
+    "generator",
+    "filetbl",
+    "bkmkstart",
+    "bkmkend",
+    "xe",
+    "tc",
+    "rxe",
+    "fldinst",
+    "datafield",
+];
+
+fn parse_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn remap_legacy_rtf_font_name(font_segment: &str, src: Charset, dst: Charset) -> String {
+    if !matches!(dst, Charset::Unicode | Charset::UnicodeComposite)
+        || !matches!(src, Charset::Tcvn3 | Charset::VniWindows)
+    {
+        return font_segment.to_string();
+    }
+    let trimmed = font_segment.trim();
+    let (name_part, suffix) = match trimmed.strip_suffix(';') {
+        Some(n) => (n.trim(), ";"),
+        None => (trimmed, ""),
+    };
+    let lower = name_part.to_ascii_lowercase();
+    let replacement = if src == Charset::Tcvn3 && lower.starts_with(".vn") {
+        if lower.contains("arial") || lower.contains("helv") || lower.contains("avant") {
+            Some("Arial")
+        } else if lower.contains("courier") {
+            Some("Courier New")
+        } else if lower.contains("tahoma") {
+            Some("Tahoma")
+        } else if lower.contains("verdana") {
+            Some("Verdana")
+        } else {
+            Some("Times New Roman")
+        }
+    } else if src == Charset::VniWindows && lower.starts_with("vni-") {
+        if lower.contains("helve") || lower.contains("arial") || lower.contains("aptima") {
+            Some("Arial")
+        } else if lower.contains("courier") {
+            Some("Courier New")
+        } else if lower.contains("tahoma") {
+            Some("Tahoma")
+        } else if lower.contains("verdana") {
+            Some("Verdana")
+        } else {
+            Some("Times New Roman")
+        }
+    } else {
+        None
+    };
+
+    if let Some(new_name) = replacement {
+        let leading_ws_len = font_segment.len() - font_segment.trim_start().len();
+        format!("{}{new_name}{suffix}", &font_segment[..leading_ws_len])
+    } else {
+        font_segment.to_string()
+    }
+}
+
+fn escape_text_for_rtf(text: &str, dst: Charset, uc: usize) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / 2);
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str(r"\\"),
+            '{' => out.push_str(r"\{"),
+            '}' => out.push_str(r"\}"),
+            '\x20'..='\x7E' => out.push(ch),
+            _ => {
+                let code = ch as u32;
+                if matches!(dst, Charset::Tcvn3 | Charset::VniWindows | Charset::Cp1258)
+                    && code <= 0xFF
+                {
+                    use std::fmt::Write;
+                    let _ = write!(out, "\\'{:02x}", code as u8);
+                } else {
+                    let mut utf16 = [0u16; 2];
+                    let encoded = ch.encode_utf16(&mut utf16);
+                    for &unit in encoded.iter() {
+                        let signed = unit as i16;
+                        use std::fmt::Write;
+                        let _ = write!(out, "\\u{signed}");
+                        if uc == 0 {
+                            out.push(' ');
+                        } else {
+                            for _ in 0..uc {
+                                out.push('?');
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn skip_rtf_fallback_units(bytes: &[u8], mut i: usize, uc: usize) -> usize {
+    let mut skipped = 0;
+    while skipped < uc && i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if i + 3 < bytes.len()
+                && bytes[i + 1] == b'\''
+                && parse_hex_nibble(bytes[i + 2]).is_some()
+                && parse_hex_nibble(bytes[i + 3]).is_some()
+            {
+                i += 4;
+                skipped += 1;
+            } else if i + 1 < bytes.len() && matches!(bytes[i + 1], b'\\' | b'{' | b'}') {
+                i += 2;
+                skipped += 1;
+            } else {
+                // Stop before a real control word so we never corrupt RTF syntax
+                break;
+            }
+        } else if matches!(bytes[i], b'{' | b'}') {
+            break;
+        } else {
+            i += 1;
+            skipped += 1;
+        }
+    }
+    i
+}
+
+/// Converts Vietnamese text inside a Rich Text Format (`RTF`) stream while preserving all
+/// document formatting (bold, italic, fonts, colors, tables, alignment) and remapping legacy
+/// `.Vn*` / `VNI-*` font declarations to standard Unicode fonts when converting to Unicode (`P1-08`).
+pub fn convert_rtf_stream(
+    rtf: &str,
+    source: Charset,
+    target: Charset,
+    remove_diacritics: bool,
+    case_transform: TextCaseTransform,
+) -> String {
+    if !rtf.trim_start().starts_with(r"{\rtf") {
+        return rtf.to_string();
+    }
+
+    let bytes = rtf.as_bytes();
+    let mut out = String::with_capacity(rtf.len() + rtf.len() / 4);
+    let mut stack: Vec<RtfGroupState> = vec![RtfGroupState {
+        uc: 1,
+        skip_text: false,
+        in_fonttbl: false,
+    }];
+    let mut pending_text = String::new();
+    let mut pending_font = String::new();
+    let mut pending_high_surrogate: Option<u16> = None;
+
+    let flush_pending = |pending_text: &mut String,
+                         pending_font: &mut String,
+                         pending_high_surrogate: &mut Option<u16>,
+                         out: &mut String,
+                         top: RtfGroupState| {
+        if let Some(hi) = pending_high_surrogate.take()
+            && let Some(ch) = char::from_u32(u32::from(hi))
+        {
+            pending_text.push(ch);
+        }
+        if !pending_text.is_empty() {
+            let converted =
+                convert_text(pending_text, source, target, remove_diacritics, case_transform);
+            out.push_str(&escape_text_for_rtf(&converted, target, top.uc));
+            pending_text.clear();
+        }
+        if !pending_font.is_empty() {
+            out.push_str(&remap_legacy_rtf_font_name(pending_font, source, target));
+            pending_font.clear();
+        }
+    };
+
+    let mut i = 0;
+    while i < bytes.len() {
+        let top = *stack.last().unwrap_or(&RtfGroupState {
+            uc: 1,
+            skip_text: false,
+            in_fonttbl: false,
+        });
+        let b = bytes[i];
+
+        match b {
+            b'{' => {
+                flush_pending(
+                    &mut pending_text,
+                    &mut pending_font,
+                    &mut pending_high_surrogate,
+                    &mut out,
+                    top,
+                );
+                stack.push(top);
+                out.push('{');
+                i += 1;
+            }
+            b'}' => {
+                flush_pending(
+                    &mut pending_text,
+                    &mut pending_font,
+                    &mut pending_high_surrogate,
+                    &mut out,
+                    top,
+                );
+                if stack.len() > 1 {
+                    stack.pop();
+                }
+                out.push('}');
+                i += 1;
+            }
+            b'\r' | b'\n' => {
+                // Raw CR/LF inside RTF are formatting noise; emit verbatim without breaking words
+                flush_pending(
+                    &mut pending_text,
+                    &mut pending_font,
+                    &mut pending_high_surrogate,
+                    &mut out,
+                    top,
+                );
+                out.push(b as char);
+                i += 1;
+            }
+            b'\\' => {
+                if i + 1 >= bytes.len() {
+                    flush_pending(
+                        &mut pending_text,
+                        &mut pending_font,
+                        &mut pending_high_surrogate,
+                        &mut out,
+                        top,
+                    );
+                    out.push('\\');
+                    break;
+                }
+                let next = bytes[i + 1];
+
+                // Ignorable destination marker `\*`
+                if next == b'*' {
+                    flush_pending(
+                        &mut pending_text,
+                        &mut pending_font,
+                        &mut pending_high_surrogate,
+                        &mut out,
+                        top,
+                    );
+                    if let Some(cur) = stack.last_mut() {
+                        cur.skip_text = true;
+                    }
+                    out.push_str(r"\*");
+                    i += 2;
+                    continue;
+                }
+
+                // Escaped literal `\\`, `\{`, `\}`
+                if matches!(next, b'\\' | b'{' | b'}') {
+                    if !top.skip_text && !top.in_fonttbl {
+                        pending_text.push(next as char);
+                    } else if top.in_fonttbl {
+                        flush_pending(
+                            &mut pending_text,
+                            &mut pending_font,
+                            &mut pending_high_surrogate,
+                            &mut out,
+                            top,
+                        );
+                        out.push('\\');
+                        out.push(next as char);
+                    } else {
+                        out.push('\\');
+                        out.push(next as char);
+                    }
+                    i += 2;
+                    continue;
+                }
+
+                // Hex byte escape `\'hh`
+                if next == b'\''
+                    && i + 3 < bytes.len()
+                    && let (Some(hi), Some(lo)) =
+                        (parse_hex_nibble(bytes[i + 2]), parse_hex_nibble(bytes[i + 3]))
+                {
+                    let byte_val = (hi << 4) | lo;
+                    if !top.skip_text && !top.in_fonttbl {
+                        pending_text.push(char::from(byte_val));
+                    } else {
+                        flush_pending(
+                            &mut pending_text,
+                            &mut pending_font,
+                            &mut pending_high_surrogate,
+                            &mut out,
+                            top,
+                        );
+                        out.push_str(&rtf[i..i + 4]);
+                    }
+                    i += 4;
+                    continue;
+                }
+
+                // Control symbol (`\~`, `\-`, `\_`, `\:`, etc.)
+                if !next.is_ascii_alphabetic() {
+                    flush_pending(
+                        &mut pending_text,
+                        &mut pending_font,
+                        &mut pending_high_surrogate,
+                        &mut out,
+                        top,
+                    );
+                    out.push('\\');
+                    out.push(next as char);
+                    i += 2;
+                    continue;
+                }
+
+                // Control word `\word[signed_param][optional_space]`
+                let word_start = i + 1;
+                let mut j = word_start;
+                while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                    j += 1;
+                }
+                let word = &rtf[word_start..j];
+
+                let param_start = j;
+                if j < bytes.len() && bytes[j] == b'-' {
+                    j += 1;
+                }
+                let digits_start = j;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                let param: Option<i32> = if j > digits_start {
+                    rtf[param_start..j].parse::<i32>().ok()
+                } else {
+                    j = param_start;
+                    None
+                };
+
+                let has_delim_space = j < bytes.len() && bytes[j] == b' ';
+                let ctrl_end = if has_delim_space { j + 1 } else { j };
+
+                // Unicode character escape `\uN<uc fallback chars>`
+                if word == "u"
+                    && let Some(n) = param
+                    && !top.skip_text
+                    && !top.in_fonttbl
+                {
+                    let unit = (n as i16) as u16;
+                    if (0xD800..=0xDBFF).contains(&unit) {
+                        pending_high_surrogate = Some(unit);
+                    } else if (0xDC00..=0xDFFF).contains(&unit) {
+                        if let Some(hi) = pending_high_surrogate.take() {
+                            let combined = 0x10000
+                                + ((u32::from(hi - 0xD800) << 10) | u32::from(unit - 0xDC00));
+                            if let Some(ch) = char::from_u32(combined) {
+                                pending_text.push(ch);
+                            }
+                        }
+                    } else {
+                        pending_high_surrogate = None;
+                        if let Some(ch) = char::from_u32(u32::from(unit)) {
+                            pending_text.push(ch);
+                        }
+                    }
+                    i = skip_rtf_fallback_units(bytes, ctrl_end, top.uc);
+                    continue;
+                }
+
+                // Every other control word flushes pending text runs before emitting verbatim
+                flush_pending(
+                    &mut pending_text,
+                    &mut pending_font,
+                    &mut pending_high_surrogate,
+                    &mut out,
+                    top,
+                );
+
+                if word == "uc"
+                    && let Some(n) = param
+                    && n >= 0
+                    && let Some(cur) = stack.last_mut()
+                {
+                    cur.uc = (n as usize).min(16);
+                } else if word == "fonttbl" {
+                    if let Some(cur) = stack.last_mut() {
+                        cur.in_fonttbl = true;
+                    }
+                } else if RTF_IGNORED_DESTINATIONS.contains(&word)
+                    && let Some(cur) = stack.last_mut()
+                {
+                    cur.skip_text = true;
+                }
+
+                out.push_str(&rtf[i..ctrl_end]);
+                i = ctrl_end;
+            }
+            _ => {
+                // Ordinary character inside stream (ASCII or UTF-8 char)
+                let ch = rtf[i..].chars().next().unwrap();
+                let ch_len = ch.len_utf8();
+                if top.skip_text {
+                    out.push(ch);
+                } else if top.in_fonttbl {
+                    pending_font.push(ch);
+                } else {
+                    pending_text.push(ch);
+                }
+                i += ch_len;
+            }
+        }
+    }
+
+    let top = *stack.last().unwrap_or(&RtfGroupState {
+        uc: 1,
+        skip_text: false,
+        in_fonttbl: false,
+    });
+    flush_pending(
+        &mut pending_text,
+        &mut pending_font,
+        &mut pending_high_surrogate,
+        &mut out,
+        top,
+    );
+    out
+}
+
+#[cfg(test)]
+mod rtf_tests {
+    use super::*;
+
+    #[test]
+    fn test_convert_rtf_stream_tcvn3_to_unicode_preserves_formatting_and_remaps_font() {
+        let tcvn_phrase = encode_utf8_to_charset("Tiếng Việt", Charset::Tcvn3);
+        let tcvn_rtf_hex: String = tcvn_phrase
+            .chars()
+            .map(|c| {
+                if (c as u32) > 0x7F {
+                    format!("\\'{:02x}", c as u8)
+                } else {
+                    c.to_string()
+                }
+            })
+            .collect();
+        let input = format!(
+            r"{{\rtf1\ansi\deff0{{\fonttbl{{\f0 .VnTime;}}{{\f1 .VnArial;}}}}{{\colortbl;\red255\green0\blue0;}}\b\cf1 {tcvn_rtf_hex}\b0\par}}"
+        );
+
+        let converted = convert_rtf_stream(
+            &input,
+            Charset::Tcvn3,
+            Charset::Unicode,
+            false,
+            TextCaseTransform::Keep,
+        );
+
+        assert!(converted.contains(r"{\f0 Times New Roman;}"));
+        assert!(converted.contains(r"{\f1 Arial;}"));
+        assert!(converted.contains(r"{\colortbl;\red255\green0\blue0;}"));
+        assert!(converted.contains(r"\b\cf1 "));
+        assert!(converted.contains(r"\b0\par"));
+        // Contains Unicode escapes for `ế` (U+1EBF = 7871) and `ệ` (U+1EC7 = 7879)
+        assert!(converted.contains(r"\u7871?"));
+        assert!(converted.contains(r"\u7879?"));
+    }
+
+    #[test]
+    fn test_convert_rtf_stream_unicode_to_vni_windows_and_back() {
+        let unicode_rtf = r"{\rtf1\ansi\uc1\b Ti\u7871?ng Vi\u7879?t\b0}";
+        let to_vni = convert_rtf_stream(
+            unicode_rtf,
+            Charset::Unicode,
+            Charset::VniWindows,
+            false,
+            TextCaseTransform::Keep,
+        );
+        assert!(to_vni.starts_with(r"{\rtf1\ansi\uc1\b "));
+        assert!(to_vni.ends_with(r"\b0}"));
+        assert!(to_vni.contains(r"\'"));
+
+        let roundtrip = convert_rtf_stream(
+            &to_vni,
+            Charset::VniWindows,
+            Charset::Unicode,
+            false,
+            TextCaseTransform::Keep,
+        );
+        assert!(roundtrip.contains(r"\u7871?"));
+        assert!(roundtrip.contains(r"\u7879?"));
+        assert!(roundtrip.contains(r"\b "));
+        assert!(roundtrip.contains(r"\b0}"));
+    }
+
+    #[test]
+    fn test_convert_rtf_stream_skips_ignorable_destinations_and_uc0() {
+        let rtf = r"{\rtf1\ansi{\*\generator Msftedit 5.41;}\uc0 Ti\u7871 ng}";
+        let stripped = convert_rtf_stream(
+            rtf,
+            Charset::Unicode,
+            Charset::Unicode,
+            true,
+            TextCaseTransform::Keep,
+        );
+        assert!(stripped.contains(r"{\*\generator Msftedit 5.41;}"));
+        assert!(stripped.contains(r"\uc0 Tieng}"));
+    }
+}

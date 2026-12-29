@@ -86,9 +86,19 @@ pub enum AiError {
     EmptyResponse,
     #[error("Đã huỷ yêu cầu AI.")]
     Cancelled,
+    /// Structured bilingual error authored by MinKey so EN mode never mixes Vietnamese (`P1-04`).
+    #[error("{vi}")]
+    Localized { vi: String, en: String },
 }
 
 impl AiError {
+    pub fn localized(vi: impl Into<String>, en: impl Into<String>) -> Self {
+        Self::Localized {
+            vi: vi.into(),
+            en: en.into(),
+        }
+    }
+
     /// Returns a localized user-facing error message (`true` = Vietnamese, `false` = English).
     pub fn to_localized_string(&self, is_vi: bool) -> String {
         if is_vi {
@@ -98,15 +108,39 @@ impl AiError {
             Self::MissingApiKey(provider) => format!(
                 "Missing API key for '{provider}'. Please enter and save your API key in AI Inline Assistant settings."
             ),
-            Self::Network(detail) => format!("Cannot connect to AI service: {detail}"),
+            Self::Network(detail) => {
+                if let Some(rest) =
+                    detail.strip_prefix("Quá thời gian chờ phản hồi từ máy chủ AI ")
+                {
+                    format!("AI server request timed out {rest}")
+                } else if let Some(rest) =
+                    detail.strip_prefix("Máy chủ AI ngừng gửi dữ liệu quá lâu ")
+                {
+                    format!("AI server stopped streaming data {rest}")
+                } else {
+                    format!("Cannot connect to AI service: {detail}")
+                }
+            }
             Self::ApiStatus { status, detail } => {
-                format!("AI server returned error ({status}): {detail}")
+                let localized_detail = if let Some(rest) =
+                    detail.strip_prefix("Gemini từ chối nội dung theo chính sách an toàn ")
+                {
+                    format!("Gemini blocked this request under safety policy {rest}")
+                } else if let Some(rest) =
+                    detail.strip_prefix("Gemini dừng phản hồi do bộ lọc nội dung ")
+                {
+                    format!("Gemini stopped generating due to content filter {rest}")
+                } else {
+                    detail.clone()
+                };
+                format!("AI server returned error ({status}): {localized_detail}")
             }
             Self::CliFailed { exit_code, detail } => {
                 format!("AI CLI exited with code ({exit_code}): {detail}")
             }
             Self::EmptyResponse => "Received an empty response from the AI model.".to_string(),
             Self::Cancelled => "AI request cancelled.".to_string(),
+            Self::Localized { en, .. } => en.clone(),
         }
     }
 }
@@ -138,24 +172,31 @@ pub fn validate_ai_endpoint_url(endpoint: &str, allow_empty: bool) -> Result<(),
         return if allow_empty {
             Ok(())
         } else {
-            Err(AiError::Network(
-                "URL Endpoint AI không được để trống.".to_string(),
+            Err(AiError::localized(
+                "URL Endpoint AI không được để trống.",
+                "AI endpoint URL cannot be empty.",
             ))
         };
     }
 
-    let parsed = Url::parse(trimmed)
-        .map_err(|e| AiError::Network(format!("URL Endpoint AI không hợp lệ: {e}")))?;
+    let parsed = Url::parse(trimmed).map_err(|e| {
+        AiError::localized(
+            format!("URL Endpoint AI không hợp lệ: {e}"),
+            format!("Invalid AI endpoint URL: {e}"),
+        )
+    })?;
 
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(AiError::Network(
-            "URL Endpoint AI không được chứa thông tin đăng nhập (user:pass@).".to_string(),
+        return Err(AiError::localized(
+            "URL Endpoint AI không được chứa thông tin đăng nhập (user:pass@).",
+            "AI endpoint URL must not contain embedded credentials (user:pass@).",
         ));
     }
 
     if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err(AiError::Network(
-            "URL Endpoint AI không được chứa query ('?') hoặc fragment ('#').".to_string(),
+        return Err(AiError::localized(
+            "URL Endpoint AI không được chứa query ('?') hoặc fragment ('#').",
+            "AI endpoint URL must not contain a query ('?') or fragment ('#').",
         ));
     }
 
@@ -164,8 +205,9 @@ pub fn validate_ai_endpoint_url(endpoint: &str, allow_empty: bool) -> Result<(),
         Some(Host::Ipv4(ip)) => ip.is_loopback(),
         Some(Host::Ipv6(ip)) => ip.is_loopback(),
         None => {
-            return Err(AiError::Network(
-                "URL Endpoint AI thiếu tên miền (host).".to_string(),
+            return Err(AiError::localized(
+                "URL Endpoint AI thiếu tên miền (host).",
+                "AI endpoint URL is missing a hostname.",
             ));
         }
     };
@@ -173,13 +215,18 @@ pub fn validate_ai_endpoint_url(endpoint: &str, allow_empty: bool) -> Result<(),
     match parsed.scheme() {
         "https" => Ok(()),
         "http" if is_loopback => Ok(()),
-        "http" => Err(AiError::Network(
-            "Chỉ cho phép kết nối HTTP không mã hoá cho máy cục bộ (localhost / 127.0.0.1). Máy chủ từ xa bắt buộc dùng HTTPS để bảo vệ API Key."
-                .to_string(),
+        "http" => Err(AiError::localized(
+            "Chỉ cho phép kết nối HTTP không mã hoá cho máy cục bộ (localhost / 127.0.0.1). Máy chủ từ xa bắt buộc dùng HTTPS để bảo vệ API Key.",
+            "Plaintext HTTP is only allowed for local loopback hosts (localhost / 127.0.0.1). Remote servers require HTTPS to protect your API key.",
         )),
-        other => Err(AiError::Network(format!(
-            "Giao thức URL không được hỗ trợ ('{other}'). Chỉ chấp nhận https:// (hoặc http://localhost)."
-        ))),
+        other => Err(AiError::localized(
+            format!(
+                "Giao thức URL không được hỗ trợ ('{other}'). Chỉ chấp nhận https:// (hoặc http://localhost)."
+            ),
+            format!(
+                "Unsupported URL scheme ('{other}'). Only https:// (or http://localhost) is allowed."
+            ),
+        )),
     }
 }
 
@@ -257,16 +304,17 @@ pub async fn list_ollama_models(endpoint_url: &str) -> Result<Vec<String>, AiErr
     let resp = send_with_timeout_and_cancel(req, Duration::from_secs(8), None)
         .await
         .map_err(|e| match e {
-            AiError::Network(msg) => {
-                AiError::Network(format!("Không thể kết nối tới Ollama ({url}): {msg}"))
-            }
+            AiError::Network(msg) => AiError::localized(
+                format!("Không thể kết nối tới Ollama ({url}): {msg}"),
+                format!("Cannot connect to Ollama ({url}): {msg}"),
+            ),
             other => other,
         })?;
 
     let status = resp.status();
     let raw_body = read_response_text_capped(resp, Duration::from_secs(8), None).await?;
     if !status.is_success() {
-        let detail = extract_http_error_detail(&raw_body, "Không lấy được danh sách model Ollama");
+        let detail = extract_http_error_detail(&raw_body, "Failed to query Ollama model list");
         return Err(AiError::ApiStatus {
             status: status.as_u16(),
             detail,
@@ -277,8 +325,12 @@ pub async fn list_ollama_models(endpoint_url: &str) -> Result<Vec<String>, AiErr
 
 /// Parses Ollama `GET /api/tags` JSON response into a deduplicated sorted list of model names.
 pub fn parse_ollama_tags_json(raw_body: &str) -> Result<Vec<String>, AiError> {
-    let val: Value = serde_json::from_str(raw_body)
-        .map_err(|e| AiError::Network(format!("Phản hồi /api/tags không phải JSON hợp lệ: {e}")))?;
+    let val: Value = serde_json::from_str(raw_body).map_err(|e| {
+        AiError::localized(
+            format!("Phản hồi /api/tags không phải JSON hợp lệ: {e}"),
+            format!("Invalid JSON response from Ollama /api/tags: {e}"),
+        )
+    })?;
     let mut models: Vec<String> = Vec::new();
     if let Some(arr) = val.get("models").and_then(Value::as_array) {
         for item in arr {
@@ -346,8 +398,9 @@ async fn execute_prompt_core<'a>(
             return Ok(res);
         }
         "gemini_web" | "chatgpt_web" => {
-            return Err(AiError::Network(
-                "Chế độ Web Đăng nhập sử dụng Cửa sổ Web Companion trực tiếp.".to_string(),
+            return Err(AiError::localized(
+                "Chế độ Web Đăng nhập sử dụng Cửa sổ Web Companion trực tiếp.",
+                "Web Login mode runs directly via the Web Companion flow.",
             ));
         }
         "gemini" => {
@@ -465,9 +518,10 @@ async fn execute_prompt_core<'a>(
             (text, model_id)
         }
         other => {
-            return Err(AiError::Network(format!(
-                "Nhà cung cấp AI không được hỗ trợ: '{other}'."
-            )));
+            return Err(AiError::localized(
+                format!("Nhà cung cấp AI không được hỗ trợ: '{other}'."),
+                format!("Unsupported AI provider: '{other}'."),
+            ));
         }
     };
 
@@ -501,9 +555,10 @@ fn normalize_gemini_model(raw: &str) -> Result<String, AiError> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     {
-        return Err(AiError::Network(format!(
-            "Tên model Gemini không hợp lệ: '{model_id}'."
-        )));
+        return Err(AiError::localized(
+            format!("Tên model Gemini không hợp lệ: '{model_id}'."),
+            format!("Invalid Gemini model name: '{model_id}'."),
+        ));
     }
     Ok(model_id.to_string())
 }
@@ -689,8 +744,9 @@ async fn read_response_text_capped(
     {
         let slice = chunk.as_ref();
         if buf.len().saturating_add(slice.len()) > MAX_HTTP_RESPONSE_BYTES {
-            return Err(AiError::Network(
-                "Phản hồi từ máy chủ AI vượt quá giới hạn an toàn (4 MB).".to_string(),
+            return Err(AiError::localized(
+                "Phản hồi từ máy chủ AI vượt quá giới hạn an toàn (4 MB).",
+                "AI server response exceeded the 4 MB safety limit.",
             ));
         }
         buf.extend_from_slice(slice);
@@ -726,8 +782,9 @@ impl SseEventParser {
     {
         self.total_bytes = self.total_bytes.saturating_add(chunk.len());
         if self.total_bytes > MAX_HTTP_RESPONSE_BYTES {
-            return Err(AiError::Network(
-                "Phản hồi stream từ máy chủ AI vượt quá giới hạn an toàn (4 MB).".to_string(),
+            return Err(AiError::localized(
+                "Phản hồi stream từ máy chủ AI vượt quá giới hạn an toàn (4 MB).",
+                "AI streaming response exceeded the 4 MB safety limit.",
             ));
         }
         if !self.saw_sse_data && self.fallback_body.len() < MAX_NON_SSE_FALLBACK_BYTES {
@@ -898,15 +955,19 @@ async fn call_gemini(
     let raw_body = read_response_text_capped(resp, idle_timeout, cancel).await?;
 
     if !status.is_success() {
-        let detail = extract_http_error_detail(&raw_body, "Lỗi không xác định từ Gemini API");
+        let detail = extract_http_error_detail(&raw_body, "Unknown error from Gemini API");
         return Err(AiError::ApiStatus {
             status: status.as_u16(),
             detail,
         });
     }
 
-    let body: Value = serde_json::from_str(&raw_body)
-        .map_err(|e| AiError::Network(format!("Phản hồi Gemini không phải JSON hợp lệ: {e}")))?;
+    let body: Value = serde_json::from_str(&raw_body).map_err(|e| {
+        AiError::localized(
+            format!("Phản hồi Gemini không phải JSON hợp lệ: {e}"),
+            format!("Gemini response is not valid JSON: {e}"),
+        )
+    })?;
 
     if let Some(in_band) = check_in_band_json_error(&body) {
         return Err(in_band);
@@ -947,7 +1008,7 @@ async fn call_gemini_streaming(
     let status = resp.status();
     if !status.is_success() {
         let raw_body = read_response_text_capped(resp, idle_timeout, cancel).await?;
-        let detail = extract_http_error_detail(&raw_body, "Lỗi không xác định từ Gemini API");
+        let detail = extract_http_error_detail(&raw_body, "Unknown error from Gemini API");
         return Err(AiError::ApiStatus {
             status: status.as_u16(),
             detail,
@@ -1047,15 +1108,19 @@ async fn call_openai_compatible(
     let raw_body = read_response_text_capped(resp, idle_timeout, cancel).await?;
 
     if !status.is_success() {
-        let detail = extract_http_error_detail(&raw_body, "Lỗi từ OpenAI/Ollama endpoint");
+        let detail = extract_http_error_detail(&raw_body, "Error from OpenAI/Ollama endpoint");
         return Err(AiError::ApiStatus {
             status: status.as_u16(),
             detail,
         });
     }
 
-    let body: Value = serde_json::from_str(&raw_body)
-        .map_err(|e| AiError::Network(format!("Phản hồi API không phải JSON hợp lệ: {e}")))?;
+    let body: Value = serde_json::from_str(&raw_body).map_err(|e| {
+        AiError::localized(
+            format!("Phản hồi API không phải JSON hợp lệ: {e}"),
+            format!("API response is not valid JSON: {e}"),
+        )
+    })?;
 
     if let Some(in_band) = check_in_band_json_error(&body) {
         return Err(in_band);
@@ -1103,7 +1168,7 @@ async fn call_openai_compatible_streaming(
     let status = resp.status();
     if !status.is_success() {
         let raw_body = read_response_text_capped(resp, idle_timeout, cancel).await?;
-        let detail = extract_http_error_detail(&raw_body, "Lỗi từ OpenAI/Ollama endpoint");
+        let detail = extract_http_error_detail(&raw_body, "Error from OpenAI/Ollama endpoint");
         return Err(AiError::ApiStatus {
             status: status.as_u16(),
             detail,
@@ -1308,8 +1373,16 @@ mod tests {
             "gemini-2.5-flash"
         );
 
+        // Default `chatgpt_web` opens clean URL without leaking user text into `?q=` (`P2-10`)
         let chatgpt_url = crate::cli_bridge::build_web_companion_url("chatgpt_web", "xin chào");
-        assert!(chatgpt_url.starts_with("https://chatgpt.com/?q=xin%20ch"));
+        assert_eq!(chatgpt_url, "https://chatgpt.com");
+        // Explicit opt-in URL prefill builds `?q=...`
+        let chatgpt_prefill = crate::cli_bridge::build_web_companion_url_with_options(
+            "chatgpt_web",
+            "xin chào",
+            true,
+        );
+        assert!(chatgpt_prefill.starts_with("https://chatgpt.com/?q=xin%20ch"));
         let gemini_url = crate::cli_bridge::build_web_companion_url("gemini_web", "xin chào");
         assert_eq!(gemini_url, "https://gemini.google.com/app");
     }

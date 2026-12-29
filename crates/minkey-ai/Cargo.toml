@@ -2,6 +2,7 @@
 name = "minkey-ai"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 description = "Multi-provider AI Inline Assistant (Google Gemini, OpenAI-compatible, Local Ollama) with Windows Credential Manager secret storage for MinKey."

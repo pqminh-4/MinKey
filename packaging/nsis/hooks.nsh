@@ -26,7 +26,8 @@
 !macroend
 
 !macro NSIS_HOOK_PURGE_VAULT_KEYS
+  ; Locale-independent fallback Vault cleanup (never matches English-only `Target:` text from `cmdkey /list` — `P1-05`).
   !insertmacro NSIS_RESOLVE_PWSH64 $R8
-  nsExec::ExecToLog `"$R8" -NoProfile -NonInteractive -WindowStyle Hidden -Command "cmdkey /list | Select-String -Pattern 'Target:\s*(.*vn\.minkey\.ai.*)' | ForEach-Object { $$t = $$_.Matches[0].Groups[1].Value.Trim(); if ($$t) { cmdkey /delete:$$t | Out-Null } }"`
+  nsExec::ExecToLog `"$R8" -NoProfile -NonInteractive -WindowStyle Hidden -Command "foreach ($$p in @('gemini','openai','ollama')) { cmdkey /delete:('api_key_' + $$p + '.vn.minkey.ai') | Out-Null; cmdkey /delete:('LegacyGeneric:target=api_key_' + $$p + '.vn.minkey.ai') | Out-Null }"`
   Pop $0
 !macroend

@@ -287,9 +287,11 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
             .push(syllable_chip(p, tr(is_vi, "Thanh", "Tone"), false));
     }
 
-    chips_row = chips_row.push(space::horizontal());
+    // Place stats / sample action on a dedicated footer row beneath syllable chips so 6-chip words
+    // never collide with or clip long stats pills on compact widths (`P2-16`).
+    let mut footer_row = row![].spacing(6).align_y(Alignment::Center);
     if stats.vietnamese_words > 0 || stats.snippet_expansions > 0 {
-        chips_row = chips_row.push(status_pill(
+        footer_row = footer_row.push(status_pill(
             p,
             PillTone::Neutral,
             if is_vi {
@@ -304,8 +306,20 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
                 )
             },
         ));
-    } else if app.sandbox_text.is_empty() {
-        chips_row = chips_row.push(
+    } else {
+        footer_row = footer_row.push(
+            text(tr(
+                is_vi,
+                "Phân tách hình vị theo thời gian thực · Nhấn Esc để khôi phục từ tiếng Anh",
+                "Real-time syllable breakdown · Press Esc to restore raw English word",
+            ))
+            .size(11.0)
+            .color(p.text_muted),
+        );
+    }
+    footer_row = footer_row.push(space::horizontal());
+    if app.sandbox_text.is_empty() {
+        footer_row = footer_row.push(
             button(text(tr(is_vi, "Mẫu: Tiếng Việt", "Sample: Tiếng Việt")).size(10.5))
                 .padding(Padding::from([3, 8]))
                 .on_press(Message::SandboxInsertSample("Tiếng Việt mượt mà"))
@@ -322,6 +336,8 @@ pub fn view<'a>(app: &'a MinKeyApp, p: PaletteTokens) -> Element<'a, Message> {
             sandbox_input,
             space::vertical().height(Length::Fixed(4.0)),
             chips_row,
+            space::vertical(),
+            footer_row,
         ]
         .spacing(6)
         .width(Length::Fill)
